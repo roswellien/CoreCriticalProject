@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>Owns editable JSON while preserving untouched bytes across saves.</summary>
-public sealed class MechProject : StudioProject
+public sealed partial class MechProject : StudioProject
 {
     private readonly List<ProjectDocument> documents;
     private readonly ProjectDocument studioDocument;
@@ -30,10 +30,6 @@ public sealed class MechProject : StudioProject
         : base(pinnedFolder.FullPath)
     {
         documents = new List<ProjectDocument>();
-        Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
-        if (!IsMechProjectDocument(Project))
-            throw new InvalidDataException(
-                "project.json must be a version 1 project with two LODs.");
         MechSource = Load(pinnedFolder, ["source"], "mech-source.json", required: false, hooks);
         Pack = Load(pinnedFolder, ["source", "payload"], "pack.json", required: false, hooks);
         // A "blender" key in an existing studio.json is deliberately ignored and left
@@ -45,6 +41,25 @@ public sealed class MechProject : StudioProject
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
         };
+        State = DonorProjectStateReader.Read(Studio);
+        Fit = Load(pinnedFolder, [], "fit.json", required: IsPending, hooks);
+        Loadout = Load(pinnedFolder, [], "loadout.json", required: IsPending, hooks);
+        NormalMaps = Load(pinnedFolder, [], "normal-maps.json", required: false, hooks);
+        if (IsPending)
+        {
+            ValidatePendingFit(Fit!);
+            DonorLoadout.Validate(Loadout!);
+            // Pending editor values live in fit.json; this is never a converter document.
+            Project = Fit!;
+        }
+        else
+        {
+            if (Fit is not null && Studio["state"] is not null) ValidateAcceptedFit(Fit);
+            Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
+            if (!IsMechProjectDocument(Project))
+                throw new InvalidDataException(
+                    "project.json must be a version 1 project with two LODs.");
+        }
         var studioPath = Path.Combine(Folder, "studio.json");
         var existingStudio = documents.FirstOrDefault(document => document.Path == studioPath);
         if (existingStudio is null)
@@ -293,6 +308,7 @@ public sealed class MechProject : StudioProject
 
     public JsonObject Lod(int index)
     {
+        RequireActive();
         if (index is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(index));
         return (JsonObject)Project["lods"]![index]!;
     }
@@ -317,7 +333,7 @@ public sealed class MechProject : StudioProject
     // Schema identifier (mech-model-project-v1.schema.json): a lowercase letter followed by
     // up to 14 lowercase letters, digits or underscores.
     private static readonly Regex IdentifierPattern =
-        new("^[a-z][a-z0-9_]{0,14}$", RegexOptions.Compiled);
+        new(@"\A[a-z][a-z0-9_]{0,14}\z", RegexOptions.Compiled);
 
     public void SetModel(string model) => SetIdentifierField("model", model);
 
@@ -326,11 +342,15 @@ public sealed class MechProject : StudioProject
 
     public void SetTargetHeight(double height) => SetPositiveNumberField("target_height", height);
 
-    public void SetDonorHeight(double height) => SetPositiveNumberField("donor_height", height);
+    public void SetDonorHeight(double height)
+    {
+        RequireActive();
+        SetPositiveNumberField("donor_height", height);
+    }
 
     private void SetIdentifierField(string field, string value)
     {
-        if (!IdentifierPattern.IsMatch(value))
+        if (!IdentifierPattern.IsMatch(value) || value is "soil" or "icon")
             throw new ArgumentException(
                 $"{field} must match ^[a-z][a-z0-9_]{{0,14}}$ (schema identifier).", nameof(value));
         // Save commits every editor on each Save and Convert. Keep the parsed token when the
@@ -342,7 +362,7 @@ public sealed class MechProject : StudioProject
 
     private void SetPositiveNumberField(string field, double value)
     {
-        if (!double.IsFinite(value) || value <= 0)
+        if (!double.IsFinite(value) || value <= 0 || (IsPending && value > 1e12))
             throw new ArgumentOutOfRangeException(nameof(value),
                 $"{field} must be a positive finite number (schema exclusiveMinimum 0).");
         // An equal number may be spelled differently on disk (13.0, 1.25e1); writing the
@@ -456,6 +476,7 @@ public sealed class MechProject : StudioProject
     /// </summary>
     public JsonObject CreateInspectionSnapshot(int lod, string absoluteSource, bool newImport)
     {
+        RequireActive();
         var snapshot = (JsonObject)Project.DeepClone();
         var snapshotLod = (JsonObject)snapshot["lods"]![lod]!;
         snapshotLod["source"] = Path.GetFullPath(absoluteSource);
@@ -463,12 +484,21 @@ public sealed class MechProject : StudioProject
         return snapshot;
     }
 
-    public override void Save()
+    public override void Save() => SaveInternal(hooks: null);
+
+    internal void SaveInternal(ProjectFileAccess.FileAccessHooks? hooks)
     {
+        using var pinned = ProjectFileAccess.PinDirectory(Folder, hooks);
+        if (IsPending)
+        {
+            using var writer = ProjectFileAccess.AcquireWriterLock(pinned);
+            SavePending(pinned, hooks);
+            return;
+        }
         // Check every document on disk and prepare every candidate before writing any file,
         // so an external edit or unsupported structural change in a later document cannot
         // leave an earlier document partially written.
-        foreach (var document in documents) document.CheckUnchangedOnDisk();
+        foreach (var document in documents) document.CheckUnchangedOnDisk(hooks);
 
         var prepared = new List<(ProjectDocument Document, JsonFieldWriter Candidate)>();
         foreach (var document in documents)
@@ -478,8 +508,13 @@ public sealed class MechProject : StudioProject
                 prepared.Add((document, candidate));
         }
 
-        foreach (var (document, candidate) in prepared)
-            document.WritePrepared(candidate);
+        if (prepared.Count > 0)
+        {
+            using var writer = ProjectFileAccess.AcquireWriterLock(pinned);
+            foreach (var document in documents) document.CheckUnchangedOnDisk(hooks);
+            foreach (var (document, candidate) in prepared)
+                document.WritePrepared(candidate, hooks);
+        }
 
         pendingDirty = false;
     }
@@ -492,6 +527,21 @@ public sealed class MechProject : StudioProject
 
     internal void SaveStudioInternal(ProjectFileAccess.FileAccessHooks? hooks)
     {
+        using var pinned = ProjectFileAccess.PinDirectory(Folder, hooks);
+        using var writer = ProjectFileAccess.AcquireWriterLock(pinned);
+        if (IsPending)
+        {
+            RequirePendingState(pinned, hooks);
+            studioDocument.CheckUnchangedOnDisk(hooks);
+            var studioCandidate = studioDocument.PrepareSave();
+            if (studioCandidate is not null)
+            {
+                ProjectFileAccess.WritePendingTransaction(pinned,
+                    [new("studio.json", studioCandidate.Bytes, studioDocument.Snapshot)], hooks);
+                studioDocument.Accept(studioCandidate);
+            }
+            return;
+        }
         studioDocument.CheckUnchangedOnDisk(hooks);
         var candidate = studioDocument.PrepareSave();
         if (candidate is not null)
@@ -541,11 +591,16 @@ public sealed class MechProject : StudioProject
         if (bytes is null)
         {
             if (required)
-                throw new FileNotFoundException("Select a folder containing project.json.", path);
+                throw new InvalidDataException($"Required project file {relative} is missing.");
             return null;
         }
 
-        var snapshot = JsonFieldWriter.Parse(bytes, relative);
+        JsonFieldWriter snapshot;
+        try { snapshot = JsonFieldWriter.Parse(bytes, relative); }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException($"Malformed {relative}: {error.Message}", error);
+        }
         var model = snapshot.CreateEditableModel();
         documents.Add(new ProjectDocument(path, relative, model, snapshot));
         return model;
@@ -561,6 +616,11 @@ public sealed class MechProject : StudioProject
         // Holds the immutable on-disk bytes, spans and baseline model; null until a new
         // studio.json is written for the first time.
         private JsonFieldWriter? savedSnapshot = snapshot;
+
+        public JsonFieldWriter? Snapshot => savedSnapshot;
+        public string RelativePath => relativePath;
+        public JsonObject Model => model;
+        public void Accept(JsonFieldWriter candidate) => savedSnapshot = candidate;
 
         public bool HasUnsavedChanges =>
             savedSnapshot is not null && !JsonNode.DeepEquals(savedSnapshot.Model, model);

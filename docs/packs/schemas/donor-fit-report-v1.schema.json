@@ -1,0 +1,727 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-fit-report-v1.schema.json",
+  "title": "donor-fit-report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "run",
+    "basis",
+    "inputs",
+    "preset",
+    "tools",
+    "candidate",
+    "lods",
+    "cockpit",
+    "counts",
+    "seams",
+    "warnings",
+    "refusals",
+    "height",
+    "height_error",
+    "boundary_position_tolerance",
+    "boundary_uv_tolerance",
+    "boundary_normal_tolerance"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run": {
+      "$ref": "#/$defs/stable_id"
+    },
+    "basis": {
+      "$ref": "#/$defs/basis"
+    },
+    "inputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "preset": {
+      "$ref": "#/$defs/file"
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/tool"
+      }
+    },
+    "candidate": {
+      "$ref": "#/$defs/file"
+    },
+    "lods": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    },
+    "controllers": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    },
+    "cockpit": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/file"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_triangles",
+        "lod0_triangles",
+        "lod1_triangles",
+        "source_corners",
+        "prepared_corners",
+        "reserved_bytes"
+      ],
+      "properties": {
+        "source_triangles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "lod0_triangles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "lod1_triangles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "source_corners": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "prepared_corners": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "reserved_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        }
+      }
+    },
+    "seams": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 139810,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "parts",
+          "standing_drift",
+          "opening",
+          "overlap"
+        ],
+        "properties": {
+          "parts": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "uniqueItems": true
+          },
+          "standing_drift": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000000000.0
+          },
+          "opening": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000000000.0
+          },
+          "overlap": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000000000.0
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "authored_gap": {
+            "type": "boolean"
+          },
+          "sample": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "warnings": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      }
+    },
+    "refusals": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/fit_refusal"
+      }
+    },
+    "height": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1000000000000.0
+    },
+    "height_error": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000000.0
+    },
+    "boundary_position_tolerance": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000000.0
+    },
+    "boundary_uv_tolerance": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000000.0
+    },
+    "boundary_normal_tolerance": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000000.0
+    },
+    "preview": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "lod": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "joints": {
+            "type": "object",
+            "maxProperties": 1000000,
+            "propertyNames": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "position": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              },
+              "required": [
+                "position"
+              ]
+            }
+          },
+          "parts": {
+            "type": "object",
+            "maxProperties": 1000000,
+            "propertyNames": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "owner": {
+                  "$ref": "#/$defs/stable_id"
+                },
+                "visibility": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "triangles": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000
+                }
+              },
+              "required": [
+                "owner",
+                "visibility",
+                "triangles"
+              ]
+            }
+          }
+        },
+        "required": [
+          "lod",
+          "joints",
+          "parts"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 1000000
+    },
+    "sockets": {
+      "type": "object",
+      "maxProperties": 1000000,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "kind": {
+            "enum": [
+              "weapon",
+              "cockpit-eye",
+              "other"
+            ]
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "transform": {
+            "description": "Row-major frame in fitted model space. Its rotation part has no scale.",
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "minItems": 16,
+            "maxItems": 16
+          }
+        },
+        "required": [
+          "owner",
+          "kind",
+          "position",
+          "transform"
+        ]
+      }
+    },
+    "faces": {
+      "type": "object",
+      "maxProperties": 1000000,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "part": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "owner": {
+            "$ref": "#/$defs/stable_id"
+          }
+        },
+        "required": [
+          "part",
+          "owner"
+        ]
+      }
+    },
+    "budgets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source_corners": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "prepared_corners": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "reserved_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "decoded_image_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "limit_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          }
+        },
+        "required": [
+          "source_corners",
+          "prepared_corners",
+          "reserved_bytes",
+          "decoded_image_bytes",
+          "limit_bytes"
+        ]
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "reductions": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "source_triangles": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000
+              },
+              "target_triangles": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000
+              },
+              "triangles": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000
+              },
+              "partitions": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000
+              },
+              "pieces_kept_whole": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "description": "Pieces that kept their original faces because simplifying moved them too far."
+              },
+              "protected_junction_faces": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "description": "Source faces retained intact at ambiguous coincident edges."
+              },
+              "blender": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  }
+                ]
+              },
+              "script_sha256": {
+                "$ref": "#/$defs/sha256"
+              },
+              "authored": {
+                "type": "boolean"
+              }
+            },
+            "required": []
+          }
+        ]
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "source_to_fit": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1000000000000.0,
+        "maximum": 1000000000000.0
+      },
+      "minItems": 16,
+      "maxItems": 16
+    },
+    "segment_lengths_preserved": {
+      "type": "boolean"
+    },
+    "source_assignments": {
+      "type": "object",
+      "maxProperties": 1000000,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "joint",
+          "reason"
+        ],
+        "properties": {
+          "joint": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      }
+    },
+    "cockpit_to_fit": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1000000000000.0,
+        "maximum": 1000000000000.0
+      },
+      "minItems": 16,
+      "maxItems": 16,
+      "description": "View-local cockpit to fitted space, including camera-frame alignment; absent for older reports or no cockpit."
+    }
+  },
+  "$defs": {
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "forward",
+        "up",
+        "storage",
+        "vectors",
+        "units"
+      ],
+      "properties": {
+        "forward": {
+          "enum": [
+            "+X",
+            "-Z"
+          ]
+        },
+        "up": {
+          "enum": [
+            "+Z",
+            "+Y"
+          ]
+        },
+        "storage": {
+          "const": "row-major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "units": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "forward": {
+              "const": "+X"
+            },
+            "up": {
+              "const": "+Z"
+            }
+          }
+        },
+        {
+          "properties": {
+            "forward": {
+              "const": "-Z"
+            },
+            "up": {
+              "const": "+Y"
+            }
+          }
+        }
+      ]
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        }
+      }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\:\\x00-\\x1f]+(?<!/)$",
+      "description": "Project/game-relative, forward-slash path; consumers also reject links, escapes and aliases."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/stable_id"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "omission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "context"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      }
+    },
+    "fit_refusal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "context"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "minItems": 0,
+          "maxItems": 4096
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      }
+    }
+  }
+}

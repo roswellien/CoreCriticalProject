@@ -51,6 +51,7 @@ internal static class SectionChecks
         int questions = 0;
         var answer = MessageBoxResult.No;
         window.AskToSaveChanges = () => { questions++; return answer; };
+        window.AskNewProject = () => new NewProjectOptions(ProjectKind.Mech, "newmech", NewProjectChoice.Empty);
         try
         {
             // Project folders must be outside the install root, so it gets a folder of its own.

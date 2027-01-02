@@ -80,6 +80,7 @@ public sealed class ConversionRuns
     public async Task<ConversionRun> ConvertAsync(CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
+        project.RequireActive();
 
         if (!TryVerifyProjectAndBuildNotLinked(requireBuildExists: false, out var linkError))
             throw new IOException(linkError);

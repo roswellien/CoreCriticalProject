@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "variants": [
+    {
+      "id": "generic_alpha_v1",
+      "chassis": "generic_alpha",
+      "variant": "v1",
+      "root": "mda_alpha_v1",
+      "expect": "valid"
+    },
+    {
+      "id": "generic_alpha_v2_cockpit",
+      "chassis": "generic_alpha",
+      "variant": "v2",
+      "root": "mda_alpha_v2",
+      "expect": "valid"
+    },
+    {
+      "id": "generic_beta_cycle",
+      "chassis": "generic_beta",
+      "variant": "cycle",
+      "root": "mda_beta_cycle",
+      "expect": "cycle"
+    },
+    {
+      "id": "generic_gamma_missing_dep",
+      "chassis": "generic_gamma",
+      "variant": "missing_dep",
+      "root": "mda_gamma_missing_dep",
+      "expect": "missing_dependency"
+    },
+    {
+      "id": "generic_delta_missing_root",
+      "chassis": "generic_delta",
+      "variant": "missing_root",
+      "root": "mda_nonexistent",
+      "expect": "missing_dependency"
+    }
+  ],
+  "missing_variant_queries": [
+    "generic_alpha_v99",
+    "unknown_chassis_v1"
+  ],
+  "assets": {
+    "mda_alpha_v1": {
+      "kind": "mda",
+      "dependencies": ["model_alpha", "loadout_alpha_v1"]
+    },
+    "mda_alpha_v2": {
+      "kind": "mda",
+      "dependencies": ["model_alpha", "loadout_alpha_v1", "cockpit_alpha"]
+    },
+    "model_alpha": {
+      "kind": "model",
+      "dependencies": ["mesh_alpha_body", "hardpoints_alpha"]
+    },
+    "loadout_alpha_v1": {
+      "kind": "loadout",
+      "dependencies": ["skin_alpha_base", "weapon_pod_a"]
+    },
+    "hardpoints_alpha": {
+      "kind": "hardpoints",
+      "dependencies": []
+    },
+    "mesh_alpha_body": {
+      "kind": "skeletal_mesh",
+      "dependencies": ["mat_hull_base"]
+    },
+    "weapon_pod_a": {
+      "kind": "skeletal_mesh",
+      "dependencies": ["mat_weapon_base"]
+    },
+    "cockpit_alpha": {
+      "kind": "cockpit",
+      "dependencies": ["mat_hull_base"]
+    },
+    "skin_alpha_base": {
+      "kind": "skin",
+      "dependencies": ["mat_hull_base"]
+    },
+    "mat_hull_base": {
+      "kind": "material",
+      "dependencies": ["tex_hull_albedo", "tex_hull_normal"]
+    },
+    "mat_weapon_base": {
+      "kind": "material",
+      "dependencies": ["tex_hull_albedo"]
+    },
+    "tex_hull_albedo": {
+      "kind": "texture",
+      "dependencies": []
+    },
+    "tex_hull_normal": {
+      "kind": "texture",
+      "dependencies": []
+    },
+    "mda_beta_cycle": {
+      "kind": "mda",
+      "dependencies": ["mat_cycle_a"]
+    },
+    "mat_cycle_a": {
+      "kind": "material",
+      "dependencies": ["mat_cycle_b"]
+    },
+    "mat_cycle_b": {
+      "kind": "material",
+      "dependencies": ["mat_cycle_a"]
+    },
+    "mda_gamma_missing_dep": {
+      "kind": "mda",
+      "dependencies": ["model_gamma_broken"]
+    },
+    "model_gamma_broken": {
+      "kind": "model",
+      "dependencies": ["mesh_missing_target"]
+    }
+  }
+}

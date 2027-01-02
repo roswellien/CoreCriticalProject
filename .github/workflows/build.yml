@@ -89,6 +89,8 @@ jobs:
       - name: Install the pinned clang-format
         run: python tools/check.py --setup --only format-check
       - name: Install the pinned Mod Tools test dependency
+        # Pillow and NumPy for the Mod Tools suites; mod_tools_wheels runs under CTest
+        # with this interpreter, so the Linux cp311 wheel hash must stay pinned.
         run: >-
           python -m pip install --require-hashes --only-binary=:all:
           -r tools/release/mod-tools-requirements.txt

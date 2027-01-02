@@ -172,6 +172,12 @@ if(BUILD_TESTING)
     add_test(NAME release_and_mod_tools
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_release_tools.py -v)
     set_tests_properties(release_and_mod_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME mod_tools_wheels
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_mod_tools_wheels.py -v)
+    set_tests_properties(mod_tools_wheels PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME development_pack_policy
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_development_pack_policy.py -v)
+    set_tests_properties(development_pack_policy PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     # Always exercise dedicated-builder refusal without original assets. The
     # positive native matrix additionally runs when its explicit stock/runtime
     # environment inputs are supplied by a qualified local test run.
@@ -183,6 +189,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p "test_mech_*.py" -v)
     set_tests_properties(mech_model_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME donor_tools
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p "test_donor_*.py" -v)
+    set_tests_properties(donor_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME skin_builder
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p test_skin_builder.py -v)

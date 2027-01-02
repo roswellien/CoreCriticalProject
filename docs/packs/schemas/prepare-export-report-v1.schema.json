@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prepare-export-report-v1.schema.json",
+  "title": "prepare-export-report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "run",
+    "engine_mode",
+    "prepared_source",
+    "inventory",
+    "provenance",
+    "inputs",
+    "runtime",
+    "stock_inputs",
+    "outputs",
+    "tools",
+    "warnings"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run": {
+      "$ref": "#/$defs/stable_id"
+    },
+    "engine_mode": {
+      "enum": [
+        "development",
+        "release"
+      ]
+    },
+    "prepared_source": {
+      "$ref": "#/$defs/relative_path"
+    },
+    "inventory": {
+      "$ref": "#/$defs/file"
+    },
+    "provenance": {
+      "$ref": "#/$defs/file"
+    },
+    "inputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "runtime": {
+      "$ref": "#/$defs/file"
+    },
+    "stock_inputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/archive_file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "outputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/output"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/tool"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      }
+    }
+  },
+  "description": "Build-only report. Every generated relative path, role, byte count and digest is recorded; inputs include all editable documents, accepted artifacts, runtime and stock.",
+  "$defs": {
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\:\\x00-\\x1f]+(?<!/)$",
+      "description": "Project/game-relative, forward-slash path; consumers also reject links, escapes and aliases."
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        }
+      }
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "role",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "role": {
+          "$ref": "#/$defs/stable_id"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/stable_id"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "archive_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Hashed source/archive byte length, not a decoded per-LOD allocation; JSON-safe integer bound."
+    }
+  }
+}

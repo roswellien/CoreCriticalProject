@@ -13,7 +13,9 @@ namespace zsis {
 // The entry's bytes, or false with `why` "line N (at $.parts[2].frames[7].rotation.w): ...".
 bool motion_from_json(const std::string& json, std::vector<uint8_t>* entry, std::string* why);
 // The entry as unzbd's JSON; false when the bytes are not a motion unzbd writes
-// (version 4, flags 12, the last keys the first's, the header's -1 and 1).
+// (version 4, flags 12, the last keys the first's, the header's -1 and 1),
+// when any float is non-finite or loop_time <= 0, or when input/output exceeds
+// 64 MiB.
 bool motion_to_json(const uint8_t* entry, size_t size, std::string* json);
 
 }  // namespace zsis

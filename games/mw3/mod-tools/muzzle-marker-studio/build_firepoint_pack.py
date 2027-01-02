@@ -4,10 +4,7 @@ import argparse
 import copy
 import hashlib
 import json
-import math
 import re
-import stat
-import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -16,175 +13,37 @@ from zipfile import BadZipFile, LargeZipFile, ZipFile
 import numpy as np
 
 MOD_TOOLS = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(MOD_TOOLS))
-from editor.core.extract_assets_3d import make_transform_matrix
+# Fixed sibling path, in the checkout and in the installed bundle alike: under
+# `python -I` the script's directory is not on sys.path, so insert it explicitly.
+if str(MOD_TOOLS) not in sys.path:
+    sys.path.insert(0, str(MOD_TOOLS))
+# The pure reader/frame helpers live in the shared fixed-layout module; importing them
+# here keeps every existing name (read_json, reference_frames, controller_frame, ...)
+# available from this module for the marker studio and later firepoint integration.
+# The editor's extract_assets_3d is deliberately not imported: its module-level
+# game-root detection depends on the process working directory.
+from mech_controller_io import (  # noqa: F401  (re-exported compatibility names)
+    AXIS,
+    check_input_file,
+    controller_frame,
+    local_frame,
+    normalize_node_name,
+    object_transform,
+    parent_index,
+    read_input,
+    read_json,
+    reference_frames,
+    require_object,
+    rotate_translate_scale,
+    xyz,
+)
 from pack_builder import OutputExistsError, PackBuildError, UnsafeSourceError, build_pack
 
-# Gameplay uses column vectors. Convert native axes to donor axes before applying
-# the donor rest frame: (x, y, z) -> (-z, -x, y). No unit scaling is introduced;
-# bindings are in the exact donor's model units, independent of display axis settings.
-AXIS = np.array(((0, 0, -1, 0), (-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
 FIREPOINT = re.compile(r"firepoint(?:0[1-9]|[1-9][0-9])")
 MAX_BINDINGS_BYTES = 2_000_000
 MAX_MODEL_BYTES = 64 * 1024 * 1024
 MAX_GAMEPLAY_BYTES = 512 * 1024 * 1024
 MAX_GAMEPLAY_JSON_BYTES = 32 * 1024 * 1024
-
-
-def normalize_node_name(name):
-    if not isinstance(name, str):
-        raise TypeError("A node name must be text")
-    return name.strip().lower()
-
-
-def require_object(value, label):
-    if not isinstance(value, dict):
-        raise TypeError(f"Expected an object for {label}")
-    return value
-
-
-def check_input_file(path, limit):
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"Expected a regular file: {path}")
-    if info.st_size > limit:
-        raise ValueError(f"Input exceeds its {limit}-byte size limit: {path}")
-
-
-def read_input(path, limit):
-    check_input_file(path, limit)
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError(f"Input exceeds its {limit}-byte size limit: {path}")
-    return data
-
-
-def read_json(data):
-    def reject_constant(value):
-        raise ValueError(f"Nonfinite JSON number: {value}")
-
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate JSON key: {key}")
-            result[key] = value
-        return result
-
-    return json.loads(data, parse_constant=reject_constant, object_pairs_hook=unique_keys)
-
-
-def xyz(values):
-    if (
-        not isinstance(values, list)
-        or len(values) != 3
-        or any(
-            type(value) not in (int, float) or abs(value) > 3.4e38 or not math.isfinite(value)
-            for value in values
-        )
-    ):
-        raise ValueError("Expected three finite model coordinates")
-    return values
-
-
-def reference_frames(data):
-    if len(data) < 64 or data[:8] != b"BWMESH4\0":
-        raise ValueError("The binding requires the exact BWMESH4 donor mesh")
-    _, bones, count, _ = struct.unpack_from("<4I", data, 8)
-    # BWMESH4's 64-byte header precedes 196-byte bone records and 160-byte
-    # named reference records. Their f64 affine matrices preserve rest-frame
-    # precision; reading a vertex stride here would silently misplace markers.
-    start = 64 + bones * 196
-    if not 1 <= bones <= 256 or not 1 <= count <= 128 or len(data) < start + count * 160:
-        raise ValueError("Invalid donor reference table")
-    frames = {}
-    for offset in range(start, start + count * 160, 160):
-        name = normalize_node_name(data[offset : offset + 32].split(b"\0")[0].decode("ascii"))
-        matrix = np.array(struct.unpack_from("<16d", data, offset + 32)).reshape(4, 4)
-        if (
-            not name
-            or name in frames
-            or not np.isfinite(matrix).all()
-            or not np.array_equal(matrix[3], [0, 0, 0, 1])
-        ):
-            raise ValueError("Invalid donor reference frame")
-        frames[name] = matrix
-    return frames
-
-
-def object_transform(node):
-    data = require_object(node.get("data", {}), "node data")
-    object3d = require_object(data.get("Object3d", {}), "Object3d")
-    transform = object3d.get("transform")
-    if transform is not None and transform != "Initial":
-        require_object(transform, "transform")
-    return transform
-
-
-def local_frame(node):
-    transform = object_transform(node)
-    if transform is None or transform == "Initial":
-        return np.eye(4)
-    if set(transform) == {"RotateTranslateScale"}:
-        data = require_object(transform["RotateTranslateScale"], "RotateTranslateScale")
-        original = data.get("original")
-        if original is not None:
-            # Native mechlib JSON gives this preserved matrix precedence over
-            # reconstructed Euler fields (cls_mechlib_json.cpp, object3d).
-            require_object(original, "original matrix")
-            matrix = np.eye(4)
-            for row in range(3):
-                for col in range(4):
-                    matrix[row, col] = original[f"r{col}{row}"]
-        else:
-            matrix = np.array(
-                make_transform_matrix(data["translate"], data["rotate"], data["scale"])
-            )
-    elif set(transform) == {"Matrix"}:
-        data = require_object(transform["Matrix"], "Matrix")
-        matrix = np.eye(4)
-        # mechlib stores row-vector r{column}{row} keys; transpose to our
-        # column-vector convention so translation becomes the last column.
-        for row in range(3):
-            for col in range(4):
-                matrix[row, col] = data[f"r{col}{row}"]
-    else:
-        raise ValueError("Unsupported controller transform")
-    if not np.isfinite(matrix).all():
-        raise ValueError("Nonfinite controller transform")
-    return matrix
-
-
-def parent_index(nodes, index):
-    parents = nodes[index]["parent_indices"]
-    if not isinstance(parents, list) or len(parents) > 1:
-        raise ValueError("Ambiguous model ancestry")
-    if not parents:
-        return None
-    (parent,) = parents
-    if (
-        type(parent) is not int
-        or not 0 <= parent < len(nodes)
-        or not isinstance(nodes[parent]["child_indices"], list)
-        or nodes[parent]["child_indices"].count(index) != 1
-    ):
-        raise ValueError("Invalid gameplay model links")
-    return parent
-
-
-def controller_frame(nodes, mount, refs):
-    relative = np.eye(4)
-    visited = set()
-    while mount is not None and mount not in visited:
-        visited.add(mount)
-        node = nodes[mount]
-        name = normalize_node_name(node["name"])
-        if name in refs:
-            return name, refs[name] @ AXIS @ relative
-        relative = local_frame(node) @ relative
-        mount = parent_index(nodes, mount)
-    raise ValueError("The owning part has no matching donor control")
 
 
 def update_positions(document, bindings, refs):

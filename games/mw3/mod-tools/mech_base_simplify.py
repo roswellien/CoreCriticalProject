@@ -12,11 +12,20 @@ import math
 import numpy as np
 
 
-def allocate_triangles(counts, areas, target, minimum):
-    """Reserve each part's minimum, then distribute remaining triangles by area."""
+def allocate_triangles(counts, areas, target, minimum, *, relax_minimum=False):
+    """Reserve each part's minimum, then distribute remaining triangles by area.
+
+    The native builder relaxes its preferred reserve when needed. Other callers can
+    keep an explicit minimum strict by leaving relax_minimum disabled.
+    """
     if type(target) is not int or target <= 0 or type(minimum) is not int or minimum <= 0:
         raise ValueError("Triangle budget and part minimum must be positive integers")
     budgets = [min(count, minimum) for count in counts]
+    if relax_minimum:
+        # Keep every nonempty part, but do not let the preferred reserve consume the LOD.
+        while sum(budgets) > target and minimum > 1:
+            minimum -= 1
+            budgets = [min(count, minimum) for count in counts]
     if sum(budgets) > target:
         raise ValueError("Triangle budget cannot cover the per-part minimum")
     remaining = min(target, sum(counts)) - sum(budgets)
@@ -36,7 +45,12 @@ def allocate_triangles(counts, areas, target, minimum):
     return budgets
 
 
-def simplify(corners, target, *, minimum=1):
+def simplify(corners, target, *, minimum=1, accept_closest=False):
+    """Collapse edges down to `target` triangles.
+
+    Some shapes stop a little above it, because every further collapse would tear or flip
+    a face. `accept_closest` returns that result instead of refusing it.
+    """
     if len(corners) // 3 <= target:
         return corners
     positions, lookup, indices = [], {}, []
@@ -117,6 +131,7 @@ def simplify(corners, target, *, minimum=1):
     for a, b in sorted(edges):
         offer(a, b)
     count = int(alive.sum())
+    minimum = min(minimum, count)
     while count > target and heap:
         _, a, b, va, vb, point = heapq.heappop(heap)
         if va != versions[a] or vb != versions[b] or not (neighbours[a] & neighbours[b]):
@@ -168,7 +183,8 @@ def simplify(corners, target, *, minimum=1):
         versions[b] += 1
         for vertex in sorted({int(v) for i in neighbours[a] for v in faces[i]} - {a}):
             offer(a, vertex)
-    if count > target or count < minimum:
+    missed_target = count > target and not accept_closest
+    if missed_target or count < minimum:
         raise ValueError(
             f"Cannot reach triangle budget {target}: {count} remain; author a base mesh"
         )

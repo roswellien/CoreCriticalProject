@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "inherit_unmapped_ancestors": true,
+  "aliases": {"Pelvis":"Pelvis","Torso_Twist":"Torso_Twist","Torso_Pitch":"Torso_Pitch","Upperarm_Left":"Upperarm_Left","Forearm_Left":"Forearm_Left","Hand_Left":"Hand_Left","Upperarm_Right":"Upperarm_Right","Forearm_Right":"Forearm_Right","Hand_Right":"Hand_Right","Thigh_Left":"Thigh_Left","Calf_Left":"Calf_Left","Foot0_Left":"Foot0_Left","Thigh_Right":"Thigh_Right","Calf_Right":"Calf_Right","Foot0_Right":"Foot0_Right","Toe_Left":"Toe_Left","Toe_Right":"Toe_Right"}
+}

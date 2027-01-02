@@ -63,10 +63,13 @@ public abstract class StudioProject
         if (hasStudio)
         {
             var studio = ParseObjectHandle(studioHandle!, "studio.json");
+            var state = DonorProjectStateReader.Read(studio);
             if (studio.TryGetPropertyValue("type", out var typeNode))
             {
                 var declared = ParseDeclaredKind(typeNode);
-                ValidateDeclaredKind(declared, projectHandle, campaignHandle);
+                ValidateDeclaredKind(declared, projectHandle, campaignHandle, studio);
+                if (state == DonorProjectState.Pending)
+                    MechProject.ValidatePendingDocuments(pinnedFolder, hooks);
                 return declared;
             }
         }
@@ -214,7 +217,7 @@ public abstract class StudioProject
     private static void ValidateDeclaredKind(
         ProjectKind declared,
         SafeFileHandle? projectHandle,
-        SafeFileHandle? campaignHandle)
+        SafeFileHandle? campaignHandle, JsonObject studio)
     {
         bool hasProject = projectHandle is not null;
         bool hasCampaign = campaignHandle is not null;
@@ -225,6 +228,13 @@ public abstract class StudioProject
                 {
                     throw new InvalidDataException(
                         "studio.json declares a mech project, which conflicts with campaign.json.");
+                }
+                var state = DonorProjectStateReader.Read(studio);
+                if (state == DonorProjectState.Pending)
+                {
+                    if (hasProject)
+                        throw new InvalidDataException("A pending project cannot contain project.json.");
+                    break;
                 }
                 if (!hasProject)
                 {

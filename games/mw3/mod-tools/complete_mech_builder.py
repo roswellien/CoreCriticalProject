@@ -37,7 +37,11 @@ def build_complete_mech(
     *,
     native_runtime: Path | None = None,
     stock_root: Path | None = None,
+    local_mod_studio: bool = False,
 ) -> Path:
+    # local_mod_studio is the explicit local Mod Studio development context, forwarded
+    # to the generic builder: it is the only thing that accepts the reserved development
+    # min_engine_version 0.0.0, and it relaxes no other check.
     source, output = Path(source_folder), Path(output_dir)
     if pack_builder._is_link(source):
         raise pack_builder.UnsafeSourceError(f"source is a link: {source}")
@@ -116,6 +120,7 @@ def build_complete_mech(
             native_runtime=native_runtime,
             stock_root=stock_root,
             temporary_dir=Path(temporary),
+            local_mod_studio=local_mod_studio,
         )
 
 
@@ -125,6 +130,12 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--native-runtime", type=Path, required=True)
     parser.add_argument("--stock-root", type=Path, required=True)
+    parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="accept the reserved development min_engine_version 0.0.0; only for a local "
+        "Mod Studio development pack, never for a shared or published one",
+    )
     args = parser.parse_args(arguments)
     try:
         archive = build_complete_mech(
@@ -132,6 +143,7 @@ def main(arguments: list[str] | None = None) -> int:
             args.output_dir,
             native_runtime=args.native_runtime,
             stock_root=args.stock_root,
+            local_mod_studio=args.local_mod_studio,
         )
     except (
         pack_builder.PackBuildError,
