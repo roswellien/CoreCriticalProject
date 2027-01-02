@@ -15,6 +15,7 @@
 //   position (xyz) and per-frame object ID (w >= 2.0, an exact integer float
 //   assigned to every admitted moving GPU model and validated via
 //   TemporalObjectValidity binding 7) for winning moving GPU models.
+//   Where that buffer holds 2 the position is relative to the previous camera.
 // - motionOut: RG32_SFLOAT, previous - current unjittered pixel coordinates in
 //   internal pixel units (X right, Y down).
 // - validityOut: R8_UNORM, 1.0 valid static or moving GPU model with valid
@@ -112,6 +113,7 @@ void main() {
     int code = int(floor(owner * 255.0 + 0.5));
     int role = -1;
     bool isObject = false;
+    bool cameraSpace = false;
     if (code == 128) {
         role = 0;
     } else if (code == 255) {
@@ -169,6 +171,7 @@ void main() {
                 writeInvalid(p, role, kObjectHistory);
                 return;
             }
+            cameraSpace = objectValid[idx] == 2u;
         } else {
             writeInvalid(p, role, kObjectHistory);
             return;
@@ -179,6 +182,7 @@ void main() {
             dot(v.prevWorldToCam1, prevW4),
             dot(v.prevWorldToCam2, prevW4)
         );
+        if (cameraSpace) cPrev = prevW.xyz;
     } else {
         vec3 cCurr = vec3(
             (currUnjit.x - v.currProj.z) * zCurr / v.currProj.x,

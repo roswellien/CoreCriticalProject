@@ -87,20 +87,14 @@ struct TemporalObjectPrep {
 
 VkDescriptorSetLayout temporal_object_set_layout_{};
 VkPipelineLayout temporal_object_layout_{};
-VkDescriptorPool temporal_object_pool_{};
-unsigned temporal_object_pool_capacity_{0};
-Buffer temporal_object_ubo_{};
-Buffer temporal_prev_skin_buffer_{};
 VkDeviceSize temporal_object_stride_{0};
 
+// temporal_motion.comp writes five images. Vulkan only guarantees four per stage.
+static constexpr std::uint32_t kMotionStorageImages = 5;
 VkDescriptorSetLayout temporal_motion_set_layout_{};
 VkPipelineLayout temporal_motion_layout_{};
 VkPipeline temporal_motion_pipeline_{};
-VkDescriptorPool temporal_motion_pool_{};
-VkDescriptorSet temporal_motion_set_{};
-Buffer temporal_motion_ubo_{};
 Buffer temporal_depth_transfer_{};
-Buffer temporal_object_validity_ssbo_{};
 VkDeviceSize temporal_object_validity_max_range_{0};
 std::unique_ptr<TemporalObjectRegistry> temporal_object_registry_;
 
@@ -192,15 +186,24 @@ void poison_temporal_frame(mw34::temporal::Reset reason) noexcept {
   invalidate_camera_history(reason);
 }
 
-int temporal_jitter_role_for_draw(const Scene &s, const Draw &d) const noexcept {
-  if (s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only || d.wet_pass ||
-      d.canopy_glass || d.effects_color || !d.producer_view.present)
+// The camera history a draw belongs to: 0 main view, 1 zoom view, -1 neither.
+static int temporal_view_role(const Draw &d) noexcept {
+  if (d.main_camera_pass)
+    return 0;
+  if (!d.producer_view.present)
     return -1;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
     return 0;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
     return 1;
   return -1;
+}
+
+int temporal_jitter_role_for_draw(const Scene &s, const Draw &d) const noexcept {
+  if (s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only || d.wet_pass ||
+      d.canopy_glass || d.effects_color)
+    return -1;
+  return temporal_view_role(d);
 }
 
 // Detect per-view mixing of jittered world scenes (readback_out = false) and
@@ -233,6 +236,16 @@ void check_temporal_jitter_scene_mix(const Scene &s, bool readback_out) noexcept
   }
 }
 
+std::uint32_t jitter_phase_this_frame(unsigned role, std::uint32_t count) const noexcept {
+  // FSR rebuilds the main view and the zoom window in one pass and is told one jitter, the main
+  // view's.
+  const bool follows_main_view = bridge_config.fsr && role == 1;
+  const auto &state = temporal_jitter_[follows_main_view ? 0 : role];
+  if (state.latched_this_frame)
+    return state.applied_phase;
+  return state.phase_count == count ? state.phase_index % count : 0;
+}
+
 std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
   if (!bridge_config.temporal_jitter || role >= 2)
     return {0.f, 0.f};
@@ -246,7 +259,7 @@ std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
       state.phase_index = 0;
       state.phase_count = count;
     }
-    state.applied_phase = state.phase_index % count;
+    state.applied_phase = jitter_phase_this_frame(role, count);
     state.applied_phase_count = count;
     state.applied_offset = mw34::temporal::halton_jitter(state.applied_phase, count);
     state.latched_this_frame = true;
@@ -257,14 +270,12 @@ std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
 std::array<float, 2> temporal_jitter_for_draw(const Scene &s, const Draw &d,
                                               bool readback_out) noexcept {
   if (!bridge_config.temporal_jitter || !temporal_world_open_ || temporal_frame_poisoned_ ||
-      readback_out || s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only ||
-      d.wet_pass || d.canopy_glass || d.effects_color || !d.producer_view.present)
+      readback_out)
     return {0.f, 0.f};
-  if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
-    return latch_temporal_jitter_for_role(0);
-  if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
-    return latch_temporal_jitter_for_role(1);
-  return {0.f, 0.f};
+  const int role = temporal_jitter_role_for_draw(s, d);
+  if (role < 0)
+    return {0.f, 0.f};
+  return latch_temporal_jitter_for_role(unsigned(role));
 }
 
 std::array<mw34::temporal::AppliedJitter, 2> current_applied_temporal_jitter() noexcept {
@@ -285,7 +296,7 @@ std::array<mw34::temporal::AppliedJitter, 2> current_applied_temporal_jitter() n
       const auto output = output_world_extent();
       const std::uint32_t count =
           mw34::temporal::jitter_phase_count(internal.width, output.width);
-      const std::uint32_t phase = temporal_jitter_[role].phase_index % count;
+      const std::uint32_t phase = jitter_phase_this_frame(role, count);
       out[role] = {mw34::temporal::halton_jitter(phase, count), phase, count};
     }
   }
@@ -393,8 +404,6 @@ void init_temporal() {
     VkPhysicalDeviceProperties temporal_props{};
     f.vkGetPhysicalDeviceProperties(gpu, &temporal_props);
     temporal_object_validity_max_range_ = temporal_props.limits.maxStorageBufferRange;
-    // temporal_motion.comp writes five images. Vulkan only guarantees four per stage.
-    constexpr std::uint32_t kMotionStorageImages = 5;
     const std::uint32_t limit_for_test = storage_image_limit_for_test.load();
     const std::uint32_t storage_image_limit =
         limit_for_test ? limit_for_test
@@ -535,26 +544,6 @@ void init_temporal() {
                                                     &temporal_motion_pipeline_);
       f.vkDestroyShaderModule(device, comp, nullptr);
       check(r, "temporal motion compute pipeline");
-
-      const std::array<VkDescriptorPoolSize, 4> pool_sizes{{
-          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
-          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMotionStorageImages},
-          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
-      }};
-      VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-      pi.maxSets = 1;
-      pi.poolSizeCount = unsigned(pool_sizes.size());
-      pi.pPoolSizes = pool_sizes.data();
-      check(f.vkCreateDescriptorPool(device, &pi, nullptr, &temporal_motion_pool_),
-            "temporal motion descriptor pool");
-
-      VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-      ai.descriptorPool = temporal_motion_pool_;
-      ai.descriptorSetCount = 1;
-      ai.pSetLayouts = &temporal_motion_set_layout_;
-      check(f.vkAllocateDescriptorSets(device, &ai, &temporal_motion_set_),
-            "temporal motion descriptor set");
     }
   } catch (...) {
     destroy_temporal();
@@ -600,16 +589,9 @@ void destroy_temporal() noexcept {
   if (!device)
     return;
   destroy_temporal_targets();
-  destroy_buffer(temporal_motion_ubo_);
-  destroy_buffer(temporal_object_validity_ssbo_);
+  destroy_temporal_slot_data(temporal_slot_);
   temporal_object_registry_.reset();
   temporal_object_validity_max_range_ = 0;
-  destroy_buffer(temporal_object_ubo_);
-  destroy_buffer(temporal_prev_skin_buffer_);
-  if (temporal_object_pool_)
-    f.vkDestroyDescriptorPool(device, std::exchange(temporal_object_pool_, VK_NULL_HANDLE),
-                              nullptr);
-  temporal_object_pool_capacity_ = 0;
   if (temporal_object_layout_)
     f.vkDestroyPipelineLayout(device, std::exchange(temporal_object_layout_, VK_NULL_HANDLE),
                               nullptr);
@@ -632,10 +614,6 @@ void destroy_temporal() noexcept {
   if (temporal_object_mask_frag_)
     f.vkDestroyShaderModule(device, std::exchange(temporal_object_mask_frag_, VK_NULL_HANDLE),
                             nullptr);
-  if (temporal_motion_pool_)
-    f.vkDestroyDescriptorPool(device, std::exchange(temporal_motion_pool_, VK_NULL_HANDLE),
-                              nullptr);
-  temporal_motion_set_ = VK_NULL_HANDLE;
   if (temporal_motion_pipeline_)
     f.vkDestroyPipeline(device, std::exchange(temporal_motion_pipeline_, VK_NULL_HANDLE), nullptr);
   if (temporal_motion_layout_)
@@ -719,76 +697,29 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
     fi.pAttachments = reactive_views;
     check(f.vkCreateFramebuffer(device, &fi, nullptr, &temporal_reactive_framebuffer_),
           "temporal reactive framebuffer");
-    ensure(temporal_motion_ubo_, sizeof(mw34::temporal::TemporalMotionUniform),
-           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-    ensure(temporal_object_validity_ssbo_, sizeof(std::uint32_t),
-           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    {
-      const std::uint32_t zero_valid = 0u;
-      std::memcpy(temporal_object_validity_ssbo_.mapped, &zero_valid, sizeof(zero_valid));
-    }
-    const VkSampler nearest_clamp = sampler((3U << 4) | (3U << 8));
-    const VkDescriptorImageInfo depth_info{nearest_clamp, temporal_depth_.view,
-                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo mask_info{nearest_clamp, temporal_owner_mask_.view,
-                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo owner_depth_info{nearest_clamp, temporal_owner_depth_.view,
-                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo prev_pos_info{nearest_clamp, temporal_prev_pos_.view,
-                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo motion_info{VK_NULL_HANDLE, temporal_motion_.view,
-                                            VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo validity_info{VK_NULL_HANDLE, temporal_validity_.view,
-                                              VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorBufferInfo ubo_info{temporal_motion_ubo_.buffer, 0,
-                                          sizeof(mw34::temporal::TemporalMotionUniform)};
-    const VkDescriptorBufferInfo object_valid_info{temporal_object_validity_ssbo_.buffer, 0,
-                                                temporal_object_validity_ssbo_.size};
-    std::array<VkWriteDescriptorSet, 12> writes{};
-    for (unsigned b = 0; b < writes.size(); ++b) {
-      writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      writes[b].dstSet = temporal_motion_set_;
-      writes[b].dstBinding = b;
-      writes[b].descriptorCount = 1;
-    }
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[0].pImageInfo = &depth_info;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[1].pImageInfo = &mask_info;
-    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[2].pImageInfo = &motion_info;
-    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[3].pImageInfo = &validity_info;
-    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    writes[4].pBufferInfo = &ubo_info;
-    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[5].pImageInfo = &owner_depth_info;
-    writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[6].pImageInfo = &prev_pos_info;
-    writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[7].pBufferInfo = &object_valid_info;
-    const VkDescriptorImageInfo reactive_info{nearest_clamp, temporal_reactive_.view,
-                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo fsr_motion_info{VK_NULL_HANDLE, temporal_fsr_motion_.view,
-                                                VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo fsr_reactive_info{VK_NULL_HANDLE, temporal_fsr_reactive_.view,
-                                                  VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo fallback_info{VK_NULL_HANDLE, temporal_fallback_reason_.view,
-                                              VK_IMAGE_LAYOUT_GENERAL};
-    writes[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[8].pImageInfo = &reactive_info;
-    for (unsigned b = 9; b < 12; ++b)
-      writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[9].pImageInfo = &fsr_motion_info;
-    writes[10].pImageInfo = &fsr_reactive_info;
-    writes[11].pImageInfo = &fallback_info;
-    f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
     temporal_extent_ = {w, h};
     temporal_motion_descriptor_valid_ = true;
     ++temporal_allocation_count_;
   } catch (...) {
     destroy_temporal_targets();
     throw;
+  }
+}
+
+// ensure_temporal_targets() for a frame that is being drawn: FSR may give way when the images do
+// not fit in video memory. The frame then goes on as one without a camera.
+bool temporal_targets_ready(unsigned w, unsigned h) {
+  if (fsr_failed_)
+    return false;
+  try {
+    if (fsr_failure_for_test == FsrFailureForTest::inputs)
+      throw std::runtime_error("input image failure asked for by a check");
+    ensure_temporal_targets(w, h);
+    return true;
+  } catch (const std::exception &error) {
+    give_up_on_fsr(error);
+    poison_temporal_frame(mw34::temporal::Reset::missing);
+    return false;
   }
 }
 
@@ -1009,10 +940,10 @@ TemporalReactiveMode temporal_reactive_mode_for_draw(const Draw &d) const noexce
 }
 
 void ensure_temporal_object_pool(unsigned needed_sets) {
-  if (temporal_object_pool_ && temporal_object_pool_capacity_ >= needed_sets)
+  if (temporal_slot_.object_pool && temporal_slot_.object_pool_capacity >= needed_sets)
     return;
-  if (temporal_object_pool_)
-    f.vkDestroyDescriptorPool(device, std::exchange(temporal_object_pool_, VK_NULL_HANDLE),
+  if (temporal_slot_.object_pool)
+    f.vkDestroyDescriptorPool(device, std::exchange(temporal_slot_.object_pool, VK_NULL_HANDLE),
                               nullptr);
   const unsigned capacity = std::max(needed_sets, 64u);
   const std::array<VkDescriptorPoolSize, 2> sizes{{
@@ -1023,9 +954,9 @@ void ensure_temporal_object_pool(unsigned needed_sets) {
   pi.maxSets = capacity;
   pi.poolSizeCount = unsigned(sizes.size());
   pi.pPoolSizes = sizes.data();
-  check(f.vkCreateDescriptorPool(device, &pi, nullptr, &temporal_object_pool_),
+  check(f.vkCreateDescriptorPool(device, &pi, nullptr, &temporal_slot_.object_pool),
         "temporal object descriptor pool");
-  temporal_object_pool_capacity_ = capacity;
+  temporal_slot_.object_pool_capacity = capacity;
 }
 
 TemporalObjectPrep prepare_temporal_objects(const Scene &s,
@@ -1064,9 +995,7 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
 
   auto infer_draw_gate_reason = [](const Draw &d) noexcept {
     using Reason = mw34::temporal::TemporalKeyReason;
-    if (!d.producer_view.present ||
-        (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
-         d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom))
+    if (temporal_view_role(d) < 0)
       return Reason::wrong_view;
     if (d.height_binding &&
         (!d.model || !d.model->gpu_vertices || d.model->skin || d.static_scenery))
@@ -1086,11 +1015,8 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
     if (!collect_diag)
       return;
     const auto *sidecar = d.temporal_diag.get();
-    const unsigned view_role =
-        !d.producer_view.present ? 2u
-        : d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld ? 0u
-        : d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u
-                                                                            : 2u;
+    const int known_role = temporal_view_role(d);
+    const unsigned view_role = known_role < 0 ? 2u : unsigned(known_role);
     const auto path = infer_diag_path(d, sidecar);
     const std::uintptr_t model_ptr =
         sidecar && sidecar->model_ptr
@@ -1171,21 +1097,20 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
     // not be admitted without matching depth/ownership reconstruction.
     if (!d.key.zenable || !d.key.zwrite || d.key.blend || d.depth_only || d.native_sky ||
         d.sky == 1 || d.sky == 2 || (d.height_binding && d.model->skin) || d.wet_pass ||
-        d.canopy_glass || d.effects_color || d.detail_role || d.geometry_debug_normals ||
-        !d.producer_view.present) {
+        d.canopy_glass || d.effects_color || d.detail_role || d.geometry_debug_normals) {
       record_diag(at, d, infer_draw_gate_reason(d));
       continue;
     }
-    if (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
-        d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom) {
+    const int view_role = temporal_view_role(d);
+    if (view_role < 0) {
       record_diag(at, d, mw34::temporal::TemporalKeyReason::wrong_view);
       continue;
     }
 
     const auto &instance = *d.model;
     mw34::temporal::ModelObjectKey key = *instance.temporal_identity;
-    key.view_role =
-        d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+    key.view_role = unsigned(view_role);
+    key.camera_space = d.main_camera_pass;
 
     std::span<const mw34::skinning::Bone> curr_bones{};
     if (instance.skin) {
@@ -1199,7 +1124,7 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
 
     mw34::temporal::ModelLookupStatus lookup_status{mw34::temporal::ModelLookupStatus::matched};
     const auto *prev = model_history.observe_and_lookup(
-        key, instance.sun_world, curr_bones, expected_prev_frame,
+        key, key.camera_space ? instance.camera : instance.sun_world, curr_bones, expected_prev_frame,
         collect_diag ? &lookup_status : nullptr);
     if (!prev) {
       if (collect_diag) {
@@ -1254,21 +1179,21 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
   const std::size_t ubo_slots = s.draws.size() + (any_unlit_native_gpu ? 1u : 0u);
   if (ubo_slots > 0xffffffffULL / temporal_object_stride_)
     throw std::runtime_error("Temporal object uniform offsets exceed Vulkan dynamic range");
-  ensure(temporal_object_ubo_,
+  ensure(temporal_slot_.object_ubo,
          std::max<VkDeviceSize>(temporal_object_stride_,
                                 temporal_object_stride_ * ubo_slots),
          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   for (std::size_t at = 0; at < s.draws.size(); ++at) {
     if (!prep.owner_mode[at])
       continue;
-    std::memcpy(static_cast<unsigned char *>(temporal_object_ubo_.mapped) +
+    std::memcpy(static_cast<unsigned char *>(temporal_slot_.object_ubo.mapped) +
                     at * temporal_object_stride_,
                 &uniforms[at], sizeof(TemporalObjectUniform));
   }
   if (any_unlit_native_gpu) {
     const TemporalObjectUniform zero_rigid{};
     const std::size_t zero_slot = s.draws.size();
-    std::memcpy(static_cast<unsigned char *>(temporal_object_ubo_.mapped) +
+    std::memcpy(static_cast<unsigned char *>(temporal_slot_.object_ubo.mapped) +
                     zero_slot * temporal_object_stride_,
                 &zero_rigid, sizeof(TemporalObjectUniform));
     prep.rigid_zero_offset = std::uint32_t(zero_slot * temporal_object_stride_);
@@ -1277,25 +1202,25 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
   const auto prev_skin_bytes = prev_skin_bones.size() * sizeof(mw34::skinning::Bone);
   if (skinRange && prev_skin_bytes > skinRange)
     throw std::runtime_error("Temporal previous skin palettes exceed GPU storage range");
-  ensure(temporal_prev_skin_buffer_, prev_skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-  std::memcpy(temporal_prev_skin_buffer_.mapped, prev_skin_bones.data(), prev_skin_bytes);
+  ensure(temporal_slot_.prev_skin, prev_skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+  std::memcpy(temporal_slot_.prev_skin.mapped, prev_skin_bones.data(), prev_skin_bytes);
 
   ensure_temporal_object_pool(1u + skinned_active);
-  check(f.vkResetDescriptorPool(device, temporal_object_pool_, 0),
+  check(f.vkResetDescriptorPool(device, temporal_slot_.object_pool, 0),
         "reset temporal object descriptor pool");
 
   VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  ai.descriptorPool = temporal_object_pool_;
+  ai.descriptorPool = temporal_slot_.object_pool;
   ai.descriptorSetCount = 1;
   ai.pSetLayouts = &temporal_object_set_layout_;
   VkDescriptorSet rigid_set{};
   check(f.vkAllocateDescriptorSets(device, &ai, &rigid_set), "temporal rigid descriptor set");
 
-  const VkDescriptorBufferInfo ubo_info{temporal_object_ubo_.buffer, 0,
+  const VkDescriptorBufferInfo ubo_info{temporal_slot_.object_ubo.buffer, 0,
                                         sizeof(TemporalObjectUniform)};
   const VkDescriptorBufferInfo curr_skin_info{skinBuffer.buffer, 0, skinBuffer.size};
-  const VkDescriptorBufferInfo prev_skin_info{temporal_prev_skin_buffer_.buffer, 0,
-                                              temporal_prev_skin_buffer_.size};
+  const VkDescriptorBufferInfo prev_skin_info{temporal_slot_.prev_skin.buffer, 0,
+                                              temporal_slot_.prev_skin.size};
   std::array<VkWriteDescriptorSet, 4> w{};
   for (unsigned b = 0; b < 4; ++b) {
     w[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1710,14 +1635,16 @@ void capture_temporal_depth() {
   const auto internal = internal_world_extent();
   if (rw != internal.width || rh != internal.height)
     return;
-  ensure_temporal_targets(internal.width, internal.height);
+  if (!temporal_targets_ready(internal.width, internal.height))
+    return;
   if (!temporal_depth_.image)
     return;
-  settle();
+  take_scene_slot();
   check(f.vkResetCommandPool(device, commandPool, 0), "reset temporal depth pool");
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(f.vkBeginCommandBuffer(cmd, &bi), "begin temporal depth copy");
+  record_wait_for_earlier_scenes();
   const auto live_layout = in_attachment_layout
                                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1784,6 +1711,100 @@ void capture_temporal_depth() {
   temporal_depth_captured_this_frame_ = true;
 }
 
+// Names this frame's images and buffers in the active set's motion descriptors.
+// The set's earlier use has finished.
+void prepare_motion_descriptors(VkDeviceSize object_validity_bytes) {
+  auto &slot = temporal_slot_;
+  ensure(slot.motion_ubo, sizeof(mw34::temporal::TemporalMotionUniform),
+         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+  // A larger buffer may get the old one's handle, so compare sizes instead.
+  if (slot.object_validity.size < object_validity_bytes)
+    slot.motion_targets = 0;
+  ensure(slot.object_validity, object_validity_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+  if (!slot.motion_pool) {
+    const std::array<VkDescriptorPoolSize, 4> pool_sizes{{
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMotionStorageImages},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+    }};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 1;
+    pi.poolSizeCount = unsigned(pool_sizes.size());
+    pi.pPoolSizes = pool_sizes.data();
+    check(f.vkCreateDescriptorPool(device, &pi, nullptr, &slot.motion_pool),
+          "temporal motion descriptor pool");
+  }
+  if (!slot.motion_set) {
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = slot.motion_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &temporal_motion_set_layout_;
+    check(f.vkAllocateDescriptorSets(device, &ai, &slot.motion_set),
+          "temporal motion descriptor set");
+    slot.motion_targets = 0;
+  }
+  if (slot.motion_targets == temporal_allocation_count_)
+    return;
+  const VkSampler nearest_clamp = sampler((3U << 4) | (3U << 8));
+  const VkDescriptorImageInfo depth_info{nearest_clamp, temporal_depth_.view,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo mask_info{nearest_clamp, temporal_owner_mask_.view,
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo owner_depth_info{nearest_clamp, temporal_owner_depth_.view,
+                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo prev_pos_info{nearest_clamp, temporal_prev_pos_.view,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo motion_info{VK_NULL_HANDLE, temporal_motion_.view,
+                                          VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorImageInfo validity_info{VK_NULL_HANDLE, temporal_validity_.view,
+                                            VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorBufferInfo ubo_info{temporal_slot_.motion_ubo.buffer, 0,
+                                        sizeof(mw34::temporal::TemporalMotionUniform)};
+  const VkDescriptorBufferInfo object_valid_info{temporal_slot_.object_validity.buffer, 0,
+                                              temporal_slot_.object_validity.size};
+  std::array<VkWriteDescriptorSet, 12> writes{};
+  for (unsigned b = 0; b < writes.size(); ++b) {
+    writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[b].dstSet = temporal_slot_.motion_set;
+    writes[b].dstBinding = b;
+    writes[b].descriptorCount = 1;
+  }
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[0].pImageInfo = &depth_info;
+  writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[1].pImageInfo = &mask_info;
+  writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[2].pImageInfo = &motion_info;
+  writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[3].pImageInfo = &validity_info;
+  writes[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  writes[4].pBufferInfo = &ubo_info;
+  writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[5].pImageInfo = &owner_depth_info;
+  writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[6].pImageInfo = &prev_pos_info;
+  writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[7].pBufferInfo = &object_valid_info;
+  const VkDescriptorImageInfo reactive_info{nearest_clamp, temporal_reactive_.view,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo fsr_motion_info{VK_NULL_HANDLE, temporal_fsr_motion_.view,
+                                              VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorImageInfo fsr_reactive_info{VK_NULL_HANDLE, temporal_fsr_reactive_.view,
+                                                VK_IMAGE_LAYOUT_GENERAL};
+  const VkDescriptorImageInfo fallback_info{VK_NULL_HANDLE, temporal_fallback_reason_.view,
+                                            VK_IMAGE_LAYOUT_GENERAL};
+  writes[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[8].pImageInfo = &reactive_info;
+  for (unsigned b = 9; b < 12; ++b)
+    writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[9].pImageInfo = &fsr_motion_info;
+  writes[10].pImageInfo = &fsr_reactive_info;
+  writes[11].pImageInfo = &fallback_info;
+  f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
+  slot.motion_targets = temporal_allocation_count_;
+}
+
 void dispatch_temporal_motion() {
   if (!bridge_config.temporal_inputs || target_frontend)
     return;
@@ -1792,10 +1813,11 @@ void dispatch_temporal_motion() {
     return;
   if (!temporal_depth_captured_this_frame_)
     capture_temporal_depth();
-  ensure_temporal_targets(internal.width, internal.height);
+  if (!temporal_targets_ready(internal.width, internal.height))
+    return;
   if (!temporal_motion_.image || !temporal_motion_descriptor_valid_)
     return;
-  settle();
+  take_scene_slot();
 
   if (!temporal_depth_captured_this_frame_)
     camera_history.reject_completed_frame(
@@ -1808,28 +1830,14 @@ void dispatch_temporal_motion() {
   {
     const VkDeviceSize needed_bytes = std::max<VkDeviceSize>(
         sizeof(std::uint32_t), VkDeviceSize(object_id_count) * sizeof(std::uint32_t));
-    const VkBuffer prev_buf = temporal_object_validity_ssbo_.buffer;
-    const VkDeviceSize prev_size = temporal_object_validity_ssbo_.size;
-    ensure(temporal_object_validity_ssbo_, needed_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    if (temporal_object_validity_ssbo_.buffer != prev_buf ||
-        temporal_object_validity_ssbo_.size != prev_size) {
-      const VkDescriptorBufferInfo object_valid_info{temporal_object_validity_ssbo_.buffer, 0,
-                                                  temporal_object_validity_ssbo_.size};
-      VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-      wr.dstSet = temporal_motion_set_;
-      wr.dstBinding = 7;
-      wr.descriptorCount = 1;
-      wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      wr.pBufferInfo = &object_valid_info;
-      f.vkUpdateDescriptorSets(device, 1, &wr, 0, nullptr);
-    }
-    auto *dst = static_cast<std::uint32_t *>(temporal_object_validity_ssbo_.mapped);
+    prepare_motion_descriptors(needed_bytes);
+    auto *dst = static_cast<std::uint32_t *>(temporal_slot_.object_validity.mapped);
     if (object_id_count == 0u) {
       dst[0] = 0u;
     } else {
       const auto &keys = temporal_object_registry_->keys;
       for (std::uint32_t i = 0; i < object_id_count; ++i)
-        dst[i] = model_history.pending_unambiguous(keys[i]) ? 1u : 0u;
+        dst[i] = !model_history.pending_unambiguous(keys[i]) ? 0u : keys[i].camera_space ? 2u : 1u;
     }
   }
 
@@ -1843,12 +1851,13 @@ void dispatch_temporal_motion() {
       temporal_reset_required_[view.role] = false;
     }
   }
-  std::memcpy(temporal_motion_ubo_.mapped, &ubo, sizeof(ubo));
+  std::memcpy(temporal_slot_.motion_ubo.mapped, &ubo, sizeof(ubo));
 
   check(f.vkResetCommandPool(device, commandPool, 0), "reset temporal motion pool");
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(f.vkBeginCommandBuffer(cmd, &bi), "begin temporal motion");
+  record_wait_for_earlier_scenes();
 
   if (!temporal_depth_captured_this_frame_) {
     // Every exposed input belongs to this frame, including first allocation
@@ -2024,7 +2033,7 @@ void dispatch_temporal_motion() {
 
   f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, temporal_motion_pipeline_);
   f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, temporal_motion_layout_, 0, 1,
-                            &temporal_motion_set_, 0, nullptr);
+                            &temporal_slot_.motion_set, 0, nullptr);
   f.vkCmdDispatch(cmd, (internal.width + 7u) / 8u, (internal.height + 7u) / 8u, 1u);
 
   for (auto [img, layout_ptr] : compute_outputs) {
