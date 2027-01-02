@@ -34,7 +34,8 @@ internal sealed record Mw5NeutralMaterial(
     int? NormalImageIndex,
     IReadOnlyList<(string ParameterName, int ImageIndex, string Role)> TextureParameters,
     string? Note,
-    IReadOnlyList<Mw5MaterialParameter> Parameters);
+    IReadOnlyList<Mw5MaterialParameter> Parameters,
+    IReadOnlyList<string>? OmittedParameters = null);
 
 internal sealed record Mw5NeutralJoint(
     string Name,
@@ -384,6 +385,9 @@ internal static class Mw5NeutralGlb
                 extras["sourceMaterial"] = mat.SourceMaterialName;
             if (!string.IsNullOrWhiteSpace(mat.Note))
                 extras["note"] = mat.Note;
+            if (mat.OmittedParameters is { Count: > 0 })
+                extras["omittedParameters"] = new JsonArray(mat.OmittedParameters
+                    .Select(note => (JsonNode)JsonValue.Create(note)!).ToArray());
             matObj["extras"] = extras;
 
             materials.Add(matObj);

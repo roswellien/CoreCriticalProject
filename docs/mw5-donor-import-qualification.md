@@ -108,9 +108,10 @@ temporary bytes, above the extractor's chosen 512 MiB allocation cap. The follow
 raises only that retained-plus-temporary cap to **1 GiB (1,073,741,824 bytes)** so a
 normal shipped mech can pass extraction. The provider's aggregate read cap remains
 512 MiB: Nova did not hit it. Saved-GLB, Python per-LOD and decoded-image limits also
-remain unchanged. Exterior and cockpit have separate owned scene lifetimes, and
-material decoding precedes reservation of the next section's geometry; completed
-scene caches are released.
+remain unchanged. Exterior and cockpit have separate owned scene lifetimes, and only a small
+copy of the material parameters is kept between a scene and the inventory write, so no scene
+geometry stays rooted while the other scene runs; material decoding precedes reservation of
+the next section's geometry; completed scene caches are released.
 
 The repeated NVA-PRIME with cockpit passed extraction, then refused in the Python
 normalizer with `glb: accessor 30: allocation budget exceeded`. This is the separate
@@ -271,49 +272,132 @@ a finished albedo:
    Before #1410 the weapon path passed `skinOverrides: null`, so those slots
    reported "No source material assigned" and fell back to the flat 0.65 grey
    base colour; the extractor now passes the skin overrides through for weapons
-   as well, so a weapon is grey only when the game's own material for that slot is.
+   as well. Missing or ambiguous consumed colour inputs can still retain the
+   plain fallback, with the reason recorded in the material's outcome.
 4. A material instance's own parameters live in `TextureParameterValues`,
    `VectorParameterValues`, `ScalarParameterValues` and `SwitchParameterValues`
    on the instance and its `Parent` chain. The extractor walks that chain
    parent-first (child values win, cycles refuse) and carries all four arrays.
+   No instance read so far had a `SwitchParameterValues` entry, and the bake uses
+   no switches. Unreal may keep them elsewhere, so a missing switch proves nothing.
 
-What the extractor now emits, bounded and closed:
+What the extractor emits, bounded and closed:
 
-- `neutral.json` gains an optional `material_parameters` object,
+- The optional inventory object is
   `{"exterior": {material: {"vector": [...], "scalar": [...], "switch": [...]}},
-  "cockpit": {...}}`, keyed by the same stable material names the GLBs use.
-  Bounds: at most 256 materials per scene, at most 128 parameters per material,
-  parameter names printable (at most 128 characters; MW5's contain spaces), values finite with |v| ≤ 1e6,
-  switch values 0/1. `donor_mw5_import.py` validates this closed shape before
-  anything is staged and refuses unknown materials, duplicate or case-colliding
-  names, wrong value arity, non-finite or oversized values, cockpit parameters
-  without a cockpit GLB, and any disagreement between the inventory and the GLB
-  material extras.
-- The GLB material `extras` carry `vectorParameters`, `scalarParameters` and
-  `switchParameters` beside the existing `textureParameters`, so downstream
-  consumers read one place.
+  "cockpit": {...}` under `material_parameters`, using the GLB's stable material
+  names. Each scene allows 256 materials and each material 128 carried
+  vector/scalar/switch parameters. Values must be finite with magnitude at most
+  1e6; switches are 0/1.
+- C# and Python trim the .NET `Char.IsWhiteSpace` set, then require 1 through
+  128 UTF-16 code units and no Unicode control characters. U+001C through U+001F
+  are not trimmed and are refused. Spaces and brackets inside real names pass.
+  The extractor applies this rule to texture names too.
+- An unset source entry does not claim a name. Within a source list, two global
+  entries with usable values and the same name refuse. Material-instance
+  `ParameterInfo.Association` may be absent, numeric 0, `GlobalParameter`, or
+  `EMaterialParameterAssociation::GlobalParameter` for a global entry. Other
+  associations are left out, with name, association, index and package retained
+  in `extras.omittedParameters` for the material's import report. No material
+  layer or blend evaluation is attempted.
+- Parent-first collection retains child overrides across separate lists. Skin
+  overrides win afterwards. Only new carried names count against the 128 limit.
+  The closed Python inventory has no placeholders or associations; duplicate
+  and case-colliding names there refuse.
+- The GLB extras contain `textureParameters`, `vectorParameters`,
+  `scalarParameters` and `switchParameters`. The scene-writing methods return
+  small parameter JSON copies, not the scenes; decoded-image and geometry
+  reservations are released between exterior and cockpit.
+- Inventory validation precedes staging. Unknown GLB material names and
+  disagreements between the inventory and GLB extras are checked during the
+  staged bake. A refusal removes staging and publishes nothing.
+- The extractor binds a unique finished source colour map. With several
+  candidates it prefers exact `BaseColor`, independently of list order;
+  otherwise it binds none and carries the competing names in the material's
+  report notes. It never chooses a finished map merely because it was first.
 
-The bake (`games/mw3/mod-tools/donor_mw5_paint.py`) writes one plain albedo PNG per
-material, at most 2048 pixels wide. What the maps mean was read from the installed
-Bushwacker's own maps and parameters:
+The Python bake selects the path before resolving inputs. An existing
+`baseColorTexture` stays untouched. Otherwise the established order is paint
+mask, finished colour map, MetalID-only bake, then one `Black Metal Color`.
+Glass is not image-baked: it keeps an existing albedo, or applies a unique
+outside tint to `baseColorFactor` and names it. A plain weapon colour is also
+applied to `baseColorFactor` and reported.
 
-| Map | Channel | Meaning |
+| Map | Channel | Approximate meaning |
 | --- | --- | --- |
-| `RGBPaintMask` | red | how much paint, with the camouflage as lighter and darker red |
-| | red only / red + green / red + blue | `PaintColorPrimary` / `Secondary` / `Tertiary` |
+| `RGBPaintMask` | red | paint amount, including lighter and darker camouflage |
+| | red only / red + green / red + blue | primary / secondary / tertiary paint |
 | | black | bare metal |
-| `MetalID` | red, green, blue | kinds of metal; set on painted parts too |
+| `MetalID` | red, green, blue | kinds of metal, including under paint |
 | `(R)Scratch(R)(G)Dirt(G)(B)Grime(B)` | red, green, blue | worn edges, dirt, grime |
 
-- Colour parameters are linear light; the PNG is sRGB.
-- A finished colour map (`ColorAlphaMetallic` on the missile heads) is used as it is.
-- Weapons have no paint mask. They get their `Black Metal Color` as one plain colour.
-- Glass is not baked; it gets its own outside tint when the material has one.
-- There is no lighting, emissive or environment term in the image.
-- Raw maps stay in the run with role "other". One texture per material keeps role "normal".
+Unique matches win. With several matches, the exact names `RGBPaintMask`,
+`MetalID`, `(R)Scratch(R)(G)Dirt(G)(B)Grime(B)` and `ColorAlphaMetallic` resolve
+their respective map roles. Colours prefer `PaintColorPrimary`,
+`PaintColorSecondary`, `PaintColorTertiary`, `MetalColorMultiplier`, `DirtColor`
+and `GrimeColor`. Thus `MetalColorMultiplier` wins over `Black Metal Color`,
+and `GrimeColor` wins over `Grime Colour`.
 
-It is an approximation, and the import report says so for every material. Not known from
-the files: how bright each kind of metal is (our choice, `METAL_BRIGHTNESS`), and the exact
-curves of MW5's wear parameters. A missing colour parameter is reported by name and the
-material keeps its plain fallback. Only the Bushwacker has been baked from real files so far;
-the result hasn't been compared with a picture from MW5.
+Only inputs consumed by the selected path are resolved. Finished maps ignore
+metal/wear inputs; painted materials ignore alternative finished maps.
+Only contributing paint channels require their colours. Dirt/grime colours and
+strengths are not consulted without a wear map. `ColorGrunge` is wear, not a
+finished colour map. A used ambiguous input retains the plain fallback, naming
+every competitor. Missing required paint colours or a metal colour with a
+MetalID map retain the fallback. Without MetalID, exposed metal with no metal
+colour keeps the existing neutral `[1.0, 1.0, 1.0]` multiplier and explicitly
+reports that assumption. This choice preserves the previous pixel calculation.
+
+For active wear channels, missing `DirtColor` or `GrimeColor` disables that
+layer; missing strength for a resolved layer assumes 1.0. Both are reported.
+Zero channels and zero-strength layers do not resolve unused colours. These are
+explicit approximations, not silently recovered donor values. A MetalID-only successful bake is described
+as bare metal only; a refused bake never claims that result.
+
+Colour vectors are linear light; the baked PNG is sRGB. A finished colour map
+such as `ColorAlphaMetallic` preserves its sRGB values without shader evaluation,
+subject to RGB conversion, whole-step reduction to at most 2048 pixels on the
+longest side, and PNG re-encoding. The existing bake formula, metal brightness,
+encoder and dimensions are unchanged. No lighting, emissive or environment
+term is evaluated. Raw maps remain available; only the bound surface normal
+retains role `normal`, and additional normals become `other`.
+
+Each material and scene has one outcome entry, including its missing inputs,
+assumptions, ignored supplied names and normal demotions. Long text alone
+creates continuation entries of at most 1024 characters; competing names are
+not truncated. Keys are safe, unique and at most 128 characters, and context
+is the exact `scene.material`, not the display slot. Supplied inputs such as
+`MetalColorTexture`, `PaintColorMultiplier`, `Anodized Color` and `Emissive Color`
+are named as left out when unused. Extractor fallback entries also carry
+`scene.material`; a successful replacement removes only that owned fallback.
+A retained fallback entry is updated in place with the final refusal.
+
+Maps of one material may differ in size: the Nova's `Variant` has a 128 pixel
+paint mask beside a 4096 pixel `MetalID`. Smaller maps are stretched to the
+largest one after reduction, and the report gives the sizes. Maps of one size are
+not touched. A map whose picture data is damaged costs only its own material the
+bake: that one keeps its plain fallback, and the report names the map.
+
+A baked picture of 2048 by 2048 takes 16 MiB when the fit and the converter decode
+it, and they allow 128 MiB for all pictures. A mech with more than eight such
+materials is refused there. The mechs checked so far have at most three.
+
+Image and texture slots and minimum report capacity are checked before decoding;
+the complete channel-dependent report is checked after decoding and before
+the shader approximation, PNG encoding and publication.
+One helper owns a material's temporary arrays. The shared source-pixel decode
+budget is 1536 Mi pixels for exterior and cockpit together, charged before
+conversion. Thirty materials with three 4096 by 4096 maps use 1440 Mi pixels and
+fit. Each source image is reduced and released before the next is decoded.
+This bounds cumulative decode work, not just the smaller output dimensions.
+The GLB preflight serializes the prospective document including the new image,
+view, texture, binding, extras and buffer length, and counts both padded chunks
+before extending the BIN or writing the baked PNG. The final rewrite also
+checks the 512 MiB GLB limit.
+
+These remain approximations of the donor shader. Metal brightness and exact
+wear curves are not recovered evaluations. Local saved qualification inputs
+exist for Bushwacker, Champion and Nova. A local
+comparison of the three saved Bushwacker albedo PNGs found them byte-identical,
+and the Nova and the Champion also bake. Those inputs are game data, so no test in
+the repository has them. None of this establishes visual agreement with MW5.

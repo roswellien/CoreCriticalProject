@@ -874,6 +874,10 @@ def import_donor_mw5(
                 else _make_unique_id(key, used_omission_keys, prefix="omission")
             )
             used_omission_keys.add(target_key)
+            if len(merged_omissions) >= MAX_OMISSIONS:
+                raise DonorFileImportError(
+                    "omissions", f"Combined omissions exceed limit ({MAX_OMISSIONS})."
+                )
             merged_omissions[target_key] = entry
         if len(merged_omissions) > MAX_OMISSIONS:
             raise DonorFileImportError(
@@ -884,6 +888,7 @@ def import_donor_mw5(
         # carried parameters (paint mask, MetalID, wear, colour vectors). The bake
         # rewrites the staged GLBs, so the exterior/cockpit digests are refreshed
         # afterwards. Missing parameters are reported by name; nothing is invented.
+        decode_budget = [0]
         paint = apply_paint_to_scene(
             nested_run_dir / "exterior.glb",
             nested_run_dir,
@@ -891,6 +896,7 @@ def import_donor_mw5(
             import_doc["textures"],
             merged_omissions,
             scene_label="exterior",
+            decode_budget=decode_budget,
         )
         import_doc["exterior"]["sha256"] = paint["sha256"]
         import_doc["exterior"]["bytes"] = paint["bytes"]
@@ -902,6 +908,7 @@ def import_donor_mw5(
                 import_doc["textures"],
                 merged_omissions,
                 scene_label="cockpit",
+                decode_budget=decode_budget,
             )
             cockpit_entry["sha256"] = cockpit_paint["sha256"]
             cockpit_entry["bytes"] = cockpit_paint["bytes"]
@@ -912,6 +919,8 @@ def import_donor_mw5(
 
         basis = inventory["basis"]
         if basis["forward"] == "unverified":
+            if "forward_axis_unverified" not in merged_omissions and len(merged_omissions) >= MAX_OMISSIONS:
+                raise DonorFileImportError("omissions", "Combined omissions exceed schema limit.")
             merged_omissions["forward_axis_unverified"] = {
                 "reason": "Exterior forward direction is unverified; fitting must establish it explicitly.",
                 "context": "exterior_basis",
@@ -936,6 +945,15 @@ def import_donor_mw5(
         import_doc["tools"] = merged_tools
         import_doc["omissions"] = merged_omissions
         import_doc.pop("containers", None)
+
+        # The paint bake adds report entries after the inventory itself was
+        # validated, so re-check every entry against the schema bounds here:
+        # stable-id keys (<= 128 chars) and bounded texts (<= 1024 chars, no
+        # control characters) must hold for the published donor-import.json too.
+        for omission_key, omission_entry in merged_omissions.items():
+            _validate_stable_id(omission_key, "omissions")
+            _validate_bounded_text(omission_entry["reason"], f"omissions.{omission_key}.reason")
+            _validate_bounded_text(omission_entry["context"], f"omissions.{omission_key}.context")
 
         import_bytes = json.dumps(import_doc, indent=2, allow_nan=False).encode("utf-8") + b"\n"
         import_json_path.write_bytes(import_bytes)

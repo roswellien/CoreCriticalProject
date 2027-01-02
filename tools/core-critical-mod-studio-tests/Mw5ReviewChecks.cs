@@ -106,6 +106,200 @@ internal static class Mw5ReviewChecks
         Require(Mw5DonorExtractor.GeometryOmissions(2, 2, true, true).Count == 4,
             "F8: Static and skeletal geometry must report every omitted channel and LOD.");
         CheckParameterParsers();
+        CheckParameterListRules();
+        CheckInstanceParameterListRules();
+        CheckFinishedColourMapSelection();
+        CheckTextureParameterListRules();
+    }
+
+    // Review faults on the #1410 parameter path: a repeated name inside one
+    // parameter list refuses while a child overriding its parent (a separate
+    // list) still works, only new names count against the 128 limit, the scene
+    // itself no longer leaves the extractor frame, and parameter names follow
+    // one rule on both sides of the bridge.
+    private static void CheckParameterListRules()
+    {
+        var contextType = typeof(Mw5DonorExtractor).GetNestedType("ExtractionContext", BindingFlags.NonPublic)!;
+        var collect = contextType.GetMethod("CollectParameterEntries", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var delegateType = contextType.GetNestedType("ParseParameterValue", BindingFlags.NonPublic)!;
+        var parseScalar = contextType.GetMethod("ParseScalarParameter", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var parse = Delegate.CreateDelegate(delegateType, parseScalar);
+
+        object? InvokeCollect(JsonNode? array, Dictionary<string, Mw5MaterialParameter> target)
+        {
+            try { return collect.Invoke(null, [array, target, parse, "authored"]); }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null) { throw ex.InnerException; }
+        }
+
+        // Two entries with the same name in one list refuse.
+        Refuses<InvalidDataException>(() => InvokeCollect(JsonNode.Parse("""
+            [
+              {"ParameterName":"WearAmount","Value":0.5},
+              {"ParameterName":"WearAmount","Value":0.9}
+            ]
+            """), new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase)));
+
+        // A child list overriding the parent's name is a separate list and still works.
+        var merged = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase);
+        InvokeCollect(JsonNode.Parse("""[{"ParameterName":"WearAmount","Value":0.5}]"""), merged);
+        InvokeCollect(JsonNode.Parse("""[{"ParameterName":"WearAmount","Value":0.9}]"""), merged);
+        Require(merged.Count == 1 && Math.Abs(merged["WearAmount"].Value[0] - 0.9) < 1e-12,
+            "R6: A child instance must still override its parent's parameter by name.");
+
+        // 128 inherited names plus one override pass; one more new name refuses.
+        var full = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase);
+        var seed = new JsonArray();
+        for (int i = 0; i < Mw5NeutralGlb.MaxMaterialParameters; i++)
+            seed.Add(new JsonObject { ["ParameterName"] = $"P{i}", ["Value"] = 0.0 });
+        InvokeCollect(seed, full);
+        InvokeCollect(JsonNode.Parse("""[{"ParameterName":"P0","Value":1.0}]"""), full);
+        Require(full.Count == Mw5NeutralGlb.MaxMaterialParameters && Math.Abs(full["P0"].Value[0] - 1.0) < 1e-12,
+            "R7: Overriding one of 128 inherited names must not hit the parameter limit.");
+        Refuses<InvalidDataException>(() => InvokeCollect(
+            JsonNode.Parse("""[{"ParameterName":"BrandNew","Value":1.0}]"""), full));
+
+        // The exterior scene must not be returned to the caller; only a small
+        // material-parameter copy leaves the frame.
+        var writeExterior = contextType.GetMethod("WriteExteriorScene", BindingFlags.Public | BindingFlags.Instance)!;
+        Require(writeExterior.ReturnType.IsGenericType
+            && writeExterior.ReturnType.GetGenericArguments().All(t => t != typeof(Mw5NeutralScene)),
+            "R2: WriteExteriorScene must return a material-parameter copy, not the scene itself.");
+        var writeCockpit = contextType.GetMethod("WriteCockpitScene", BindingFlags.Public | BindingFlags.Instance)!;
+        Require(writeCockpit.ReturnType.IsGenericType
+            && writeCockpit.ReturnType.GetGenericArguments().All(t => t != typeof(Mw5NeutralScene))
+            && writeCockpit.ReturnType.GetGenericArguments().Contains(typeof(JsonObject)),
+            "R2: WriteCockpitScene must return a material-parameter copy, not the scene itself.");
+
+        // One name rule on both sides: trimmed; control characters refused.
+        var requireName = contextType.GetMethod("RequireParameterName", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object? InvokeName(string raw)
+        {
+            try { return requireName.Invoke(null, [raw, "authored"]); }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null) { throw ex.InnerException; }
+        }
+        Require((string)InvokeName("  Padded Color  ")! == "Padded Color",
+            "R13: Parameter names are trimmed on both sides of the bridge.");
+        Require((string)InvokeName("Color X")! == "Color X",
+            "R13: A non-breaking space (U+00A0, not a control character) passes on both sides.");
+        Refuses<InvalidDataException>(() => InvokeName("bad\nname"));
+        Refuses<InvalidDataException>(() => InvokeName("\u001cColor"));
+        Refuses<InvalidDataException>(() => InvokeName(string.Concat(Enumerable.Repeat("\U0001f600", 65))));
+        Require((string)InvokeName("\u0085Color\u00a0")! == "Color",
+            "Name trimming must match Python's explicit .NET whitespace set.");
+    }
+
+    private static void CheckFinishedColourMapSelection()
+    {
+        Require(Mw5DonorExtractor.ChooseFinishedColourMap(["Albedo", "BaseColor"]) == "BaseColor"
+            && Mw5DonorExtractor.ChooseFinishedColourMap(["BaseColor", "Albedo"]) == "BaseColor",
+            "Finished colour maps must prefer exact BaseColor independently of order.");
+        Require(Mw5DonorExtractor.ChooseFinishedColourMap(["Albedo", "Diffuse"]) is null,
+            "Several finished maps without exact BaseColor must remain unbound.");
+        Require(Mw5DonorExtractor.ChooseFinishedColourMap(["Albedo"]) == "Albedo",
+            "A unique finished map must remain usable.");
+    }
+
+    private static void CheckInstanceParameterListRules()
+    {
+        var contextType = typeof(Mw5DonorExtractor).GetNestedType("ExtractionContext", BindingFlags.NonPublic)!;
+        var collect = contextType.GetMethod("CollectMaterialParameterArray", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var delegateType = contextType.GetNestedType("ParseParameterValue", BindingFlags.NonPublic)!;
+        var parse = Delegate.CreateDelegate(delegateType,
+            contextType.GetMethod("ParseScalarParameter", BindingFlags.NonPublic | BindingFlags.Static)!);
+        var omitted = new List<string>();
+        void Collect(JsonNode? array, Dictionary<string, Mw5MaterialParameter> target)
+        {
+            try { collect.Invoke(null, [array, target, parse, "authored-instance", omitted]); }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null) { throw ex.InnerException; }
+        }
+
+        var target = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase);
+        Refuses<InvalidDataException>(() => Collect(JsonNode.Parse("""
+            [{"ParameterInfo":{"Name":"WearAmount"},"ParameterValue":0.5},
+             {"ParameterInfo":{"Name":"WearAmount","Association":"GlobalParameter"},"ParameterValue":0.9}]
+            """), target));
+        target.Clear();
+        Collect(JsonNode.Parse("""
+            [{"ParameterInfo":{"Name":"WearAmount"},"ParameterValue":null},
+             {"ParameterInfo":{"Name":"WearAmount","Association":0},"ParameterValue":0.9},
+             {"ParameterInfo":{"Name":"WearAmount","Association":"LayerParameter","Index":1},"ParameterValue":0.1},
+             {"ParameterInfo":{"Name":"WearAmount","Association":"BlendParameter","Index":2},"ParameterValue":0.2}]
+            """), target);
+        Require(target.Count == 1 && target["WearAmount"].Value[0] == 0.9
+            && omitted.Count == 2 && omitted[0].Contains("LayerParameter") && omitted[1].Contains("BlendParameter"),
+            "Instance placeholders do not collide; layer/blend values are omitted and named.");
+
+        omitted.Clear();
+        target.Clear();
+        target["WearAmount"] = new Mw5MaterialParameter("WearAmount", "vector", [0.1, 0.2, 0.3, 1.0]);
+        Collect(JsonNode.Parse("""[{"ParameterInfo":{"Name":"WearAmount"},"ParameterValue":0.9}]"""), target);
+        Require(omitted.Count == 1 && omitted[0].Contains("both a vector and a scalar"),
+            "A value replaced by another kind of value with the same name is not reported.");
+
+        // A skin's own values go through another method, which must report the same.
+        omitted.Clear();
+        target.Clear();
+        target["WearAmount"] = new Mw5MaterialParameter("WearAmount", "vector", [0.1, 0.2, 0.3, 1.0]);
+        contextType.GetMethod("CollectParameterEntries", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null,
+            [JsonNode.Parse("""[{"ParameterName":"WearAmount","Value":0.9}]"""), target, parse, "authored-skin", omitted]);
+        Require(omitted.Count == 1 && omitted[0].Contains("both a vector and a scalar") && target["WearAmount"].Kind == "scalar",
+            "A skin value replaced by another kind of value with the same name is not reported.");
+
+        target.Clear();
+        var inherited = new JsonArray();
+        for (int index = 0; index < Mw5NeutralGlb.MaxMaterialParameters; index++)
+            inherited.Add(new JsonObject
+            {
+                ["ParameterInfo"] = new JsonObject { ["Name"] = $"P{index}" }, ["ParameterValue"] = 0.0
+            });
+        Collect(inherited, target);
+        Collect(JsonNode.Parse("""[{"ParameterInfo":{"Name":"P0"},"ParameterValue":1.0}]"""), target);
+        Require(target.Count == 128 && target["P0"].Value[0] == 1.0,
+            "An instance child can override one of 128 inherited names.");
+        Refuses<InvalidDataException>(() => Collect(JsonNode.Parse(
+            """[{"ParameterInfo":{"Name":"New"},"ParameterValue":1.0}]"""), target));
+    }
+
+    private static void CheckTextureParameterListRules()
+    {
+        var contextType = typeof(Mw5DonorExtractor).GetNestedType("ExtractionContext", BindingFlags.NonPublic)!;
+        var collect = contextType.GetMethod("CollectTextureParameterArray", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Func<JsonNode?, string, Mw5DonorExtractor.PackageRef?> parse = (node, _) =>
+            node is null || node.ToString() == "None" ? null
+                : new Mw5DonorExtractor.PackageRef(node.GetValue<string>(), null, null);
+        foreach (var instance in new[] { false, true })
+        {
+            var target = new Dictionary<string, Mw5DonorExtractor.PackageRef>(StringComparer.OrdinalIgnoreCase);
+            var omitted = new List<string>();
+            JsonObject Entry(string name, string? value, string? association = null) => instance
+                ? new JsonObject
+                {
+                    ["ParameterInfo"] = new JsonObject { ["Name"] = name, ["Association"] = association, ["Index"] = 1 },
+                    ["ParameterValue"] = value
+                }
+                : new JsonObject { ["ParameterName"] = name, ["Value"] = value };
+            void Collect(JsonArray entries)
+            {
+                try { collect.Invoke(null, [entries, target, "authored-textures", instance, omitted, parse]); }
+                catch (TargetInvocationException ex) when (ex.InnerException is not null) { throw ex.InnerException; }
+            }
+            Refuses<InvalidDataException>(() => Collect(new JsonArray(
+                Entry("RGBPaintMask", "first"), Entry("RGBPaintMask", "second"))));
+            target.Clear();
+            Collect(new JsonArray(Entry(" RGBPaintMask ", null), Entry("RGBPaintMask", "None"),
+                Entry(" RGBPaintMask ", "first")));
+            Collect(new JsonArray(Entry("RGBPaintMask", "second")));
+            Require(target.Count == 1 && target["RGBPaintMask"].PackagePath == "second",
+                "Skin and instance texture collectors trim names, ignore unset values and retain child overrides.");
+            if (instance)
+            {
+                Collect(new JsonArray(Entry("RGBPaintMask", "layer", "LayerParameter"),
+                    Entry("RGBPaintMask", "blend", "BlendParameter")));
+                Require(target["RGBPaintMask"].PackagePath == "second" && omitted.Count == 2
+                    && omitted.All(note => note.Contains("RGBPaintMask")),
+                    "Layer/blend texture parameters are left out and reported by name.");
+            }
+        }
     }
 
     // Issue #1410: the game's own paint parameters must be carried, bounded, by name.
@@ -432,12 +626,18 @@ internal static class Mw5ReviewChecks
         var geometryBudget = contextType.GetField("_cornerReservationBytes", BindingFlags.NonPublic | BindingFlags.Instance)!;
         imageBudget.SetValue(context, (long)png.Length);
         Require((long)geometryBudget.GetValue(context)! > 0, "Scene fixture must reserve real geometry before release.");
+        const string omittedLayer = "Layer/blend parameter 'Color' (Association=LayerParameter, Index=1) left out.";
         var phaseScene = new Mw5NeutralScene("phase", [], [],
-            [new Mw5NeutralMaterial("authored", "authored", null, null, null, [], null, [])],
+            [new Mw5NeutralMaterial("authored", "authored", null, null, null, [], null, [], [omittedLayer])],
             [new Mw5NeutralImage("raw", "authored", "other", "RawMask", png)], [],
             [new Mw5RigidMeshAttachment("rigid", -1, Vector3.Zero, Quaternion.Identity, Vector3.One, staticOutput)]);
         contextType.GetMethod("WriteOwnedScene", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(context, [phaseScene, Path.Combine(root, "phase.glb")]);
+        var phaseBytes = File.ReadAllBytes(Path.Combine(root, "phase.glb"));
+        var phaseJson = JsonNode.Parse(phaseBytes.AsSpan(20,
+            BinaryPrimitives.ReadInt32LittleEndian(phaseBytes.AsSpan(12, 4))))!;
+        Require(phaseJson["materials"]![0]!["extras"]!["omittedParameters"]![0]!.GetValue<string>() == omittedLayer,
+            "Omitted layer notes must survive GLB serialization for the final material report.");
         Require(cache.Count == 0 && (long)imageBudget.GetValue(context)! == 0
             && (long)geometryBudget.GetValue(context)! == 0,
             "Serialized scene allocations must be released before the next scene's allocation budget.");
@@ -479,6 +679,17 @@ internal static class Mw5ReviewChecks
             && materials[matIndex].Parameters.Any(p => p.Name == "PrimaryColor" && p.Kind == "vector" && p.Value.Count == 4)
             && materials[matIndex].Parameters.Any(p => p.Name == "UsePaint" && p.Kind == "switch"),
             "C2: Skin slot override parameters must reach the neutral material by slot name.");
+        var omissions = (IReadOnlyDictionary<string, (string Reason, string Context)>)
+            contextType.GetProperty("Omissions")!.GetValue(context)!;
+        Require(omissions["material_fallback_exterior_Weapons"].Context == "exterior.Weapons",
+            "Fallback entries must carry the exact scene and stable material identity.");
+        contextType.GetProperty("SceneLabel")!.SetValue(context, "cockpit");
+        var cockpitBuilder = Activator.CreateInstance(materialType, [context])!;
+        getOrBuild.Invoke(cockpitBuilder, ["Weapons", null, skinOverride]);
+        Require(omissions["material_fallback_cockpit_Weapons"].Context == "cockpit.Weapons"
+            && omissions.ContainsKey("material_fallback_exterior_Weapons"),
+            "A cockpit fallback must coexist with the exterior's identically named material.");
+        contextType.GetProperty("SceneLabel")!.SetValue(context, "exterior");
 
         // A weapon-style mesh section resolves its material through the same
         // slot-name lookup when skin overrides are supplied (the weapon path).
@@ -505,6 +716,7 @@ internal static class Mw5ReviewChecks
              overrides, null, builder, output]);
         Require(output.Count == 1 && output[0].MaterialIndex == matIndex,
             "C2: Weapon-style sections must bind the skin-overridden material, not a grey fallback.");
+
     }
 
     private static void WriteEmptyPak(string path)
@@ -597,3 +809,4 @@ internal static class Mw5ReviewChecks
             ["allPreserved"] = true };
     }
 }
+
