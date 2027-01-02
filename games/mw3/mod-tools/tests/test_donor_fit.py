@@ -251,6 +251,36 @@ class DonorFitTests(unittest.TestCase):
         self.assertEqual(sorted(refusal.exception.ids),['aux','right'])
         # The pivot decides then. Posing by either joint would turn the arm around a point nobody chose.
         self.assertIsNone(choose(joint_mappings=unnamed,pivots={'Upperarm_Left':[0,2,5]}))
+        # A leg's joints also say which way its knee bends, so a pivot can't stand in for them.
+        for bone in ('Thigh_Left','Calf_Left','Foot0_Left'):
+            with self.subTest(bone=bone),self.assertRaisesRegex(FitError,r'Keep one\.$'):
+                choose(joint_mappings={'aux':bone,'right':bone,'left':'Torso_Twist'},pivots={bone:[0,2,5]})
+
+    def test_the_report_says_what_a_pivot_changes(self):
+        def warnings_for(joint_names,pivots):
+            with tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);request_path,settings=authored_project(root)
+                skeleton=json.loads((root/'donor/skeleton.json').read_text())
+                keys={row['name']:key for key,row in skeleton['joints'].items()}
+                imported=json.loads((root/'donor/donor-import.json').read_text())
+                for name in joint_names:
+                    row=copy.deepcopy(skeleton['joints'][keys['Forearm_Left']]);row['name']=name
+                    row['parent']=keys['Upperarm_Left'];skeleton['joints'][name]=row
+                imported['skeleton']=save_json(root/'donor/skeleton.json',skeleton)
+                save_json(root/'donor/donor-import.json',imported)
+                settings['joint_mappings']={name:'Forearm_Left' for name in joint_names}
+                if len(joint_names)>1:
+                    settings['joint_mappings'][keys['Forearm_Left']]='Upperarm_Left'
+                settings['pivots']=pivots
+                save_json(root/'fit.json',settings)
+                report=json.loads(Path(run_donor_fit(request_path)['report']).read_text())
+                return [row for row in report['warnings'] if 'Forearm_Left' in row]
+        pivot={'Forearm_Left':[0,1,2]}
+        # Two unnamed joints: the forearm can't be posed, and the person should look at it.
+        self.assertTrue(any('keeps the pose' in row for row in warnings_for(['gun_a','gun_b'],pivot)))
+        # One more joint beside the named one: with a pivot, that joint isn't the turning point.
+        self.assertFalse(any('still turns around' in row for row in warnings_for(['gun_a'],pivot)))
+        self.assertTrue(any('still turns around' in row for row in warnings_for(['gun_a'],{})))
 
     def test_parts_that_touched_at_rest_report_the_gap_they_open(self):
         scene={'version':1,'objects':[self.surface([[name,1]])['objects'][0] for name in ('Torso_Twist','Upperarm_Left')]}
@@ -579,6 +609,8 @@ class DonorFitTests(unittest.TestCase):
             document['nodes'].append(dict(name='HUD',translation=[.2,0,0],extras=dict(donorSocketKind='other')))
             document['nodes'].append(dict(name='TargetInfo',translation=[0,.1,0],extras=dict(donorSocketKind='other')))
             document['scenes'][0]['nodes'].append(mount)
+            document['scenes'][0]['nodes'].append(len(document['nodes']))
+            document['nodes'].append(dict(name='Flat',scale=[1,1,1e-11],extras=dict(donorSocketKind='other')))
             encoded=json.dumps(document).encode();encoded+=b' '*(-len(encoded)%4)
             cockpit=root/'donor/cockpit.glb'
             cockpit.write_bytes(struct.pack('<4sII',b'glTF',2,28+len(encoded)+len(binary))+
@@ -603,6 +635,8 @@ class DonorFitTests(unittest.TestCase):
                 self.assertEqual(attachment['kind'],'other')
                 np.testing.assert_allclose(attachment['position'],np.asarray(eye)+inverse_view@(np.asarray(source_position)-[.1,.9,.2])*scale,atol=1e-7)
             self.assertNotIn('cockpit_cockpit_eye',report['sockets'])
+            self.assertNotIn('cockpit_Flat',report['sockets'])
+            self.assertTrue(any(row.startswith('cockpit_Flat: left out') for row in report['warnings']))
             # Sockets are places and directions, so the fit's scale must not be left in them.
             np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,:3],np.eye(3),atol=1e-7)
             np.testing.assert_allclose(np.asarray(report['cockpit_to_fit']).reshape(4,4)[:3,:3],inverse_view*scale,atol=1e-7)

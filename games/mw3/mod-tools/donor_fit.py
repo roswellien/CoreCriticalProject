@@ -340,6 +340,9 @@ def seed_rigid_attachments(scene, reader, skeleton):
     return assignments
 
 
+LEG_JOINTS = ("Thigh_", "Calf_", "Foot0_")
+
+
 def select_joints(skeleton, aliases, direct, canonical_data, settings):
     """Pick the source joint each canonical bone turns around.
 
@@ -359,6 +362,9 @@ def select_joints(skeleton, aliases, direct, canonical_data, settings):
         matches = [key for key, owner in direct.items() if owner == name]
         named = [key for key in matches if aliases.get(skeleton["joints"][key]["name"]) == name]
         named.sort(key=lambda key: preference[skeleton["joints"][key]["name"]])
+        # A pivot is no help for a leg: its joints also say which way the knee bends.
+        _check(bool(named) or len(matches) <= 1 or not name.startswith(LEG_JOINTS), name,
+               f"Joints {', '.join(matches)} all belong to this bone. Keep one.", matches)
         # Guessing between unnamed joints could quietly move a hip to the ground.
         _check(bool(named) or len(matches) <= 1 or name in settings.get("pivots", {}), name,
                f"Joints {', '.join(matches)} all belong to this bone. Keep one, or give the bone a pivot.", matches)
@@ -659,7 +665,7 @@ def _check_output_height(scene, target, tolerance, lod):
     return error
 
 
-def cockpit_sockets(reader, transform, owner, occupied):
+def cockpit_sockets(reader, transform, owner, occupied, warnings):
     """Keep normalized cockpit attachments, including HUD and target displays."""
     nodes = reader.doc.get("nodes", [])
     result, visited = {}, set()
@@ -687,8 +693,13 @@ def cockpit_sockets(reader, transform, owner, occupied):
                 if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",preferred) and preferred not in occupied and preferred not in result:
                     key = preferred
             _check((primary or key not in occupied) and key not in result,key,"Cockpit socket ID collision; rename the source marker.")
-            fitted = _without_scale(transform @ world, key)
-            result[key] = dict(owner=owner,kind=kind,position=_position(fitted),transform=fitted.reshape(-1).tolist())
+            fitted = transform @ world
+            # The main camera has to exist. Any other marker can be left out, as on the outside.
+            if primary or _has_direction(fitted):
+                fitted = _without_scale(fitted, key)
+                result[key] = dict(owner=owner,kind=kind,position=_position(fitted),transform=fitted.reshape(-1).tolist())
+            else:
+                warnings.append(f"{key}: left out, because its source frame has no size and so no direction.")
         for child in node.get("children", []):
             visit(child,world,depth+1)
     scene = reader.doc["scenes"][reader.doc.get("scene",0)]
@@ -744,8 +755,12 @@ def run_donor_fit(request_path, *, blender=None):
     if skeleton["joints"]:
         selected = select_joints(skeleton,table["aliases"],direct,canonical,settings)
         for key, owner in settings.get("joint_mappings",{}).items():
+            if owner in settings.get("pivots",{}):
+                continue
             if owner in selected and selected[owner] != key:
                 warnings.append(f"{key}: moves with {owner}, which still turns around {selected[owner]}.")
+        for name in sorted(set(direct.values())-set(selected)):
+            warnings.append(f"{name}: turns around your pivot and keeps the pose it has in the file. Check it in the preview.")
         originals, posed = pose_source(skeleton,selected,canonical,references,basis,settings)
         chicken = _knee_kind(selected, originals, basis)
         wanted = str(_definition_value(definition,"chicken")).lower() in ("true","1")
@@ -880,7 +895,7 @@ def run_donor_fit(request_path, *, blender=None):
             anchors = [key for key,joint in skeleton["joints"].items() if joint["name"]=="Cockpit"]
             if anchors:
                 anchor = (source_to_fit @ posed[anchors[0]])[:3,3]
-                source_camera = _array(cockpit_sockets(cockpit_reader,np.eye(4),"Torso_Pitch",set())["cockpit_scene_eye"]["transform"])
+                source_camera = _array(cockpit_sockets(cockpit_reader,np.eye(4),"Torso_Pitch",set(),[])["cockpit_scene_eye"]["transform"])
                 rotation = source_camera[:3,:3].copy()
                 lengths = np.linalg.norm(rotation,axis=0)
                 _check(bool(np.all(lengths>1e-10)),"cockpit_scene_eye","The source camera has a singular frame.")
@@ -955,7 +970,7 @@ def run_donor_fit(request_path, *, blender=None):
             transform = _without_scale(cockpit_transform @ _translation(cockpit_eye), key)
             sockets[key] = dict(owner=mapping.get(anchors[0],"Torso_Pitch") if anchors else "Torso_Pitch",
                                 kind="cockpit-eye",position=_position(transform),transform=transform.reshape(-1).tolist())
-            sockets.update(cockpit_sockets(cockpit_reader,cockpit_transform,sockets[key]["owner"],set(sockets)))
+            sockets.update(cockpit_sockets(cockpit_reader,cockpit_transform,sockets[key]["owner"],set(sockets),warnings))
         seams = {}
         face_owners = {face["part"]:face["owner"] for face in face_ids.values()}
         motion = _seam_motion(canonical,canonical_positions,preset["articulation_degrees"])
