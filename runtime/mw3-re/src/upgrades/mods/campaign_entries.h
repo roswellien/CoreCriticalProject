@@ -29,8 +29,11 @@ struct CampaignEntry {
   std::string id;        // its folder under campaigns\: "mw3", "ia", "<mod>" or "<mod>~<campaign id>"
   std::string name;      // shown
   std::string mod;       // the mod it is (imported, copy); "" for the game's own and Instant Action
-  std::string campaign;  // the mod's campaign= id; "" when the mod plays the game's own campaign over its files
+  std::string campaign;  // the mod's own campaign= id; "" when it has none (then see played_campaign)
   std::string base;      // the entry it is built on: a copy's base=, a mod over the game's own files "mw3"
+  // The campaign file it plays: its own, or for a copy without one that of the campaign it was copied from
+  // (through any copies between). Both "" when it plays the game's own campaign. Set by campaign_entries().
+  std::string played_mod, played_campaign;
   std::string error;     // why it cannot be played (its campaign file does not read), "" when it can
   bool missing = false;  // its folder is there, its mod is not: listed so its saves stay in reach
 };
@@ -60,6 +63,7 @@ std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t t
 // Every entry: the game's own, then the mods' (by folder; a campaign mod's
 // each campaign=, or the mod itself over the game's campaign), then the
 // folders under campaigns\ with our marker whose mod is gone (`missing`).
+// A copy of a campaign that is gone or does not read has an `error`.
 std::vector<CampaignEntry> campaign_entries(const std::string& write_dir);
 const CampaignEntry* find_entry(const std::vector<CampaignEntry>& all, const std::string& id);
 

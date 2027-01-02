@@ -8345,6 +8345,7 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
 
 #include "camera_history_checks.inc"
 #include "temporal_inputs_checks.inc"
+#include "fsr_upscale_checks.inc"
 
 int main(int argc, char **argv) {
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--screen-2d-contract") {
@@ -8374,6 +8375,7 @@ int main(int argc, char **argv) {
   bool camera_history_check = false;
   bool temporal_inputs_check = false;
   bool fsr_probe = false;
+  bool fsr_upscale_check = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool native_alpha_omission_check = false;
   bool native_alpha_review_check = false, alpha_accounting_check = false, alpha_versions_check = false;
@@ -8392,6 +8394,8 @@ int main(int argc, char **argv) {
       camera_history_check = true;
     else if (option == "--temporal-inputs")
       temporal_inputs_check = true;
+    else if (option == "--fsr-upscale")
+      fsr_upscale_check = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
     else if (option == "--lens-flare")
@@ -8448,7 +8452,7 @@ int main(int argc, char **argv) {
                     "[--menu-ripple|--lens-flare|--scene-overlap|--native-sky|"
                     "--night-visibility|"
                     "--prepared|--materials|--scene-bindings|--producer-view|--pom] "
-                    "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
+                    "[--quality MODE] [--fsr-upscale] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
   }
@@ -8468,6 +8472,26 @@ int main(int argc, char **argv) {
 #else
     std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK; "
                          "configure with -DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>\n");
+#endif
+    SDL_Quit();
+    return result;
+  }
+  if (fsr_upscale_check) {
+    int result = 1;
+#if defined(MW3_FIDELITYFX_SDK)
+    auto *fsr_window = SDL_CreateWindow("FSR checks", 32, 32,
+                                        SDL_WINDOW_HIDDEN | (native_wsi ? SDL_WINDOW_VULKAN : 0));
+    try {
+      require(fsr_window != nullptr, SDL_GetError());
+      check_fsr_upscale(fsr_window, native_wsi ? sdlfe::RendererBackend::core_critical_wsi
+                                               : sdlfe::RendererBackend::core_critical_dxgi);
+      std::puts("PASS FSR upscale");
+      result = 0;
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "FAIL: %s\n", error.what());
+    }
+#else
+    std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK\n");
 #endif
     SDL_Quit();
     return result;
@@ -8634,6 +8658,7 @@ int main(int argc, char **argv) {
         check_campaign_fog_color();
         check_model_sky_eye();
         check_distance_fog(window, backend);
+        check_model_texture_filtering(window, backend);
         check_owned_rigid_capture(window, backend);
         check_strict_geometry(window, backend);
         check_gpu_screen_2d(window, backend);

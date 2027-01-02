@@ -606,6 +606,68 @@ void check_radial_model_views(SDL_Window *window, sdlfe::RendererBackend backend
     }
 }
 
+// Ground and buildings must get the player's texture filtering. Without it every
+// pixel of distant ground picks one texel of the full-size picture and flickers.
+void check_model_texture_filtering(SDL_Window *window, sdlfe::RendererBackend backend) {
+    // Left half black, right half white. The square below fits one whole copy of
+    // the picture into each pixel, so the exact average would be mid grey (127). Filtering
+    // leans half a step to the sharper side (Renderer::sampler), which blends in the two
+    // pixel copy of the picture: 159. An unfiltered read gives plain white (255).
+    constexpr int texture_size = 64;
+    std::vector<std::uint8_t> halves(texture_size * texture_size * 4, 255);
+    for (int y = 0; y < texture_size; ++y)
+        for (int x = 0; x < texture_size / 2; ++x)
+            for (int channel = 0; channel < 3; ++channel)
+                halves[std::size_t((y * texture_size + x) * 4 + channel)] = 0;
+    const float positions[]{-1, -1, 2, 1, -1, 2, 1, 1, 2, -1, 1, 2};
+    const std::uint32_t indices[]{3, 2, 1, 0};
+    // The eighth keeps pixel centres off the black/white border, where even an
+    // unfiltered read would blend to grey.
+    constexpr float first = .125f, last = 16.125f;
+    const float uv[]{first, first, last, first, last, last, first, last};
+    const auto square = cc::geometry::register_resource(
+        positions, 4, nullptr, 0, {{4, indices, nullptr, uv, false, true}});
+    std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    platform::ModelDrawContext context;
+    context.model_to_camera = context.model_to_world = matrix.data();
+    context.ordinary = true;
+    context.near_z = context.clip_near = 1;
+    context.far_z = 10;
+    context.fx_near = context.fy_near = 16;
+    context.cx = context.cy = 16;
+    for (const char *mode : {"partial", "cpu-reference"}) {
+        for (const char *anisotropy : {"1", "16"}) {
+            sdlfe::CoreCriticalQuality quality;
+            quality.anisotropy = anisotropy;
+            sdlfe::CoreCriticalAssets assets;
+            assets.geometry = mode;
+            auto renderer = make_check_renderer(window, backend, quality, assets);
+            renderer->set_viewport(0, 0, 32, 32);
+            renderer->begin_scene();
+            renderer->clear(true, 0, 0, 255);
+            cc::geometry::Material material;
+            material.texture =
+                renderer->create_texture(texture_size, texture_size, halves.data(), 0);
+            require(renderer->submit_model_geometry(square, context, {material}, {}) ==
+                        cc::geometry::Submission::submitted,
+                    "Filtered model geometry was not submitted");
+            renderer->end_scene();
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(renderer->read_back(&pixels, &width, &height) && width == 32 && height == 32,
+                    "Filtered model readback extent changed");
+            const auto green = (pixels[16 * 32 + 16] >> 8) & 255U;
+            const bool filtering_on = std::string_view(anisotropy) != "1";
+            const bool right_shade = filtering_on ? green >= 148 && green <= 170 : green >= 248;
+            const std::string message = std::string("Model texture filtering is wrong: geometry=") +
+                                        mode + " anisotropy=" + anisotropy +
+                                        " green=" + std::to_string(green);
+            require(right_shade, message.c_str());
+            renderer->release_texture(material.texture);
+        }
+    }
+}
+
 void check_distance_fog(SDL_Window *window, sdlfe::RendererBackend backend) {
     const auto saved_fog = zmod::fog();
     const auto saved_calc = zmod::fog_calc();

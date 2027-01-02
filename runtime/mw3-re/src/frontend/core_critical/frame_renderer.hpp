@@ -108,6 +108,15 @@ struct StagingTestState {
 StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // Whether this renderer prepares scenes while the GPU draws earlier ones (#1150).
 bool scene_overlap(VulkanFrameRenderer &renderer);
+// What the renderer really runs with after trying the player's upscaler (#869).
+struct UpscalerTestState {
+  bool fsr{}, temporal_inputs{}, fxaa{};
+  unsigned samples_x{}, world_scale_percent{};
+  std::string fsr_version; // empty until FSR was created
+  bool failed{}, reduced_world_active{};
+  std::uint64_t upscaled_frames{};
+};
+UpscalerTestState upscaler_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
@@ -274,6 +283,11 @@ struct TemporalInputsTestReadback {
   std::vector<float> depth;
   std::vector<std::array<float, 2>> motion;
   std::vector<std::uint8_t> validity;
+  std::vector<std::uint8_t> reactive;
+  std::vector<std::array<float, 2>> fsr_motion;
+  std::vector<std::uint8_t> fsr_reactive;
+  std::vector<std::uint8_t> fallback_reason;
+  std::array<bool, 2> reset_required{};
 };
 TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer);
 } // namespace testing

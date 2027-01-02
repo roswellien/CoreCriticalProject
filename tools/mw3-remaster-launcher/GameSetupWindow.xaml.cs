@@ -163,13 +163,12 @@ public partial class GameSetupWindow : Window
             ? $"Install from ISO: {IsoPath.Text.Trim()}\nEnglish 1.2 patch: {PatchPath.Text.Trim()}\nDestination: {DestinationPath.Text.Trim()}"
             : "Verify existing installation: " + ExistingPath.Text.Trim();
         var windowMode = g.WindowMode switch { "fullscreen_windowed" => "Borderless fullscreen", "fullscreen" => "Fullscreen exclusive", _ => "Windowed" };
-        var aa = g.AntiAliasing switch { "off" or "1" => "Off", "fxaa" => "FXAA", _ => g.AntiAliasing + "x SSAA" };
         var pom = g.PomQuality switch { "low" => "Low", "high" => "High", _ => "Off" };
         var optionalEffects = OptionalEffectsReviewText(g,
             SetupGraphics.SupportsEnhancedExplosions,
             SetupGraphics.SupportsWorldRain,
             SetupGraphics.SupportsCanopyDrops);
-        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\nAA: {aa} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)} · Missile exhaust: {(g.MissileExhaust ? "On" : "Off")}\n{NightVisibilityReviewText(g.NightVisibility, SetupGraphics.SupportsNightVisibility)} · {DaytimeLightingReviewText(g.DaytimeLighting, SetupGraphics.SupportsDaytimeLighting && g.DynamicLighting)}\n{optionalEffects}";
+        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\n{UpscalingReviewText(g, SetupGraphics.SupportsFsrUpscaling)}\n{AntiAliasingReviewText(g, SetupGraphics.SupportsFsrUpscaling)} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)} · Missile exhaust: {(g.MissileExhaust ? "On" : "Off")}\n{NightVisibilityReviewText(g.NightVisibility, SetupGraphics.SupportsNightVisibility)} · {DaytimeLightingReviewText(g.DaytimeLighting, SetupGraphics.SupportsDaytimeLighting && g.DynamicLighting)}\n{optionalEffects}";
         ReviewPacks.Text = SelectedPacks.Length == 0 ? "None — start with stock content." : string.Join(Environment.NewLine, SelectedPacks.Select(Path.GetFileName));
         ReviewPacks.Text += Environment.NewLine + "Pack folder: " + PackFolderPath.Text.Trim();
         ContinueButton.Content = fromMedia ? "Install game" : "Verify and finish setup";
@@ -186,6 +185,26 @@ public partial class GameSetupWindow : Window
             : (!supportsDrops || !supportsWeather) ? "Saved (unavailable)"
             : g.WorldRain ? "On" : "Saved (off while Enhanced Weather is off)";
         return $"Enhanced Explosions: {explosions} · Enhanced Weather: {weather} · Cockpit Raindrops: {drops}";
+    }
+
+    public static string UpscalingReviewText(GraphicsPreferences g, bool supportsFsr)
+    {
+        if (g.Upscaler != "fsr") return "Upscaling: Off";
+        return "Upscaling: " + (supportsFsr
+            ? GraphicsPreferences.FsrDisplayName(g.UpscaleMode) : "Saved (unavailable)");
+    }
+
+    /// <summary>With FSR on, saved anti-aliasing applies only if FSR cannot run (#869).</summary>
+    public static string AntiAliasingReviewText(GraphicsPreferences g, bool supportsFsr)
+    {
+        var savedChoice = g.AntiAliasing switch
+        {
+            "off" or "1" => "Off",
+            "fxaa" => "FXAA",
+            _ => g.AntiAliasing + "x SSAA"
+        };
+        var fsrActive = g.Upscaler == "fsr" && supportsFsr;
+        return fsrActive ? $"AA: By FSR ({savedChoice} if FSR cannot run)" : "AA: " + savedChoice;
     }
 
     public static string DaytimeLightingReviewText(bool enabled, bool available)

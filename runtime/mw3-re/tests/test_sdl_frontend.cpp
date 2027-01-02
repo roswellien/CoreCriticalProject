@@ -198,6 +198,12 @@ TEST(sdl_restart_keeps_launcher_policy_and_drops_stock_destination) {
   EXPECT((sdlfe::restart_args(training, mp) == V{"--launcher-ticks", "--entry", "mp", "--entry-mp", "--restarted"}));
 }
 
+TEST(sdl_restart_log_hides_server_addresses) {
+  using V = std::vector<std::string>;
+  EXPECT((sdlfe::args_for_log({"--net-lan", "192.0.2.1:27930", "--open-mp", "--join", "192.0.2.2", "--net-lan"}) ==
+          V{"--net-lan", "<address>", "--open-mp", "--join", "<address>", "--net-lan"}));
+}
+
 TEST(sdl_restart_launcher_plain_modes_keep_stock_policy) {
   using V = std::vector<std::string>;
   const V start = {"--launcher-ticks", "--entry", "mp", "--entry-mp", "--entry-pilot", "Old"};

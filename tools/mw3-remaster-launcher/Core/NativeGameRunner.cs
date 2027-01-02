@@ -407,6 +407,7 @@ public sealed class NativeGameRunner
             throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
         if (settings.NightVisibility is not ("off" or "low" or "medium" or "high"))
             throw new InvalidOperationException("Unknown night visibility level: " + settings.NightVisibility);
+        var upscaling = GraphicsPreferences.SavedUpscaling(settings);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -463,7 +464,12 @@ public sealed class NativeGameRunner
                 NightVisibility = settings.NightVisibility,
                 SupportsNightVisibility = contract.SupportsNightVisibility,
                 DaytimeLighting = settings.DaytimeLighting && settings.DynamicLighting,
-                SupportsDaytimeLighting = contract.SupportsDaytimeLighting
+                SupportsDaytimeLighting = contract.SupportsDaytimeLighting,
+                Upscaler = upscaling.Upscaler,
+                UpscaleMode = upscaling.Mode,
+                UpscaleSharpness = upscaling.Sharpness,
+                FsrVersion = upscaling.FsrVersion,
+                SupportsFsrUpscaling = contract.SupportsFsrUpscaling
             }
         };
     }
@@ -490,6 +496,7 @@ public sealed class NativeGameRunner
         var launchClock = Stopwatch.StartNew();
         void Log(string line)
         {
+            line = PlaytestDiagnostics.RedactAddressArgument(line);
             lock (logLock)
             {
                 if (!logCreated) pendingLog.Add(line);

@@ -258,6 +258,12 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+        <!-- The template above looks the same enabled or not, so dim unavailable choices. -->
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.5" />
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <!-- Window Chrome Control Button Style -->

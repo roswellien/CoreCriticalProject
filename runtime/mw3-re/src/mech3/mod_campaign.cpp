@@ -177,12 +177,11 @@ std::string campaign_pilots_dir(const ModCampaign& c) { return std::string(kEntr
 
 namespace {
 std::unique_ptr<ModCampaign> g_entered;
+std::string g_entered_entry;  // the entry it was entered as: its own, or a copy's (#1365)
 
-// Its entry (upgrades/mods/campaign_entries.h): the game's pilots folder in it (the original's
-// separators) and the entry's folder on disk, our marker in it.
+// Its entry (upgrades/mods/campaign_entries.h), and an entry's folder on disk, our marker in it.
 std::string entry_id(const ModCampaign& c) { return c.mod + "~" + c.id; }
-std::string game_folder(const ModCampaign& c) { return entry_pilots_folder(entry_id(c)); }
-fs::path disk_folder(const ModCampaign& c) { return fs::path(zutl::write_path((std::string(kEntriesFolder) + "\\" + entry_id(c)).c_str())); }
+fs::path disk_folder(const std::string& entry) { return fs::path(zutl::write_path((std::string(kEntriesFolder) + "\\" + entry).c_str())); }
 
 // Every pilot let go, each saved while dirty (its destructor), as a new start finds them. Nothing of ours keeps
 // a pointer to one: the current pilot and every pilot screen's chosen are cleared first (FIX (bug): the screen's
@@ -197,18 +196,19 @@ void drop_pilots() {
 
 const ModCampaign* entered_campaign() { return g_entered.get(); }
 
-bool campaign_enter(const ModCampaign& c, std::string* why) {
+bool campaign_enter(const ModCampaign& c, std::string* why, const std::string& entry) {
   CampaignEntry e;
-  e.kind = CampaignEntry::kImported, e.id = entry_id(c), e.name = c.name, e.mod = c.mod, e.campaign = c.id;
-  const fs::path dir = disk_folder(c);
+  e.kind = CampaignEntry::kImported, e.id = entry.empty() ? entry_id(c) : entry, e.name = c.name, e.mod = c.mod, e.campaign = c.id;
+  const fs::path dir = disk_folder(e.id);
   if (!entry_ensure(dir.parent_path().parent_path().string(), e, why)) return false;  // the write dir, two up
   // Entered again (the main menu comes back after each mission and opens the entry anew): the pilots are read
   // again from their files, as written at the mission's end, and the pilot who flew it is found again by name.
-  const bool again = g_entered && g_entered->mod == c.mod && g_entered->id == c.id && current_pilot();
+  const bool again = g_entered && g_entered_entry == e.id && current_pilot();
   const std::string flying = again ? current_pilot()->name : "";
   drop_pilots();
   g_entered = std::make_unique<ModCampaign>(c);
-  set_pilots_folder(game_folder(c));
+  g_entered_entry = e.id;
+  set_pilots_folder(entry_pilots_folder(e.id));
   load_pilots();
   if (!flying.empty()) current_pilot() = find_pilot(flying.c_str());
   return true;
@@ -217,18 +217,19 @@ bool campaign_enter(const ModCampaign& c, std::string* why) {
 void campaign_leave() {
   drop_pilots();
   g_entered.reset();
+  g_entered_entry.clear();
   set_pilots_folder("pilots");
   load_pilots();
 }
 
 bool campaign_pilots_remove(const ModCampaign& c, const std::function<bool()>& confirm, std::string* why) {
-  const fs::path dir = disk_folder(c);
+  const fs::path dir = disk_folder(entry_id(c));
   std::error_code ec;
   auto refuse = [&](const std::string& w) {
     if (why) *why = w;
     return false;
   };
-  if (g_entered && g_entered->mod == c.mod && lower(g_entered->id) == lower(c.id)) return refuse("the campaign is entered");
+  if (g_entered && lower(g_entered_entry) == lower(entry_id(c))) return refuse("the campaign is entered");
   if (!fs::is_directory(dir, ec)) return refuse("no pilots for it");
   if (!fs::is_regular_file(dir / kCampaignMarker, ec)) return refuse(dir.generic_string() + " has no " + kCampaignMarker + ": not the game's");
   if (!confirm || !confirm()) return refuse("not confirmed");

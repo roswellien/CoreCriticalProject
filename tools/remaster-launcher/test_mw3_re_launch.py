@@ -1525,6 +1525,78 @@ class NativePreviewPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be Boolean"):
             self.plan(self.request(supports_night_visibility=1))
 
+    def test_fsr_upscaling_needs_a_runtime_that_has_it(self):
+        # #869: a runtime without FSR would refuse the flags, so it gets a reason instead.
+        def skipped(result):
+            return [item for item in result["skipped_features"] if item["feature"] == "upscaler"]
+
+        def value_after(argv, flag):
+            return argv[argv.index(flag) + 1]
+
+        fsr_only_flags = ("--cc-upscale-mode", "--cc-upscale-sharpness", "--cc-fsr-version")
+        all_flags = ("--cc-upscaler", *fsr_only_flags)
+        for mode in ("native", "quality", "balanced", "performance"):
+            for sharpness in ("auto", 0, 25, 100):
+                for version in ("auto", "3"):
+                    with self.subTest(mode=mode, sharpness=sharpness, version=version):
+                        result = self.plan(self.request(
+                            upscaler="fsr", upscale_mode=mode, upscale_sharpness=sharpness,
+                            fsr_version=version, supports_fsr_upscaling=True))
+                        argv = result["argv"]
+                        self.assertEqual(value_after(argv, "--cc-upscaler"), "fsr")
+                        self.assertEqual(value_after(argv, "--cc-upscale-mode"), mode)
+                        self.assertEqual(value_after(argv, "--cc-upscale-sharpness"),
+                                         str(sharpness))
+                        self.assertEqual(value_after(argv, "--cc-fsr-version"), version)
+                        self.assertEqual(skipped(result), [])
+
+        defaults = self.plan(self.request(upscaler="fsr", supports_fsr_upscaling=True))["argv"]
+        self.assertEqual([value_after(defaults, flag) for flag in all_flags],
+                         ["fsr", "quality", "auto", "auto"])
+
+        turned_off = self.plan(self.request(upscaler="off", upscale_mode="balanced",
+                                            supports_fsr_upscaling=True))
+        self.assertEqual(value_after(turned_off["argv"], "--cc-upscaler"), "off")
+        for flag in fsr_only_flags:
+            self.assertNotIn(flag, turned_off["argv"])
+        self.assertEqual(skipped(turned_off), [])
+
+        older = self.plan(self.request(upscaler="fsr"))
+        untouched = self.plan(self.request())
+        for flag in all_flags:
+            self.assertNotIn(flag, older["argv"])
+            self.assertNotIn(flag, untouched["argv"])
+        self.assertEqual(skipped(older), [{
+            "feature": "upscaler",
+            "reason": "The installed game version has no FSR upscaling. Update the game.",
+        }])
+        self.assertEqual(skipped(untouched), [])
+
+    def test_fsr_upscaling_keeps_the_saved_anti_aliasing(self):
+        # #869: the game falls back to this anti-aliasing when FSR cannot run.
+        for antialiasing in ("off", "fxaa", "2", "4"):
+            for upscaler in ("off", "fsr"):
+                with self.subTest(aa=antialiasing, upscaler=upscaler):
+                    without_fsr = self.plan(dict(self.request(), aa=antialiasing))["argv"]
+                    request = self.request(upscaler=upscaler, supports_fsr_upscaling=True)
+                    argv = self.plan(dict(request, aa=antialiasing))["argv"]
+                    self.assertEqual(argv[argv.index("--cc-aa") + 1],
+                                     without_fsr[without_fsr.index("--cc-aa") + 1])
+
+    def test_fsr_upscaling_refuses_unknown_choices(self):
+        refused = {
+            "upscaler": ("dlss", "FSR", "", True, None),
+            "upscale_mode": ("ultra", "Quality", 1, None),
+            "upscale_sharpness": (-1, 101, 50.0, "50", "Auto", True, False, None),
+            "fsr_version": ("4", "3.1", 3, None),
+            "supports_fsr_upscaling": (1, "true", None),
+        }
+        for field, bad_values in refused.items():
+            for bad in bad_values:
+                # Refused even while the upscaler is off, like every other preview field.
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    self.plan(self.request(**{field: bad}))
+
     def test_daytime_lighting_needs_a_runtime_that_has_it(self):
         # #1287: like Night Visibility, an older runtime gets a reason instead of the flag.
         def skipped(result):
