@@ -157,6 +157,18 @@
             <CheckBox x:Name="ChkUpscaledCutscenes" Content="Upscaled cutscenes" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
                       ToolTip="Plays HD cutscenes from an enabled cinematics pack in place of the originals, where the pack has a clip." />
             <TextBlock Text="Plays the intro, campaign, mission and ending cutscenes in HD wherever an enabled cinematics pack has a verified clip for them. Cutscenes without one, or with the setting off, play the originals." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="Ammo:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboAmmoMultiplier" Margin="0,0,0,6"
+                      SelectionChanged="ControlChanged" AutomationProperties.Name="Ammo">
+                <ComboBoxItem Content="0.5x" Tag="0.5" />
+                <ComboBoxItem Content="1x (Default)" Tag="1" />
+                <ComboBoxItem Content="1.5x" Tag="1.5" />
+                <ComboBoxItem Content="2x" Tag="2" />
+                <ComboBoxItem Content="3x" Tag="3" />
+            </ComboBox>
+            <TextBlock Text="Scales the rounds your mech and your lancemates carry for ammo-based weapons and AMS in campaign missions. Training, Instant Action, multiplayer and benchmark runs always use the original counts." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock x:Name="TxtAmmoMultiplierStatus" Visibility="Collapsed" FontSize="11"
+                       Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
         </StackPanel>
 
         <StackPanel x:Name="SectionAccessibility" Visibility="Collapsed">

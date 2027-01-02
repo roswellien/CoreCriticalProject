@@ -168,7 +168,9 @@ public partial class GameSetupWindow : Window
             SetupGraphics.SupportsEnhancedExplosions,
             SetupGraphics.SupportsWorldRain,
             SetupGraphics.SupportsCanopyDrops);
-        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\n{UpscalingReviewText(g, SetupGraphics.SupportsFsrUpscaling)}\n{AntiAliasingReviewText(g, SetupGraphics.SupportsFsrUpscaling)} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)} · Missile exhaust: {(g.MissileExhaust ? "On" : "Off")}\n{NightVisibilityReviewText(g.NightVisibility, SetupGraphics.SupportsNightVisibility)} · {DaytimeLightingReviewText(g.DaytimeLighting, SetupGraphics.SupportsDaytimeLighting && g.DynamicLighting)}\n{optionalEffects}";
+        var ammo = AmmoMultiplierReviewText(g.AmmoMultiplier,
+            SetupGraphics.SupportsAmmoMultiplier);
+        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\n{UpscalingReviewText(g, SetupGraphics.SupportsFsrUpscaling)}\n{AntiAliasingReviewText(g, SetupGraphics.SupportsFsrUpscaling)} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)} · Missile exhaust: {(g.MissileExhaust ? "On" : "Off")}\n{NightVisibilityReviewText(g.NightVisibility, SetupGraphics.SupportsNightVisibility)} · {DaytimeLightingReviewText(g.DaytimeLighting, SetupGraphics.SupportsDaytimeLighting && g.DynamicLighting)} · {ammo}\n{optionalEffects}";
         ReviewPacks.Text = SelectedPacks.Length == 0 ? "None — start with stock content." : string.Join(Environment.NewLine, SelectedPacks.Select(Path.GetFileName));
         ReviewPacks.Text += Environment.NewLine + "Pack folder: " + PackFolderPath.Text.Trim();
         ContinueButton.Content = fromMedia ? "Install game" : "Verify and finish setup";
@@ -218,6 +220,14 @@ public partial class GameSetupWindow : Window
         var levelName = level switch { "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Off" };
         var unavailable = level != "off" && !supported;
         return "Night Visibility: " + (unavailable ? "Saved (unavailable)" : levelName);
+    }
+
+    /// <summary>#1446: 1x is the original ammo count, so it reads the same with or without a
+    /// runtime that has the capability; any other multiplier is saved, not active, without it.</summary>
+    public static string AmmoMultiplierReviewText(string value, bool supported)
+    {
+        var unavailable = value != "1" && !supported;
+        return "Ammo: " + (unavailable ? "Saved (unavailable)" : value + "x");
     }
 
     public static string MechNormalMapsReviewText(string level) => "Mech normal maps: " + (level switch

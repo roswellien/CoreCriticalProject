@@ -71,7 +71,7 @@ internal static class BenchmarkRunnerChecks
             var settings = new LauncherSettings { FogDistance = fog, DrawDistance = 1600,
                 PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true,
                 PerformanceMonitor = true, NightVisibility = "high", DynamicLighting = true,
-                DaytimeLighting = true,
+                DaytimeLighting = true, AmmoMultiplier = "3",
                 Upscaler = "fsr", UpscaleMode = "performance" };
             var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 1600,
                 Array.Empty<string>(), Array.Empty<string>(),
@@ -82,7 +82,7 @@ internal static class BenchmarkRunnerChecks
                     Preview = play.Preview! with { PerformanceMonitor = false,
                         NightVisibility = "off",
                         DaytimeLighting = false,
-                        Upscaler = "off" } },
+                        Upscaler = "off", AmmoMultiplier = "1" } },
                 root, root, "native-preview");
             var actual = Mw3ReLaunchRequest.Create(contract, benchmark, root, root, "native-preview");
             Check(JsonNode.DeepEquals(JsonNode.Parse(expected), JsonNode.Parse(actual)), "Current request differs from Play");
@@ -95,6 +95,10 @@ internal static class BenchmarkRunnerChecks
             // The request leaves the level out when it is Off and the runtime lacks the feature.
             var nightVisibility = preview["night_visibility"]?.GetValue<string>() ?? "off";
             Check(nightVisibility == "off", "The benchmark would measure the Night Visibility pass");
+            // #1446: the runtime does not refuse the flag in a benchmark, so the launcher forces
+            // the original counts; the field is left out when it is "1" and the runtime lacks it.
+            var ammoMultiplier = preview["ammo_multiplier"]?.GetValue<string>() ?? "1";
+            Check(ammoMultiplier == "1", "The benchmark would measure a scaled ammo count");
             Check(preview["daytime_lighting"]?.GetValue<bool>() != true, "The benchmark would run in Daytime Lighting");
             // #869: this runtime has FSR and Play uses it, but the game refuses a scored
             // run with it.

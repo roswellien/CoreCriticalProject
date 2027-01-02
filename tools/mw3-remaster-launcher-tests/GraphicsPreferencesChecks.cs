@@ -156,6 +156,30 @@ static class GraphicsPreferencesChecks
             catch (InvalidOperationException) { rejectedNightVisibility = true; }
             if (!rejectedNightVisibility)
                 throw new Exception("An unknown Night Visibility level passed validation.");
+            // #1446: the ammo multiplier defaults to 1x, persists, and old settings load as 1x.
+            if (choice.AmmoMultiplier != "1" || new LauncherSettings().AmmoMultiplier != "1")
+                throw new Exception("The ammo multiplier must default to 1x.");
+            (choice with { AmmoMultiplier = "2" }).ApplyTo(settings.Current);
+            settings.Save();
+            var reloadedAmmo = GraphicsPreferences.From(new SettingsManager(root, root).Current);
+            if (reloadedAmmo.AmmoMultiplier != "2")
+                throw new Exception("The ammo multiplier did not persist.");
+            var savedJson = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+            if (!savedJson.Remove("AmmoMultiplier"))
+                throw new Exception("The saved settings file has no AmmoMultiplier entry.");
+            File.WriteAllText(savedSettingsPath, savedJson.ToJsonString());
+            if (new SettingsManager(root, root).Current.AmmoMultiplier != "1")
+                throw new Exception("Settings saved before the Ammo setting must load as 1x.");
+            // A hand-edited value must not block play: the helper reads it as 1x, so the panel
+            // and the launch agree.
+            var handEdited = new LauncherSettings { AmmoMultiplier = "4" };
+            if (GraphicsPreferences.SavedAmmoMultiplier(handEdited) != "1")
+                throw new Exception("An unknown saved ammo multiplier did not read as 1x.");
+            var rejectedAmmoMultiplier = false;
+            try { (choice with { AmmoMultiplier = "4" }).Validate(); }
+            catch (InvalidOperationException) { rejectedAmmoMultiplier = true; }
+            if (!rejectedAmmoMultiplier)
+                throw new Exception("An unknown ammo multiplier passed validation.");
             // #1049: enhanced explosions, world weather and canopy raindrops default off, persist
             // across restart, preserve canopy drops while weather is off, and load off from legacy files.
             if (choice.EnhancedExplosions || choice.WorldRain || choice.CanopyDrops ||

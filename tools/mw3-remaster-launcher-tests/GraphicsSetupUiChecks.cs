@@ -135,7 +135,8 @@ static class GraphicsSetupUiChecks
                 "ChkShadows", "ComboPomQuality", "ComboMechNormalMaps", "ChkLoadCache", "ChkRenderThread"],
             ["Effects"] = ["ChkEnhancedExplosions", "ChkMissileExhaust", "ChkWorldRain", "ChkCanopyDrops",
                 "ChkWaterDetail", "ChkCloudDetail"],
-            ["Gameplay"] = ["ChkHeadlights", "ChkUpscaledCutscenes", "ChkCdAudio"],
+            ["Gameplay"] = ["ChkHeadlights", "ChkUpscaledCutscenes",
+                "ComboAmmoMultiplier", "ChkCdAudio"],
             ["Accessibility"] = ["ComboNightVisibility", "ChkDaytimeLighting"],
             ["System"] = ["TxtGamePath", "BtnImportMedia", "ChkAutomaticUpdateChecks", "BtnAddToSteam"],
             ["Support"] = ["Open Logs", "Export Report...", "Save Backups...", "ChkAutomaticCrashReports",
@@ -426,7 +427,7 @@ static class GraphicsSetupUiChecks
     {
         var supportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-supported"),
             explosions: true, rain: true, canopy: true, nightVisibility: true,
-            daytimeLighting: true, fsrUpscaling: true);
+            daytimeLighting: true, fsrUpscaling: true, ammoMultiplier: true);
         var unsupportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-unsupported"),
             explosions: false, rain: false, canopy: false);
         var rainOnlyRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-rain-only"),
@@ -522,6 +523,28 @@ static class GraphicsSetupUiChecks
               GameSetupWindow.NightVisibilityReviewText("medium", false) == "Night Visibility: Saved (unavailable)" &&
               GameSetupWindow.NightVisibilityReviewText("off", false) == "Night Visibility: Off",
               "Unexpected Night Visibility review text.");
+
+        // #1446: the Ammo multiplier defaults to 1x, keeps a chosen multiplier on a runtime
+        // without the capability, and explains why there.
+        var ammoMultiplier = (ComboBox)panel.FindName("ComboAmmoMultiplier");
+        var ammoMultiplierStatus = (TextBlock)panel.FindName("TxtAmmoMultiplierStatus");
+        Check(ammoMultiplier.IsEnabled && panel.Read().AmmoMultiplier == "1" &&
+              ammoMultiplierStatus.Visibility == Visibility.Collapsed,
+              "Ammo should be enabled and default to 1x on a supported runtime.");
+        ammoMultiplier.SelectedItem = ammoMultiplier.Items.OfType<ComboBoxItem>()
+            .Single(item => (string)item.Tag == "2");
+        Check(panel.Read().AmmoMultiplier == "2",
+              "The Ammo multiplier did not reach GraphicsPreferences.");
+        panel.SetRuntimeSupport(rainOnly);
+        Check(!ammoMultiplier.IsEnabled && panel.Read().AmmoMultiplier == "2" &&
+              ammoMultiplierStatus.Visibility == Visibility.Visible &&
+              !string.IsNullOrWhiteSpace(ammoMultiplierStatus.Text),
+              "An older runtime lost the Ammo multiplier or its explanation.");
+        panel.SetRuntimeSupport(supported);
+        Check(GameSetupWindow.AmmoMultiplierReviewText("1", false) == "Ammo: 1x" &&
+              GameSetupWindow.AmmoMultiplierReviewText("2", true) == "Ammo: 2x" &&
+              GameSetupWindow.AmmoMultiplierReviewText("2", false) == "Ammo: Saved (unavailable)",
+              "Unexpected Ammo review text.");
 
         CheckUpscalingUi(panel, supported, rainOnly);
 
@@ -789,7 +812,8 @@ static class GraphicsSetupUiChecks
     }
 
     private static string CreateEffectsRuntimeFixture(string runtimeRoot, bool explosions, bool rain, bool canopy,
-        bool nightVisibility = false, bool daytimeLighting = false, bool fsrUpscaling = false)
+        bool nightVisibility = false, bool daytimeLighting = false, bool ammoMultiplier = false,
+        bool fsrUpscaling = false)
     {
         Directory.CreateDirectory(Path.Combine(runtimeRoot, "bin"));
         File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"),
@@ -860,6 +884,8 @@ static class GraphicsSetupUiChecks
         if (nightVisibility) capabilities["night-visibility"] = new System.Text.Json.Nodes.JsonArray(1);
         if (daytimeLighting) capabilities["daytime-lighting"] = new System.Text.Json.Nodes.JsonArray(1);
         if (fsrUpscaling) capabilities["fsr-upscaling"] = new System.Text.Json.Nodes.JsonArray(1);
+        if (ammoMultiplier)
+            capabilities["ammo-multiplier"] = new System.Text.Json.Nodes.JsonArray(1);
         var descriptor = new System.Text.Json.Nodes.JsonObject
         {
             ["schema_version"] = 2,

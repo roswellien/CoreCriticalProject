@@ -589,9 +589,9 @@ public static class PlaytestDiagnostics
         : new { settings.Width, settings.Height, settings.WindowMode, settings.AntiAliasing,
             settings.AnisotropicFiltering, settings.DrawDistance, settings.FogDistance,
             settings.LocalCdAudio, settings.InstantReplay, settings.PerformanceMonitor,
-            settings.RenderThread, settings.NightVisibility, settings.DynamicLighting,
-            settings.DaytimeLighting, settings.Upscaler, settings.UpscaleMode,
-            settings.UpscaleSharpness, settings.FsrVersion };
+            settings.RenderThread, settings.NightVisibility, settings.AmmoMultiplier,
+            settings.DynamicLighting, settings.DaytimeLighting, settings.Upscaler,
+            settings.UpscaleMode, settings.UpscaleSharpness, settings.FsrVersion };
 
     private static string[] SafeReadLines(string path)
     {

@@ -39,6 +39,7 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "canopy_drops", "supports_canopy_drops",
                              "performance_monitor", "supports_performance_monitor",
                              "night_visibility", "supports_night_visibility",
+                             "ammo_multiplier", "supports_ammo_multiplier",
                              "daytime_lighting", "supports_daytime_lighting",
                              "upscaler", "upscale_mode", "upscale_sharpness", "fsr_version",
                              "supports_fsr_upscaling"})
@@ -55,6 +56,9 @@ _MAX_BLAST_SHEETS_DECODED_BYTES = 256 * 1024 * 1024
 _MWFX1_MIN_LIFETIME = struct.unpack("<f", struct.pack("<f", 0.01))[0]
 # The runtime's --cc-night-visibility levels (#1283); keep in step with night_visibility.hpp.
 _PREVIEW_NIGHT_VISIBILITY = ("off", "low", "medium", "high")
+# The runtime's --cc-ammo-multiplier values (#1446); must match set_ammo_multiplier in
+# runtime/mw3-re/src/mech3/ammo_multiplier.cpp.
+_PREVIEW_AMMO_MULTIPLIERS = ("0.5", "1", "1.5", "2", "3")
 # The runtime's upscaling choices (#869). "upscaler" names which upscaler draws the world, so
 # another one can be added as a further value.
 _PREVIEW_UPSCALERS = ("off", "fsr")
@@ -1156,6 +1160,8 @@ def _preview_choices(preview):
         "supports_performance_monitor": False,
         "night_visibility": "off",
         "supports_night_visibility": False,
+        "ammo_multiplier": "1",
+        "supports_ammo_multiplier": False,
         "daytime_lighting": False,
         "supports_daytime_lighting": False,
         "upscaler": "off",
@@ -1188,7 +1194,8 @@ def _preview_choices(preview):
                   "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
                   "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops",
                   "performance_monitor", "supports_performance_monitor",
-                  "supports_night_visibility", "daytime_lighting", "supports_daytime_lighting",
+                  "supports_night_visibility", "supports_ammo_multiplier",
+                  "daytime_lighting", "supports_daytime_lighting",
                   "supports_fsr_upscaling"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
@@ -1201,6 +1208,9 @@ def _preview_choices(preview):
         raise ValueError("Native daytime lighting requires dynamic lighting")
     if choices["night_visibility"] not in _PREVIEW_NIGHT_VISIBILITY:
         raise ValueError("Native night visibility must be off, low, medium or high")
+    ammo_multiplier = choices["ammo_multiplier"]
+    if type(ammo_multiplier) is not str or ammo_multiplier not in _PREVIEW_AMMO_MULTIPLIERS:
+        raise ValueError("Native ammo multiplier must be 0.5, 1, 1.5, 2 or 3")
     if choices["upscaler"] not in _PREVIEW_UPSCALERS:
         raise ValueError("Native upscaler must be off or fsr")
     if choices["upscale_mode"] not in _PREVIEW_UPSCALE_MODES:
@@ -1756,6 +1766,14 @@ def plan_launch(request):
             skipped_features.append({
                 "feature": "night_visibility",
                 "reason": "The installed game version has no Night Visibility setting. Update the game.",
+            })
+        # The flag is passed at 1x too, so a runtime with the capability always sees the value.
+        if preview["supports_ammo_multiplier"]:
+            argv.extend(("--cc-ammo-multiplier", preview["ammo_multiplier"]))
+        elif preview["ammo_multiplier"] != "1":
+            skipped_features.append({
+                "feature": "ammo_multiplier",
+                "reason": "The installed game version has no Ammo setting. Update the game.",
             })
         if preview["supports_daytime_lighting"]:
             argv.extend(("--cc-daytime-lighting", "1" if preview["daytime_lighting"] else "0"))

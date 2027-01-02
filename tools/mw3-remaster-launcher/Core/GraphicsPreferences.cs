@@ -14,7 +14,7 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     bool EnhancedExplosions = false, bool WorldRain = false, bool CanopyDrops = false,
     string NightVisibility = "off", bool DaytimeLighting = false,
     string Upscaler = "off", string UpscaleMode = "quality", string UpscaleSharpness = "auto",
-    string FsrVersion = "auto")
+    string FsrVersion = "auto", string AmmoMultiplier = "1")
 {
     public static GraphicsPreferences From(LauncherSettings s) => From(s, SavedUpscaling(s));
 
@@ -25,7 +25,8 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps,
         s.MissileExhaust, s.EnhancedExplosions, s.WorldRain, s.CanopyDrops,
         s.NightVisibility, s.DaytimeLighting,
-        upscaling.Upscaler, upscaling.Mode, upscaling.Sharpness, upscaling.FsrVersion);
+        upscaling.Upscaler, upscaling.Mode, upscaling.Sharpness, upscaling.FsrVersion,
+        SavedAmmoMultiplier(s));
 
     /// <summary>
     /// The saved upscaling choices, with the default in place of any value this launcher does not
@@ -44,6 +45,14 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     private static bool IsKnownUpscaleSharpness(string value) =>
         value is "auto" or "0" or "25" or "50" or "80";
     private static bool IsKnownFsrVersion(string value) => value is "auto" or "3";
+
+    /// <summary>
+    /// The saved ammo multiplier, with "1" in place of any value this launcher does not know. A
+    /// hand-edited settings file must not block play, so the panel and the launch both read this
+    /// and agree on the original counts (#1446).
+    /// </summary>
+    public static string SavedAmmoMultiplier(LauncherSettings s) =>
+        s.AmmoMultiplier is "0.5" or "1" or "1.5" or "2" or "3" ? s.AmmoMultiplier : "1";
 
     /// <summary>A summary's name for FSR at this quality, such as "AMD FSR (Quality)".</summary>
     public static string FsrDisplayName(string upscaleMode)
@@ -84,6 +93,8 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
             throw new InvalidOperationException("Choose a supported FSR sharpness.");
         if (!IsKnownFsrVersion(FsrVersion))
             throw new InvalidOperationException("Choose a supported FSR version.");
+        if (AmmoMultiplier is not ("0.5" or "1" or "1.5" or "2" or "3"))
+            throw new InvalidOperationException("Choose a supported ammo multiplier.");
     }
 
     public void ApplyTo(LauncherSettings s)
@@ -104,6 +115,7 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.NightVisibility=NightVisibility; s.DaytimeLighting=DaytimeLighting;
         s.Upscaler=Upscaler; s.UpscaleMode=UpscaleMode;
         s.UpscaleSharpness=UpscaleSharpness; s.FsrVersion=FsrVersion;
+        s.AmmoMultiplier=AmmoMultiplier;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;
         s.UpscaledCutscenes=UpscaledCutscenes;

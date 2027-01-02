@@ -94,9 +94,12 @@ public sealed class BenchmarkRunner
         // lighting would make results from different players impossible to compare (#1283, #1287).
         // So does upscaling: it draws the world at another resolution, and the game refuses a
         // scored run with it on (#869).
+        // Ammo stays at the original counts too: the runtime applies the multiplier only in
+        // campaign missions and does not refuse the flag in a benchmark, so the launcher forces
+        // "1" and results stay comparable across players (#1446).
         return play with { RenderThread = true, Vsync = false, DiskCache = false,
             Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off",
-                DaytimeLighting = false, Upscaler = "off" } };
+                DaytimeLighting = false, Upscaler = "off", AmmoMultiplier = "1" } };
     }
 
     public async Task<BenchmarkEvent> RunAsync(string mode, LauncherSettings settings,
