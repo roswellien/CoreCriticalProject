@@ -222,8 +222,15 @@ def _engine_version_problems(
         # The schema reports a non-string version where it runs; nothing to compare here.
         return []
     # The schema also admits spellings such as 00.0.0, so compare numbers, not text.
+    # Only an exact three-part zero triple is reserved: "0", "0.0" and "0.0.0.0" are
+    # manifest-invalid at the schema gate and at the native reader's version pattern
+    # (three numbers), never the reserved-value code, and the launcher's C# helper
+    # agrees with both.
     try:
-        is_reserved = all(int(component) == 0 for component in version.split("."))
+        components = version.split(".")
+        is_reserved = len(components) == 3 and all(
+            int(component) == 0 for component in components
+        )
     except ValueError:
         # Not a numeric triple; the schema check reports that where it runs.
         return []

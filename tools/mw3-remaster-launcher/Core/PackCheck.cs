@@ -50,13 +50,17 @@ namespace MW3RemasterLauncher.Core
 
         /// <summary>
         /// Whether a version triple is the reserved development value, compared numerically:
-        /// the schema also admits spellings such as 00.0.0, so 00.0.0 is reserved too. A
-        /// malformed value is not reserved; the schema reports it as manifest-invalid.
+        /// the schema also admits spellings such as 00.0.0, so 00.0.0 is reserved too. Only an
+        /// exact three-part zero triple counts: "0", "0.0" and "0.0.0.0" are not reserved — the
+        /// manifest schema and the native reader's version pattern reject them as
+        /// manifest-invalid before this runs, and tools/packs/check_pack.py agrees.
+        /// A malformed value is not reserved; the schema reports it as manifest-invalid.
         /// </summary>
         public static bool IsReservedEngineVersion(string? version)
         {
             if (version is null) return false;
             var parts = version.Split('.');
+            if (parts.Length != 3) return false;
             foreach (var part in parts)
             {
                 // NumberStyles.Integer matches Python's int(): surrounding whitespace and a

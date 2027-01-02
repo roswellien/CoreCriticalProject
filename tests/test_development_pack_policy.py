@@ -174,6 +174,31 @@ class DevelopmentPackPolicyTests(unittest.TestCase):
         released = base_manifest() | {"min_engine_version": "0.0.1"}
         self.assertEqual(check_pack.check_manifest(released), [])
 
+    def test_only_a_three_part_zero_triple_is_reserved(self) -> None:
+        # "0", "0.0" and "0.0.0.0" are not the reserved value: the schema rejects them as
+        # manifest-invalid and the native reader's version pattern (three numbers) rejects
+        # them too, so the reserved-value code only ever applies to an exact three-part
+        # zero triple — the launcher's C# helper and this checker agree with the reader.
+        for spelling in ("0", "0.0", "0.0.0.0", "0.0.0.0.0"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(
+                    check_pack.reserved_engine_version_problems(
+                        {"min_engine_version": spelling}
+                    ),
+                    [],
+                )
+        for spelling in (RESERVED, "00.0.0", "0.00.0", "0.0.00000"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(
+                    [
+                        problem.code
+                        for problem in check_pack.reserved_engine_version_problems(
+                            {"min_engine_version": spelling}
+                        )
+                    ],
+                    [RESERVED_CODE],
+                )
+
     def test_check_pack_cli_switch(self) -> None:
         source = self.development_source({"min_engine_version": RESERVED})
         pack = checked_pack(source, self.root / "pack")
