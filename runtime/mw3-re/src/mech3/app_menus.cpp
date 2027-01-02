@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 #include "gamez/zreader/zreader.h"
@@ -999,7 +1000,12 @@ void GameEngine::briefing_map_image(ztwod::Dialog* d, zrdr::Node* section) {
   ztwod::Host& h = ztwod::host();
   h.image_path("..\\data\\common\\images\\maps");
   const char* name = zrdr::get_string(section, "MAP");
-  briefing_pick_map(name);
+  // Ours (#1347): a made world has no briefing of its own, which would name the map. Only the
+  // radar and the compass get the base's: the briefing's picture would show the base mission.
+  const bool is_instant_action = launch_.type == 2;
+  const std::string base_map =
+      name ? "" : mission_base_map_name(launch_.index, launch_.number, is_instant_action);
+  briefing_pick_map(base_map.empty() ? name : base_map.c_str());
   zimg::Texture* t = name ? h.image_get(name) : nullptr;
   if (!d || !t) return;
   ztwod::Image& im = d->images[0];

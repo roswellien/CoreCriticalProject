@@ -15,6 +15,14 @@ Commands:
   field/object context instead of convert()'s wrapper text.
 - `build-pack`: build a complete source with native admission and return its archive.
 - `check-pack`: check an archive against the runtime and stock installation.
+- `campaign-maps`: list the installed map packs and their missions.
+- `campaign-validate`: list every problem in a campaign project.
+- `campaign-build`: compile a campaign project into a checked pack.
+- `campaign-check`: check a campaign pack together with the map packs it needs.
+- `map-prepare`: prepare immutable map caches for one base operation.
+- `map-extract-assets`: extract preview terrain, objects and textures into a map cache generation.
+- `map-check-project`: list what stops a map project's export, without reading the game.
+- `map-build-pack`: export a map project as an archive in an existing folder.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -41,6 +49,10 @@ SITE_PACKAGES_DIR = REPO_ROOT / "site-packages"
 
 MECH_AREA_MODULE = "studio_bridge_mech"
 MECH_AREA_PATH = MOD_TOOLS_DIR / f"{MECH_AREA_MODULE}.py"
+CAMPAIGN_AREA_MODULE = "studio_bridge_campaign"
+CAMPAIGN_AREA_PATH = MOD_TOOLS_DIR / f"{CAMPAIGN_AREA_MODULE}.py"
+MAP_AREA_MODULE = "studio_bridge_map"
+MAP_AREA_PATH = MOD_TOOLS_DIR / f"{MAP_AREA_MODULE}.py"
 
 
 def _configure_import_paths() -> None:
@@ -204,6 +216,71 @@ def build_parser() -> _BridgeParser:
     check_pack_parser.add_argument("--pack", type=Path, required=True)
     check_pack_parser.add_argument("--runtime", type=Path, required=True)
     check_pack_parser.add_argument("--install", type=Path, required=True)
+
+    campaign_maps_parser = subparsers.add_parser(
+        "campaign-maps", help="list installed map packs for campaign authoring"
+    )
+    campaign_maps_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_maps_parser.add_argument("--install", type=Path, required=True)
+    campaign_maps_parser.add_argument("--pack-library", type=Path, required=True)
+
+    campaign_validate_parser = subparsers.add_parser(
+        "campaign-validate", help="validate a campaign project against installed map packs"
+    )
+    campaign_validate_parser.add_argument("--project", type=Path, required=True)
+    campaign_validate_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_validate_parser.add_argument("--install", type=Path, required=True)
+    campaign_validate_parser.add_argument("--pack-library", type=Path, required=True)
+
+    campaign_build_parser = subparsers.add_parser(
+        "campaign-build", help="compile and check a campaign pack from a campaign project"
+    )
+    campaign_build_parser.add_argument("--project", type=Path, required=True)
+    campaign_build_parser.add_argument("--output", type=Path, required=True)
+    campaign_build_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_build_parser.add_argument("--install", type=Path, required=True)
+    campaign_build_parser.add_argument("--pack-library", type=Path, required=True)
+
+    campaign_check_parser = subparsers.add_parser(
+        "campaign-check", help="check a campaign pack against the runtime and map dependencies"
+    )
+    campaign_check_parser.add_argument("--pack", type=Path, required=True)
+    campaign_check_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_check_parser.add_argument("--install", type=Path, required=True)
+    campaign_check_parser.add_argument("--pack-library", type=Path, required=True)
+
+    map_prepare_parser = subparsers.add_parser(
+        "map-prepare", help="prepare immutable map caches for one base operation"
+    )
+    map_prepare_parser.add_argument("--base", required=True)
+    map_prepare_parser.add_argument("--game-root", type=Path, required=True)
+    map_prepare_parser.add_argument("--mech3ax-dir", type=Path, required=True)
+    map_prepare_parser.add_argument("--cache-dir", type=Path, required=True)
+
+    map_assets_parser = subparsers.add_parser(
+        "map-extract-assets",
+        help="extract preview terrain, object meshes and terrain textures for one base",
+    )
+    map_assets_parser.add_argument("--base", required=True)
+    map_assets_parser.add_argument("--game-root", type=Path, required=True)
+    map_assets_parser.add_argument("--mech3ax-dir", type=Path, required=True)
+    map_assets_parser.add_argument("--cache-dir", type=Path, required=True)
+
+    map_check_parser = subparsers.add_parser(
+        "map-check-project", help="list what stops a map project's export"
+    )
+    map_check_parser.add_argument("--project", type=Path, required=True)
+
+    map_build_parser = subparsers.add_parser(
+        "map-build-pack", help="export a map project as an archive in an existing folder"
+    )
+    map_build_parser.add_argument("--project", type=Path, required=True)
+    map_build_parser.add_argument("--output", type=Path, required=True)
+    map_build_parser.add_argument("--game-root", type=Path, required=True)
+    map_build_parser.add_argument("--mech3ax-dir", type=Path, required=True)
+    map_build_parser.add_argument("--cache-dir", type=Path, required=True)
+    map_build_parser.add_argument("--replace", action="store_true")
+    map_build_parser.add_argument("--skip-unsupported", action="store_true")
     return parser
 
 
@@ -235,6 +312,54 @@ def main(arguments: list[str] | None = None) -> int:
         elif args.command == "check-pack":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
             payload = mech.check_pack(args.pack, args.runtime, args.install)
+        elif args.command == "campaign-maps":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.list_maps(args.runtime, args.install, args.pack_library)
+        elif args.command == "campaign-validate":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.validate(
+                args.project, args.runtime, args.install, args.pack_library
+            )
+        elif args.command == "campaign-build":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.build(
+                args.project, args.output, args.runtime, args.install, args.pack_library
+            )
+        elif args.command == "campaign-check":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.check(
+                args.pack, args.runtime, args.install, args.pack_library
+            )
+        elif args.command == "map-prepare":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_prepare(
+                args.base,
+                game_root=args.game_root,
+                mech3ax_dir=args.mech3ax_dir,
+                cache_dir=args.cache_dir,
+            )
+        elif args.command == "map-extract-assets":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_extract_assets(
+                args.base,
+                game_root=args.game_root,
+                mech3ax_dir=args.mech3ax_dir,
+                cache_dir=args.cache_dir,
+            )
+        elif args.command == "map-check-project":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_check_project(args.project)
+        elif args.command == "map-build-pack":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_build_pack(
+                args.project,
+                args.output,
+                game_root=args.game_root,
+                mech3ax_dir=args.mech3ax_dir,
+                cache_dir=args.cache_dir,
+                replace=args.replace,
+                skip_unsupported=args.skip_unsupported,
+            )
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")
     except _BridgeArgumentError as error:

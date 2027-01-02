@@ -107,6 +107,19 @@ public partial class StudioViewport : UserControl, IDisposable
     }
 
     /// <summary>
+    /// Frees the graphics device but keeps the scene and the camera, so that
+    /// <see cref="Start"/> can show the same view again.
+    /// </summary>
+    public void Stop()
+    {
+        if (disposed || viewport is null) return;
+        viewport.StopSpin();
+        // Detach what is kept, because disposing the viewport disposes the items still in it.
+        viewport.Items.Remove(meshes);
+        ReleaseGraphics();
+    }
+
+    /// <summary>
     /// Forgets the previous project's scene and camera, then restores the saved view or
     /// requests one automatic fit when meshes and a view size are both available.
     /// </summary>
