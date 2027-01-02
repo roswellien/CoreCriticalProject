@@ -28,6 +28,11 @@ bool program_view_look(int32_t* look);      // its camera's +0x40 (0, 1 the side
 void* program_view_target();                // its target: a mech, or the stealth object (program_stealth())
 Mech* program_view_mech();                  // its target as a mech: null while the view is on the stealth
 void program_aim_preview();
+// Ours: for this drawing only, the viewed mech's torso turned by `turn` (w, x, y, z, in the mech's frame) from where
+// the blend has it, and the player's camera: its place round the torso by `torso_turn`, its look by `look_turn`.
+// False, and nothing turned, where the drawing can't put it back. The torso first: the camera's place goes by it.
+bool program_turn_drawn_torso(Mech& m, const float turn[4]);
+bool program_turn_drawn_camera(Mech& m, const float torso_turn[4], const float look_turn[4]);
 void program_aim_preview_end();  // ours (BT-50): the reticle put back after the drawing
 void program_controls_view(int32_t v);  // the viewed mech's controls' view state (0x00426780), as TOGGLE_TMODE sets it
 const uint8_t* program_view_camera_zones();

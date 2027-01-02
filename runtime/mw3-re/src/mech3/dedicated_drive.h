@@ -24,6 +24,8 @@ bool dedicated_drive_can_launch();
 void dedicated_drive_prepare_launch();
 void dedicated_drive_begin();
 bool dedicated_drive_is_running();
+// The server isn't heard from: the pilot's mech stands with its controls at rest.
+bool dedicated_drive_is_resting();
 // The round's mechs are over: those of the other pilots are deleted. Must come before the
 // mission is unloaded. Does nothing when there is no round.
 void dedicated_drive_end();

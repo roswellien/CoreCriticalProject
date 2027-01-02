@@ -540,6 +540,7 @@ void dedicated_drive_begin() {
 }
 
 bool dedicated_drive_is_running() { return g_drive.is_running; }
+bool dedicated_drive_is_resting() { return g_drive.is_running && g_drive.is_resting; }
 
 void dedicated_drive_end() {
   clear_dedicated_spawn();

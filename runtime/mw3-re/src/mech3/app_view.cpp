@@ -316,6 +316,69 @@ int32_t program_view_mode(bool* fixed) {
   if (auto* c = dynamic_cast<const CockpitCamera*>(g_view->mode)) *fixed = c->fixed != 0;
   return g_view->mode->id;
 }
+namespace {
+// q p conj(q), as 0x005255d0 multiplies (w, x, y, z).
+void conjugated(const float q[4], const float p[4], float out[4]) {
+  const zmth::Quat a{q[0], q[1], q[2], q[3]}, b{p[0], p[1], p[2], p[3]};
+  zmth::Quat c, ab, r;
+  zmth::quat_conjugate(a, c);
+  zmth::quat_mul(a, b, ab);
+  zmth::quat_mul(ab, c, r);
+  out[0] = r.w, out[1] = r.x, out[2] = r.y, out[3] = r.z;
+}
+// A row-vector matrix's rotation turned by q first: M(q') = M x M(d) for q' = d q (0x00525740 lays out the
+// transpose, so M(a b) = M(b) M(a)).
+void turn_rows(float m[9], const float d[4]) {
+  float r[9], out[9];
+  zmth::quat_matrix(d, r);
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) out[3 * i + j] = m[3 * i] * r[j] + m[3 * i + 1] * r[3 + j] + m[3 * i + 2] * r[6 + j];
+  std::memcpy(m, out, sizeof out);
+}
+}  // namespace
+
+bool program_turn_drawn_torso(Mech& m, const float turn[4]) {
+  zcls::Node* torso = zn(m.torso->node);
+  if (!torso || torso->cls() != 5) return false;
+  float* place = zcls::interp::hold(torso);
+  if (!place) return false;
+  float in_pose[4];
+  conjugated(m.torso->rot, turn, in_pose);  // the node is rot x the turn x the rest (0x004659c0)
+  turn_rows(place, in_pose);
+  zcls::interp::held(torso);
+  return true;
+}
+
+bool program_turn_drawn_camera(Mech& m, const float torso_turn[4], const float look_turn[4]) {
+  zcls::Node* cam = zn(g_view->camera);
+  if (!cam || cam->cls() != 1 || !cam->data) return false;
+  if (static_cast<zcls::Camera*>(cam->data)->get<uint32_t>(0x10) & 2) return false;  // its own matrix
+  float* place = zcls::interp::hold(cam);
+  if (!place) return false;
+  float torso_in_world[4], look_in_world[4];
+  conjugated(m.orientation, torso_turn, torso_in_world);
+  conjugated(m.orientation, look_turn, look_in_world);
+  float at[3];  // the place swings round the torso's with it (the offset turned by the same rotation)
+  if (zcls::node_world_position(zn(m.torso->node), at) == 0) {
+    const zmth::Quat c{torso_in_world[0], torso_in_world[1], torso_in_world[2], torso_in_world[3]};
+    const zmth::Vec3 off{place[0] - at[0], place[1] - at[1], place[2] - at[2]};
+    zmth::Vec3 r;
+    zmth::quat_rotate(c, off, r);
+    place[0] = at[0] + r.x, place[1] = at[1] + r.y, place[2] = at[2] + r.z;
+  }
+  static const float kOnes[3] = {1.0f, 1.0f, 1.0f};
+  zmth::Mat34 mat;
+  zmth::push(&mat);
+  zmth::load_identity();
+  zmth::euler(place + 3, place, kOnes);
+  zmth::Mat34 e = zmth::matrix_stack().matrix();
+  zmth::pop();
+  turn_rows(e.m, look_in_world);
+  zmth::matrix_to_euler(e, place + 3);
+  zcls::interp::held(cam);
+  return true;
+}
+
 Mech* g_pointer_previewed = nullptr;
 
 // Ours (BT-50, docs/fixed-clock.md): the reticle drawn where the mouse has moved it since the last step.

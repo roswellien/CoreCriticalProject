@@ -160,6 +160,7 @@
 #include "mech3/pause_menu.h"
 #include "mech3/options_menu.h"
 #include "mech3/fixed_step.h"
+#include "mech3/live_view.h"
 #include "mech3/step_log.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zutil/ztimer.h"
@@ -302,6 +303,7 @@ void step_state_at(uint64_t s) {
   if (g_step_done || s <= static_cast<uint64_t>(g_step_state)) return;
   g_step_done = true;
   std::printf("mw3: aim previews %llu\n", static_cast<unsigned long long>(fclock::state().previewed));
+  std::printf("mw3: live view frames %llu\n", static_cast<unsigned long long>(mech3::live_view_frames_placed()));
   std::printf("mw3: state after %d steps\n%s", g_step_state, fclock::state_digest(hooks_mission_clock()).c_str());
   std::fflush(stdout);
 }
@@ -385,6 +387,7 @@ struct Args {
   int gyro_aim = -1, cfg_gyro_aim = -1;  // --gyro-aim / --no-gyro-aim, mw3.cfg's gyroaim= (ours, BT-26)
   float gyro_speed = 0, cfg_gyro_speed = 0;  // --gyro-speed X, mw3.cfg's gyrospeed= (ours, BT-26); 0: none given
   int mouse_vector = -1, cfg_mouse_vector = -1;  // --mouse-vector / --no-mouse-vector, mw3.cfg's mousevector= (ours)
+  int live_view = -1, cfg_live_view = -1;  // --live-view / --no-live-view, mw3.cfg's liveview= (ours, #751)
   int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precise_mouse= (ours)
   int fixed_clock = -1, cfg_fixed_clock = -1;  // --fixed-clock / --no-fixed-clock, mw3.cfg's fixedclock= (ours, BT-47)
   float fight_report = 0;  // --fight-report S (ours, BT-48): the fight's totals after S mission seconds
@@ -562,7 +565,7 @@ void usage() {
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR [--cc-hud original|core-critical] [--entry ID] [--game-mode single|network] [--cc-hud-artwork DIR]...] (JSON inventory, then exit)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--live-view | --no-live-view] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
       "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
@@ -1186,6 +1189,8 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--wide-menus") a.wide_menus = 1;
     else if (s == "--precise-mouse") a.precise_mouse = 1;
     else if (s == "--no-precise-mouse") a.precise_mouse = 0;
+    else if (s == "--live-view") a.live_view = 1;
+    else if (s == "--no-live-view") a.live_view = 0;
     else if (s == "--gyro-aim") a.gyro_aim = 1;
     else if (s == "--no-gyro-aim") a.gyro_aim = 0;
     else if (s == "--gyro-aim-while-held") a.gyro_aim = 2;
@@ -1301,6 +1306,8 @@ void read_config(const std::string& dir, Args& a) {
     }
     else if (line == "widemenus=0") a.cfg_wide_menus = 0;
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
+    else if (line == "liveview=0") a.cfg_live_view = 0;
+    else if (line == "liveview=1") a.cfg_live_view = 1;
     else if (zfix::precise_mouse_of_line(line) >= 0) a.cfg_precise_mouse = zfix::precise_mouse_of_line(line);
     else if (line == "gyroaim=0") a.cfg_gyro_aim = 0;
     else if (line == "gyroaim=1") a.cfg_gyro_aim = 1;
@@ -2077,6 +2084,8 @@ void apply_play_options(const Args& a) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
+  // The live view (#751, live_view.h): the command line's, else mw3.cfg's liveview=, else on.
+  mech3::live_view_set_enabled(a.live_view >= 0 ? a.live_view != 0 : a.cfg_live_view != 0);
   // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else off with --original (the game as it
   // shipped), else mw3.cfg's precise_mouse=, else on.
   bool precise_mouse = zfix::kPreciseMouseDefault;

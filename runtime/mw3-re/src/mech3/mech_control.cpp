@@ -221,6 +221,61 @@ float source_value(int32_t src, const platform::JoyState* j, const zin::MouseInf
 
 ControlsCalls& controls_calls() { return g_calls; }
 
+LookEase controls_look_ease(int32_t view, bool is_pitch_key_held, bool is_twist_key_held, bool is_turned_by_mouse) {
+  const AxisBinding* ax = axis_table().axes;
+  const bool is_on_mouse = ax[1].source >= 9 && ax[2].source >= 9;
+  LookEase ease;
+  ease.is_turned_by_mouse = is_turned_by_mouse;
+  if (!is_on_mouse) return ease;
+  // PRECISE MOUSE (issue #10; input.md section 15): the free look takes the mouse's rates as they are, not eased at
+  // 6/s, and so does the torso with TORSO AUTO RETURN; a held key, a stick and the pointer are still eased.
+  const bool is_exact = zfix::precise_mouse_on() && (view == 0 || view == 1 || view == 3);
+  // The free look's stick of rates has no turn for the torso, which then eases to a stop.
+  const bool takes_places = is_exact && !is_turned_by_mouse && view != 1;
+  ease.is_pitch_straight = takes_places && !is_pitch_key_held;
+  ease.is_twist_straight = takes_places && !is_twist_key_held;
+  ease.is_look_straight = is_exact;
+  ease.is_vector = !is_turned_by_mouse && !is_exact && !is_pitch_key_held && !is_twist_key_held &&
+                   zfix::mouse_vector_on();
+  return ease;
+}
+
+void controls_ease_look(const LookInputs& targets, const LookEase& ease, float dt, LookInputs* inputs) {
+  if (ease.is_vector) {
+    approach_vector(inputs->twist, inputs->pitch, targets.twist, targets.pitch, dt);
+    approach_vector(inputs->look_pitch, inputs->look_yaw, targets.look_pitch, targets.look_yaw, dt);
+    return;
+  }
+  const auto bring = [dt](float& input, float target, bool is_straight) {
+    if (is_straight) input = target;
+    else approach(input, target, dt);
+  };
+  if (!ease.is_turned_by_mouse) {
+    bring(inputs->pitch, targets.pitch, ease.is_pitch_straight);
+    bring(inputs->twist, targets.twist, ease.is_twist_straight);
+  }
+  bring(inputs->look_pitch, targets.look_pitch, ease.is_look_straight);
+  bring(inputs->look_yaw, targets.look_yaw, ease.is_look_straight);
+}
+
+void controls_turn_by_mouse(const MouseTurn& turn, MouseTorsoAxis* yaw, MouseTorsoAxis* pitch, LookInputs* inputs) {
+  if (turn.drops_owed) yaw->owed = pitch->owed = 0.0f;
+  inputs->twist = yaw->step(turn.yaw, inputs->twist);
+  inputs->pitch = pitch->step(turn.pitch, inputs->pitch);
+}
+
+void mouse_look_targets(int32_t view, float yaw_motion, float pitch_motion, float dt, LookInputs* targets) {
+  const float inv = 1.0f / dt;
+  const float fx = inv * kMouseYaw, fy = inv * kMousePitch;
+  if (view == 0 || view == 3) {
+    targets->twist = yaw_motion * fx;
+    targets->pitch = pitch_motion * fy;
+  } else if (view == 1) {
+    targets->look_yaw = yaw_motion * fx * kMouseLook;
+    targets->look_pitch = pitch_motion * fy * kMouseLook;
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00426650. Every call takes the joystick once more
 // (0x0051b2c0, its use count), as the original does.
 void MechControls::set_mode(uint32_t mode) {
@@ -322,31 +377,30 @@ bool PlayerControls::mouse_turn_unfinished() const {
   return !places && zfix::precise_mouse_on() && (mouse_yaw.owed != 0.0f || mouse_pitch.owed != 0.0f);
 }
 
-// Ours (PRECISE MOUSE): twist and pitch for this step. The keys are eased as ever; the mouse's motion is owed to the
-// torso, which turns toward it with the same easing (mouse_torso.h).
-void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pitch) {
-  const AxisBinding* ax = axis_table().axes;
-  const zin::MouseInfo* m = mouse();
+bool PlayerControls::is_turned_by_mouse() const { return mouse_turns_torso() || mouse_turn_unfinished(); }
+
+// Ours (PRECISE MOUSE): what a step of `dt` gives twist and pitch. The keys are eased as ever; the mouse's motion is
+// owed to the torso, which turns toward it with the same easing (mouse_torso.h).
+MouseTurn PlayerControls::mouse_turn(float dt, float yaw_motion, float pitch_motion, const LookInputs& asked,
+                                     bool is_centring) const {
   const bool twist_key = held(kTwistLeft) || held(kTwistRight), pitch_key = held(kPitchUp) || held(kPitchDown);
-  MouseTorsoStep yaw_step, pitch_step;
-  yaw_step.dt = pitch_step.dt = dt;
-  yaw_step.key_rate = twist_key ? key_twist : 0.0f;
-  pitch_step.key_rate = pitch_key ? key_pitch : 0.0f;
+  MouseTurn turn;
+  turn.yaw.dt = turn.pitch.dt = dt;
+  turn.yaw.key_rate = twist_key ? asked.twist : 0.0f;
+  turn.pitch.key_rate = pitch_key ? asked.pitch : 0.0f;
   const bool turns = mouse_turns_torso();  // else only what is left of an earlier stroke
-  const float yaw_motion = !turns || twist_key ? 0.0f : ax[1].delta(nullptr, m) * kMouseYaw;
-  const float pitch_motion = !turns || pitch_key ? 0.0f : ax[2].delta(nullptr, m) * kMousePitch;
+  const float yaw = !turns || twist_key ? 0.0f : yaw_motion * kMouseYaw;
+  const float pitch = !turns || pitch_key ? 0.0f : pitch_motion * kMousePitch;
   // Centring the torso ends at the first turn asked for; what is left of an earlier stroke is not one.
-  const bool centring = owner->torso && owner->torso->centring != 0 && yaw_motion == 0.0f && pitch_motion == 0.0f;
-  if (centring) mouse_yaw.owed = mouse_pitch.owed = 0.0f;
+  turn.drops_owed = is_centring && yaw == 0.0f && pitch == 0.0f;
   Torso::Room room;
   if (owner->torso && owner->torso->room_to_turn(*owner, &room)) {
-    yaw_step.motion = yaw_motion * room.turn_scale, pitch_step.motion = pitch_motion * room.turn_scale;
-    yaw_step.room_low = room.yaw_low, yaw_step.room_high = room.yaw_high;
-    pitch_step.room_low = room.pitch_low, pitch_step.room_high = room.pitch_high;
-    yaw_step.turn_scale = pitch_step.turn_scale = room.turn_scale;
+    turn.yaw.motion = yaw * room.turn_scale, turn.pitch.motion = pitch * room.turn_scale;
+    turn.yaw.room_low = room.yaw_low, turn.yaw.room_high = room.yaw_high;
+    turn.pitch.room_low = room.pitch_low, turn.pitch.room_high = room.pitch_high;
+    turn.yaw.turn_scale = turn.pitch.turn_scale = room.turn_scale;
   }
-  twist = mouse_yaw.step(yaw_step, twist);
-  pitch = mouse_pitch.step(pitch_step, pitch);
+  return turn;
 }
 
 // Ours (BT-50): in view 2, the pointer's place (the reticle's, look_x and look_y) after the next step's read.
@@ -386,19 +440,17 @@ void PlayerControls::read_axes(float dt, float* thr, float* tn, float* p, float*
     *thr = lever_reverse_on(ax[0]) ? lever_throttle(ax[0], j) : ax[0].value(j, m) * sign;
   }
   if (ax[2].source >= 9 && ax[1].source >= 9) {
-    const float inv = 1.0f / dt;
-    const float fx = inv * kMouseYaw, fy = inv * kMousePitch;
+    const auto take_motion = [&] {
+      LookInputs targets{*p, *tw, *lp, *ly};
+      mouse_look_targets(view, ax[1].delta(j, m), ax[2].delta(j, m), dt, &targets);
+      *p = targets.pitch, *tw = targets.twist, *lp = targets.look_pitch, *ly = targets.look_yaw;
+    };
     switch (view) {
       case 0:
-        look_y = look_x = look_dy = look_dx = 0.0f;
-        *tw = ax[1].delta(j, m) * fx;
-        *p = ax[2].delta(j, m) * fy;
-        break;
       case 1:
         look_y = look_x = look_dy = look_dx = 0.0f;
-        *ly = ax[1].delta(j, m) * fx * kMouseLook;
-        *lp = ax[2].delta(j, m) * fy * kMouseLook;
-        break;  // (the exe writes 2 over its copy of the camera's view here; the hat, not read in view 1, never sees it)
+        take_motion();
+        break;  // (in view 1 the exe writes 2 over its copy of the camera's view here; the hat, not read in view 1, never sees it)
       case 2: {
         const float a = ax[1].value(j, m), b = ax[2].value(j, m);
         look_dx = look_x - a;
@@ -410,8 +462,7 @@ void PlayerControls::read_axes(float dt, float* thr, float* tn, float* p, float*
         break;
       }
       case 3:
-        *tw = ax[1].delta(j, m) * fx;
-        *p = ax[2].delta(j, m) * fy;
+        take_motion();
         if (g_calls.mouse_set) g_calls.mouse_set(look_x, look_y);
         else zin::mouse_set(look_x, look_y);
         break;
@@ -568,27 +619,20 @@ int PlayerControls::update(float dt) {
     // Ours (PRECISE MOUSE, issue #10; input.md section 15): the free look takes the mouse's rates as they are, not
     // eased at 6/s. The torso keeps that easing, its weight, but turns exactly as far as the mouse.
     gyro_unadd();
-    const bool by_mouse = mouse_turns_torso() || mouse_turn_unfinished();
-    const bool exact = zfix::precise_mouse_on() && mouse_aims() && (view == 0 || view == 1 || view == 3);
-    // The free look's stick of rates has no turn for the torso, which then eases to a stop.
-    const bool exact_places = exact && !by_mouse && view != 1;
-    const bool keys = held(kPitchUp) || held(kPitchDown) || held(kTwistLeft) || held(kTwistRight);
-    const bool vec = !exact && !keys && zfix::mouse_vector_on() && mouse_aims();
+    const bool by_mouse = is_turned_by_mouse();
+    const LookInputs asked{p, tw, lp, ly};
+    const bool is_pitch_key_held = held(kPitchUp) || held(kPitchDown);
+    const bool is_twist_key_held = held(kTwistLeft) || held(kTwistRight);
+    LookInputs eased{pitch, twist, axis_2c, axis_30};
+    controls_ease_look(asked, controls_look_ease(view, is_pitch_key_held, is_twist_key_held, by_mouse), dt, &eased);
     if (by_mouse) {
-      turn_torso_by_mouse(dt, tw, p);
-      if (exact) axis_2c = lp, axis_30 = ly;
-      else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
-    } else if (vec) {
-      approach_vector(twist, pitch, tw, p, dt);
-      approach_vector(axis_2c, axis_30, lp, ly, dt);
-    } else {
-    if (exact_places && !held(kPitchUp) && !held(kPitchDown)) pitch = p;
-    else approach(pitch, p, dt);
-    if (exact_places && !held(kTwistLeft) && !held(kTwistRight)) twist = tw;
-    else approach(twist, tw, dt);
-    if (exact) axis_2c = lp, axis_30 = ly;
-    else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
+      const zin::MouseInfo* motion = mouse();
+      const AxisBinding* ax = axis_table().axes;
+      const bool centring = m.torso && m.torso->centring != 0;
+      const MouseTurn turn = mouse_turn(dt, ax[1].delta(nullptr, motion), ax[2].delta(nullptr, motion), asked, centring);
+      controls_turn_by_mouse(turn, &mouse_yaw, &mouse_pitch, &eased);
     }
+    pitch = eased.pitch, twist = eased.twist, axis_2c = eased.look_pitch, axis_30 = eased.look_yaw;
     if (!by_mouse) {
       mouse_yaw.rest(twist);
       mouse_pitch.rest(pitch);

@@ -33,6 +33,7 @@
 #include "mech3/app_mech.h"
 #include "mech3/arena.h"
 #include "mech3/fixed_step.h"
+#include "mech3/live_view.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
 #include "gamez/zinput/zinput.h"
@@ -589,7 +590,10 @@ void CoreState::run_fixed_steps() {
     en.hud_step();
     zcls::interp::settle_world_caches();  // the caches the original's draw rebuilt each frame
     // The step's transforms, for drawing between steps (none drawn in a hidden arena run).
-    if (!arena::arena_headless()) zcls::interp::record();
+    if (!arena::arena_headless()) {
+      zcls::interp::record();
+      live_view_after_step();  // ours (#751)
+    }
     if (after_each_step()) after_each_step()();  // the tests' look at each step
     ++counted.steps;
     if (fclock::step_end_hook()) fclock::step_end_hook()(counted.steps);
@@ -605,6 +609,7 @@ void CoreState::restart_fixed_step(bool resuming) {
   if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   mission_fixed_step().reset();
   zcls::interp::clear(resuming);
+  live_view_reset();
   ztwod::weather_tint_step_begin();  // ours (#950): no held tint carries over
   step_total_scaled_ = ztimer::state().total_scaled;
   step_total_raw_ = ztimer::state().total_raw;
@@ -720,6 +725,9 @@ bool CoreState::frame() {
           (std::uint32_t(program_view_mode_id()) & 0xffffU) |
               (std::uint32_t(program_view_look_state()) << 16));
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
+    // Ours (#751): the player's torso and cockpit view as the next step is
+    // bringing them.
+    if (blend) live_view_place(alpha);
     // Ours (#766, upstream's BT-50 aim preview on our step): what the mouse has
     // moved since the last step, drawn as the next step will take it: the
     // reticle in mouse mode 2, put back after the draw.

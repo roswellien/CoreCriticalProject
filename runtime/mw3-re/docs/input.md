@@ -802,7 +802,9 @@ of the five switches the network host sends) takes both away:
   eases to by itself and are taken straight.
 - Under the fixed clock (fixed-clock.md, BT-50) the reticle in view 2 is drawn
   with the motion since the last step, before the step takes it. The torso
-  and the cockpit camera are only blended between steps.
+  and the cockpit camera are drawn on their way to the next step, with this
+  same easing (the live view, fixed-step.md), or only blended between steps
+  with `--no-live-view`.
 
 From 1.0.76 until this change views 0 and 3 took the rates straight: the torso
 turned and stopped at once, without its weight. The drawing between steps
