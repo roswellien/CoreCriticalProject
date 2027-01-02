@@ -116,9 +116,10 @@ void recording_helper_reports_failures() {
     }
     require(finished_first, "Recording helper's job outlived its owner's variables");
 
+    helper.finish(); // must not report the failure of the job its owner gave up on
     int result = 0;
     helper.start([&] { result = 7; });
-    helper.finish(); // the unread failure belonged to the earlier job
+    helper.finish();
     require(result == 7, "Recording helper did not work after a failure");
 }
 

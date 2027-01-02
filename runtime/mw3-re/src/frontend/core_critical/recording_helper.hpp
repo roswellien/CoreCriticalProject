@@ -21,13 +21,17 @@ namespace cc_mw3_re {
 //
 // start(), wait() and finish() belong to the owning thread. A job may use the owner's local
 // variables, so the owner must wait for it before they go away, also when it leaves by an
-// exception; Joined does that.
+// exception; Joined does that. A failure nobody asked for by then is dropped, because the owner
+// is already leaving with its own and a later finish() must not report this one.
 class RecordingHelper {
 public:
   class Joined {
   public:
     explicit Joined(RecordingHelper &helper) : helper_(helper) {}
-    ~Joined() { helper_.wait(); }
+    ~Joined() {
+      helper_.wait();
+      helper_.failure_ = nullptr;
+    }
     Joined(const Joined &) = delete;
     Joined &operator=(const Joined &) = delete;
 
