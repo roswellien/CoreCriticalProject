@@ -1417,6 +1417,7 @@ namespace MW3RemasterLauncher
                 InstantReplay = settings.InstantReplay,
                 PerformanceMonitor = settings.PerformanceMonitor,
                 NightVisibility = settings.NightVisibility,
+                AmmoMultiplier = settings.AmmoMultiplier,
                 DynamicLighting = settings.DynamicLighting,
                 DaytimeLighting = settings.DaytimeLighting,
                 Upscaler = settings.Upscaler,

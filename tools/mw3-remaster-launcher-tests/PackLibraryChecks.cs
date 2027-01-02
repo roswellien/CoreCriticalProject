@@ -412,6 +412,7 @@ static class PackLibraryChecks
     {
         var packFolder = Path.Combine(root, "report-packs");
         var settings = new LauncherSettings { PackFolder = packFolder, NightVisibility = "high",
+            AmmoMultiplier = "2",
             DynamicLighting = !new LauncherSettings().DynamicLighting, DaytimeLighting = true,
             Upscaler = "fsr", UpscaleMode = "balanced", UpscaleSharpness = "25", FsrVersion = "3" };
         var applicationRoot = Path.Combine(root, "report-app");
@@ -428,6 +429,8 @@ static class PackLibraryChecks
             "The report settings snapshot dropped the custom pack folder.");
         Assert(snapshot.NightVisibility == "high",
             "The report settings snapshot dropped the Night Visibility level.");
+        Assert(snapshot.AmmoMultiplier == "2",
+            "The report settings snapshot dropped the Ammo multiplier.");
         // Daytime Lighting only takes effect with Dynamic Lighting, so a report needs both.
         Assert(snapshot.DaytimeLighting && snapshot.DynamicLighting == settings.DynamicLighting,
             "The report settings snapshot dropped Daytime Lighting or Dynamic Lighting.");
