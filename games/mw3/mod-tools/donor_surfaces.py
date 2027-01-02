@@ -52,6 +52,10 @@ STRENGTH_TOLERANCE = 1e-9
 MAX_RECIPE_BYTES = 128 * 1024
 MAX_MAP_BYTES = 64 * 1024 * 1024
 MAX_BWNRM2_BYTES = 512 * 1024 * 1024
+# BWNRM2 binds at most 64 images per LOD, and all supplied maps together stay under
+# a cumulative raw-byte budget before any of them is read.
+MAX_LOD_MAPS = 64
+MAX_TOTAL_MAP_BYTES = 512 * 1024 * 1024
 
 
 def _validate_recipe(recipe, root):
@@ -101,6 +105,7 @@ def read_bwnrm2(data):
     batches, count = struct.unpack_from("<II", data, 8)
     _check(1 <= batches <= 256 and 0 <= count <= 64, "bwnrm2", "Invalid BWNRM2 counts.")
     offset = 16
+    _check(offset + 4 * batches <= len(data), "bwnrm2", "Truncated BWNRM2 bindings.")
     bindings = list(struct.unpack_from(f"<{batches}I", data, offset))
     offset += 4 * batches
     images = []
@@ -150,8 +155,10 @@ def _verify_bwnrm2(data, batch_names, recipe):
     }
 
 
-def _bwtex1_batch_names(textures):
-    """The BWTEX1 image names in batch order (prepare_mech_normals reads the same)."""
+def _bwtex1_names(textures):
+    """All image names and the batch-order names of a BWTEX1, parsed once with every
+    count, dimension, name and binding index bounded (the Reader bounds the file
+    itself, so a crafted header cannot ask for huge allocations)."""
     from build_mech_base import Reader
 
     reader = Reader(textures, b"BWTEX1\0\0")
@@ -165,8 +172,10 @@ def _bwtex1_batch_names(textures):
         _check(1 <= width <= 4096 and 1 <= height <= 4096, "bwtex1", "Invalid texture dimensions.")
         reader.take(width * height * 2)
     reader.finish()
+    _check(len(set(names)) == count and all(safe_name(name) for name in names), "bwtex1",
+           "Invalid or duplicate image name.")
     _check(all(index < count for index in indices), "bwtex1", "Invalid texture index.")
-    return [names[index] for index in indices]
+    return names, [names[index] for index in indices]
 
 
 def _dump_json(document):
@@ -198,14 +207,10 @@ def prepare_surfaces(request):
     recipe = _validate_recipe(decode(inputs.read(recipe_path, "recipe", MAX_RECIPE_BYTES),
                                      MAX_RECIPE_BYTES),
                               recipe_path.parent)
-    maps = {}
-    for entry in recipe.values():
-        if entry is not None and entry["file"] not in maps:
-            maps[entry["file"]] = inputs.read(recipe_path.parent / entry["file"],
-                                               "normal map", MAX_MAP_BYTES)
 
     conversion_report_path = _verified_file(conversion, "report.json", "conversion")
-    conversion_report = decode(inputs.read(conversion_report_path, "conversion report", MAX_JSON))
+    conversion_report = decode(inputs.read(conversion_report_path, "conversion report", MAX_JSON),
+                               MAX_JSON)
     _check(isinstance(conversion_report, dict) and conversion_report.get("version") == 1,
            "conversion report", "Expected conversion report v1.")
     model = conversion_report.get("model")
@@ -215,24 +220,40 @@ def prepare_surfaces(request):
     _check(isinstance(lods, list) and len(lods) == 2, "conversion report",
            "The conversion report must record both LODs.")
 
-    outputs = {}
-    verification = {}
-    textures_by_lod = []
-    material_names = []
+    # Parse each LOD's BWTEX1 once, fully bounded, before any normal map is read.
+    parsed = []
     for lod, lod_report in enumerate(lods):
         _check(isinstance(lod_report, dict) and lod_report.get("lod") == lod,
                "conversion report", "Expected an object with matching LOD identity.")
         textures_path = _verified_record(conversion, lod_report.get("bwtex"),
                                          f"conversion LOD {lod} bwtex", inputs=inputs)
         textures = inputs.files[textures_path]
-        textures_by_lod.append(textures)
-        material_names.append(_bwtex1_image_names(textures))
+        image_names, batch_names = _bwtex1_names(textures)
+        parsed.append((textures, image_names, batch_names))
+    material_names = [entry[1] for entry in parsed]
     _check(set(recipe) == set(material_names[0]) | set(material_names[1]), "recipe",
            "The recipe must name exactly the union of both models' converted output materials.")
 
-    for lod, textures in enumerate(textures_by_lod):
-        batch_names = _bwtex1_batch_names(textures)
-        lod_recipe = {name: recipe[name] for name in material_names[lod]}
+    # Only now bound the maps and read them: at most MAX_LOD_MAPS supplied maps per
+    # LOD and a cumulative raw-byte budget across all distinct supplied files.
+    for lod in (0, 1):
+        supplied = sum(1 for name in material_names[lod] if recipe[name] is not None)
+        _check(supplied <= MAX_LOD_MAPS, f"LOD {lod}",
+               f"At most {MAX_LOD_MAPS} supplied maps per LOD, got {supplied}.")
+    supplied_files = sorted({entry["file"] for entry in recipe.values() if entry is not None})
+    total_map_bytes = sum((recipe_path.parent / relative).stat().st_size
+                          for relative in supplied_files)
+    _check(total_map_bytes <= MAX_TOTAL_MAP_BYTES, "normal maps",
+           f"The supplied normal maps total {total_map_bytes} bytes, over the "
+           f"{MAX_TOTAL_MAP_BYTES}-byte budget.")
+    maps = {}
+    for relative in supplied_files:
+        maps[relative] = inputs.read(recipe_path.parent / relative, "normal map", MAX_MAP_BYTES)
+
+    outputs = {}
+    verification = {}
+    for lod, (textures, image_names, batch_names) in enumerate(parsed):
+        lod_recipe = {name: recipe[name] for name in image_names}
         baked = prepare(textures, lod_recipe, recipe_path.parent, map_bytes=maps)
         _check(baked[:8] == b"BWNRM2\0\0", f"LOD {lod}", "The bake must write only BWNRM2.")
         name = f"{model}-lod{lod}.bwnrm2"
@@ -274,7 +295,7 @@ def prepare_surfaces(request):
     # Record the recipe binding per LOD explicitly and readably.
     report["recipe_binding"] = {
         f"LOD {lod}": {name: (None if recipe[name] is None else recipe[name]["file"])
-                       for name in _bwtex1_batch_names(textures_by_lod[lod])}
+                       for name in parsed[lod][2]}
         for lod in (0, 1)
     }
     report_bytes = _dump_json(report)
@@ -297,22 +318,6 @@ def prepare_surfaces(request):
             "report": str(raw_output / "surfaces-report.json")}
 
 
-def _bwtex1_image_names(textures):
-    """All image names in the BWTEX1, regardless of batch binding."""
-    from build_mech_base import Reader
-
-    reader = Reader(textures, b"BWTEX1\0\0")
-    batches, count = reader.unpack("<II")
-    reader.unpack(f"<{batches}I")
-    names = []
-    for _ in range(count):
-        names.append(reader.name())
-        width, height, _ = reader.unpack("<IIQ")
-        reader.take(width * height * 2)
-    reader.finish()
-    return names
-
-
 def main(argv=None):
     import argparse
 
@@ -327,7 +332,7 @@ def main(argv=None):
         result = prepare_surfaces(decode(request_path.read_bytes(), 128 * 1024))
         print(json.dumps(result, allow_nan=False))
     except (BasesError, ValueError, OSError, KeyError, TypeError, IndexError,
-            RecursionError) as error:
+            RecursionError, struct.error) as error:
         parser.exit(1, f"Normal surface preparation failed: {error}\n")
 
 

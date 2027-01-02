@@ -9,6 +9,7 @@ The project target is 10.20 for body/variant/weapons; glass is kept separate.
 import argparse
 import io
 import math
+import struct
 import sys
 from pathlib import Path
 
@@ -29,12 +30,9 @@ from mech_controller_io import read_json
 from normal_materials import pack_normals
 
 
-def prepare(textures, recipe, root, *, map_bytes=None):
-    """Bake one model's share of a recipe covering both LODs.
-
-    The project preparer checks the exact material union before calling this baker;
-    captured map_bytes keep its provenance tied to the pixels used here.
-    """
+def _texture_names(textures):
+    """The BWTEX1 image names in file order and in batch order, parsed once with
+    every count, dimension and binding index bounded."""
     reader = Reader(textures, b"BWTEX1\0\0")
     batches, count = reader.unpack("<II")
     if not 1 <= batches <= 256 or not 1 <= count <= 256:
@@ -48,9 +46,27 @@ def prepare(textures, recipe, root, *, map_bytes=None):
             raise ValueError("Invalid texture dimensions")
         reader.take(width * height * 2)
     reader.finish()
-    if (len(set(names)) != count or not set(names) <= set(recipe)
-            or any(index >= count for index in indices)):
+    if any(index >= count for index in indices):
+        raise ValueError("Invalid texture index")
+    return names, [names[index] for index in indices]
+
+
+def prepare(textures, recipe, root, *, map_bytes=None, allow_extra=True):
+    """Bake one model's share of a recipe covering both LODs.
+
+    The project preparer checks the exact material union before calling this baker;
+    captured map_bytes keep its provenance tied to the pixels used here. A standalone
+    run (allow_extra=False) must name exactly this model's materials.
+    """
+    if not isinstance(recipe, dict):
+        raise ValueError("The recipe must be an object mapping material names to maps")
+    names, batch_names = _texture_names(textures)
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate texture names")
+    if not set(names) <= set(recipe):
         raise ValueError("Recipe must bind every exact output material once")
+    if not allow_extra and set(recipe) != set(names):
+        raise ValueError("The recipe names materials this model does not have")
     images = {}
     total_pixels = 0
     for name in names:
@@ -69,23 +85,26 @@ def prepare(textures, recipe, root, *, map_bytes=None):
             raise ValueError("Strength must be finite in 0..32")
         source = (root / entry["file"] if map_bytes is None
                   else io.BytesIO(map_bytes[entry["file"]]))
-        with Image.open(source) as image:
-            total_pixels += image.width * image.height
-            if (
-                not 0 < image.width <= 4096
-                or not 0 < image.height <= 4096
-                or total_pixels > 16_777_216
-            ):
-                raise ValueError("Normal image dimensions or cumulative budget exceeded")
-            values = np.asarray(image.convert("RGB"), dtype=np.float32) / 127.5 - 1
-            values[:, :, :2] *= strength
-            values /= np.maximum(np.linalg.norm(values, axis=2, keepdims=True), 1e-12)
-            encoded = np.rint((values + 1) * 127.5).clip(0, 255).astype(np.uint8)
-            rgba = np.concatenate(
-                [encoded, np.full((*encoded.shape[:2], 1), 255, np.uint8)], axis=2
-            )
-            images[name] = (image.width, image.height, np.flipud(rgba).tobytes())
-    return pack_normals([names[i] for i in indices], images)
+        try:
+            with Image.open(source) as image:
+                total_pixels += image.width * image.height
+                if (
+                    not 0 < image.width <= 4096
+                    or not 0 < image.height <= 4096
+                    or total_pixels > 16_777_216
+                ):
+                    raise ValueError("Normal image dimensions or cumulative budget exceeded")
+                values = np.asarray(image.convert("RGB"), dtype=np.float32) / 127.5 - 1
+                values[:, :, :2] *= strength
+                values /= np.maximum(np.linalg.norm(values, axis=2, keepdims=True), 1e-12)
+                encoded = np.rint((values + 1) * 127.5).clip(0, 255).astype(np.uint8)
+                rgba = np.concatenate(
+                    [encoded, np.full((*encoded.shape[:2], 1), 255, np.uint8)], axis=2
+                )
+                images[name] = (image.width, image.height, np.flipud(rgba).tobytes())
+        except Image.DecompressionBombError as error:
+            raise ValueError(f"Normal map for {name} exceeds the pixel limit") from error
+    return pack_normals(batch_names, images)
 
 
 def main():
@@ -102,11 +121,12 @@ def main():
         ):
             raise ValueError("Input exceeds byte limit")
         result = prepare(
-            args.textures.read_bytes(), read_json(args.maps.read_bytes()), args.maps.parent
+            args.textures.read_bytes(), read_json(args.maps.read_bytes()), args.maps.parent,
+            allow_extra=False,
         )
         with args.output.open("xb") as stream:
             stream.write(result)
-    except (ValueError, OSError, TypeError, KeyError, IndexError) as error:
+    except (ValueError, OSError, TypeError, KeyError, IndexError, struct.error) as error:
         parser.exit(1, f"Normal preparation failed: {error}\n")
 
 
