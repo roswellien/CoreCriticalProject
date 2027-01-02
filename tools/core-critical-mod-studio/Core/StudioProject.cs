@@ -323,48 +323,98 @@ public abstract class StudioProject
     }
 
     /// <summary>
-    /// Removes only what a failed project creation made: its files, but only while their bytes
-    /// are still the ones written; then its subfolders from the deepest up; then the project
-    /// folder, each only while empty. A file somebody else put there stops the cleanup and
-    /// stays.
+    /// Removes only what a failed project creation made: its files, but only while their
+    /// bytes are still the ones written; then its subfolders from the deepest up; then the
+    /// folders the creation made, each only while empty. Everything goes through the
+    /// ancestor pin that <paramref name="createdPrefix"/> still holds, so the path can't be
+    /// swapped for a link meanwhile, every leaf is opened without following reparse points,
+    /// and a replaced file or folder is never deleted. Every cleanup error is swallowed, so
+    /// it can't hide the original failure.
     /// </summary>
     internal static void RemoveFailedCreation(
-        string projectFolder,
-        bool createdProjectFolder,
+        ProjectFileAccess.PinnedDirectoryPrefix createdPrefix,
         IReadOnlyList<CreatedFile> writtenFiles,
         IReadOnlyList<string>? createdSubfolders = null)
     {
-        foreach (var file in writtenFiles)
-            DeleteIfUnchanged(Path.Combine(projectFolder, file.RelativePath), file.WrittenBytes);
-        if (createdSubfolders is not null)
-        {
-            var deepestFirst = createdSubfolders
-                .OrderByDescending(relative =>
-                    relative.Count(character => character == Path.DirectorySeparatorChar))
-                .ThenByDescending(relative => relative, StringComparer.Ordinal);
-            foreach (var relative in deepestFirst)
-                DeleteIfEmpty(Path.Combine(projectFolder, relative));
-        }
-        if (createdProjectFolder)
-            DeleteIfEmpty(projectFolder);
-    }
-
-    // Another program can have changed the file since this one wrote it. Then it is theirs.
-    internal static void DeleteIfUnchanged(string path, byte[] written)
-    {
+        var ancestor = createdPrefix.ExistingAncestor;
+        var created = createdPrefix.MissingSegments;
         try
         {
-            if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(written))
-                File.Delete(path);
+            var filesDeepestFirst = writtenFiles
+                .OrderByDescending(file =>
+                    file.RelativePath.Count(character => character == Path.DirectorySeparatorChar))
+                .ThenByDescending(file => file.RelativePath, StringComparer.Ordinal);
+            foreach (var file in filesDeepestFirst)
+                DeleteUnder(ancestor, created, file.RelativePath,
+                    (parent, leaf) => ProjectFileAccess.DeleteLeafIfBytesMatch(
+                        parent, leaf, file.WrittenBytes));
+            if (createdSubfolders is not null)
+            {
+                var deepestFirst = createdSubfolders
+                    .OrderByDescending(relative =>
+                        relative.Count(character => character == Path.DirectorySeparatorChar))
+                    .ThenByDescending(relative => relative, StringComparer.Ordinal);
+                foreach (var relative in deepestFirst)
+                    DeleteUnder(ancestor, created, relative,
+                        (parent, leaf) => ProjectFileAccess.DeleteEmptyDirectoryLeaf(parent, leaf));
+            }
+            // The folders the creation made, from the deepest up, each only while empty.
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    if (i == 0)
+                    {
+                        ProjectFileAccess.DeleteEmptyDirectoryLeaf(ancestor, created[0]);
+                    }
+                    else
+                    {
+                        using var parent = ProjectFileAccess.TryPinSubdirectory(
+                            ancestor, created.Take(i).ToList(), allowMissing: true);
+                        if (parent is not null)
+                            ProjectFileAccess.DeleteEmptyDirectoryLeaf(parent, created[i]);
+                    }
+                }
+                catch (Exception)
+                {
+                    // A cleanup step must never hide the original failure.
+                }
+            }
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-    }
+        catch (Exception)
+        {
+            // A cleanup step must never hide the original failure.
+        }
 
-    private static void DeleteIfEmpty(string path)
-    {
-        try { Directory.Delete(path, recursive: false); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        // Pins the parent of relativePath below the still-held ancestor and deletes the
+        // leaf there; a missing or linked segment just skips the step.
+        static void DeleteUnder(
+            ProjectFileAccess.PinnedDirectory ancestor,
+            IReadOnlyList<string> created,
+            string relativePath,
+            Action<ProjectFileAccess.PinnedDirectory, string> delete)
+        {
+            try
+            {
+                var directories = created.ToList();
+                var parent = Path.GetDirectoryName(relativePath);
+                if (parent is not null)
+                    directories.AddRange(parent.Split(
+                        Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries));
+                if (directories.Count == 0)
+                {
+                    delete(ancestor, Path.GetFileName(relativePath));
+                    return;
+                }
+                using var pinned = ProjectFileAccess.TryPinSubdirectory(
+                    ancestor, directories, allowMissing: true);
+                if (pinned is not null)
+                    delete(pinned, Path.GetFileName(relativePath));
+            }
+            catch (Exception)
+            {
+                // A cleanup step must never hide the original failure.
+            }
+        }
     }
 }

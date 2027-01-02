@@ -111,7 +111,6 @@ public sealed class MechProject : StudioProject
             throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
         }
 
-        bool createdFolder = false;
         MechProject? opened = null;
         Exception? failure = null;
         var writtenFiles = new List<CreatedFile>();
@@ -128,58 +127,61 @@ public sealed class MechProject : StudioProject
             ReadTemplateEntries(pinnedTemplate, [], entries, hooks);
             ValidateAndPrepareTemplateEntries(entries);
 
-            createdFolder = !destPrefix.TargetExists;
-            using var createdTarget = createdFolder
+            using (var createdTarget = !destPrefix.TargetExists
                 ? ProjectFileAccess.CreateAndPinRelativeDirectory(
                     destPrefix.ExistingAncestor, destPrefix.MissingSegments,
                     allowExistingIntermediate: true, allowExistingLeaf: false, hooks)
-                : null;
-            var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
-            if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
-                throw new IOException("Choose an empty folder for the new project.");
+                : null)
+            {
+                var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
+                if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
+                    throw new IOException("Choose an empty folder for the new project.");
 
-            var subdirMap = new Dictionary<string, ProjectFileAccess.PinnedDirectory>(
-                StringComparer.OrdinalIgnoreCase);
-            var ownedSubdirs = new List<ProjectFileAccess.PinnedDirectory>();
-            try
-            {
-                foreach (var entry in entries)
+                var subdirMap = new Dictionary<string, ProjectFileAccess.PinnedDirectory>(
+                    StringComparer.OrdinalIgnoreCase);
+                var ownedSubdirs = new List<ProjectFileAccess.PinnedDirectory>();
+                try
                 {
-                    var destDir = EnsurePinnedSubdirectory(
-                        pinnedTarget, entry.DirectorySegments, subdirMap, ownedSubdirs,
-                        createdSubfolders, hooks);
-                    ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
-                        destDir, entry.DestinationLeafName, entry.Bytes,
-                        expectedContentMatcher: null, expectExisting: false, hooks);
-                    writtenFiles.Add(new CreatedFile(RelativePathOf(entry), entry.Bytes));
-                }
+                    foreach (var entry in entries)
+                    {
+                        var destDir = EnsurePinnedSubdirectory(
+                            pinnedTarget, entry.DirectorySegments, subdirMap, ownedSubdirs,
+                            createdSubfolders, hooks);
+                        ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                            destDir, entry.DestinationLeafName, entry.Bytes,
+                            expectedContentMatcher: null, expectExisting: false, hooks);
+                        // Record each file only after its write succeeded, so the cleanup
+                        // removes only what this attempt really wrote.
+                        writtenFiles.Add(new CreatedFile(RelativePathOf(entry), entry.Bytes));
+                    }
 
-                var kind = DetectPinned(pinnedTarget, hooks);
-                if (kind != ProjectKind.Mech)
-                {
-                    throw new InvalidDataException(
-                        $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
-                        + "project.");
+                    var kind = DetectPinned(pinnedTarget, hooks);
+                    if (kind != ProjectKind.Mech)
+                    {
+                        throw new InvalidDataException(
+                            $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
+                            + "project.");
+                    }
+                    opened = OpenDetected(pinnedTarget, hooks);
                 }
-                opened = OpenDetected(pinnedTarget, hooks);
+                catch (Exception error)
+                {
+                    failure = error;
+                }
+                finally
+                {
+                    for (int i = ownedSubdirs.Count - 1; i >= 0; i--)
+                        ownedSubdirs[i].Dispose();
+                }
             }
-            catch (Exception error)
+            if (failure is not null)
             {
-                failure = error;
+                // The ancestor pin is still held here, so the created path can't be
+                // swapped for a link while the cleanup runs; the pins on the created
+                // folders themselves are released.
+                RemoveFailedCreation(destPrefix, writtenFiles, createdSubfolders);
+                throw failure;
             }
-            finally
-            {
-                for (int i = ownedSubdirs.Count - 1; i >= 0; i--)
-                    ownedSubdirs[i].Dispose();
-            }
-        }
-        if (failure is not null)
-        {
-            // The pins above block delete-sharing, so they are released now; remove only what
-            // this call made: its files, its subfolders from the deepest up, then the project
-            // folder, each only while empty.
-            RemoveFailedCreation(folder, createdFolder, writtenFiles, createdSubfolders);
-            throw failure;
         }
         return opened!;
     }

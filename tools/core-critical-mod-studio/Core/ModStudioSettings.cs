@@ -15,9 +15,20 @@ public sealed class ModStudioSettings
 {
     private static readonly JsonSerializerOptions SaveOptions = new() { WriteIndented = true };
 
+    // Decoding is strict: invalid UTF-8 counts as "can't be read", so the copy is kept first.
+    // A BOM is fine.
+    private static readonly UTF8Encoding StrictUtf8 =
+        new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     /// <summary>Default per-computer location of the settings file.</summary>
     public static string DefaultFilePath =>
         Path.Combine(LauncherPaths.DataRoot, "ModStudio", "settings.json");
+
+    /// <summary>
+    /// How many settings files were read. Checks use this to prove that creating a window
+    /// with given settings read no settings file first.
+    /// </summary>
+    internal static int FilesRead { get; private set; }
 
     private const string BlenderField = "blender";
     private const string Mech3AxField = "mech3ax";
@@ -80,7 +91,8 @@ public sealed class ModStudioSettings
 
     /// <summary>
     /// The newest setup page that was finished or skipped (1 is the work-folder page), or 0
-    /// when none was, so people who saw an earlier page still get the later ones.
+    /// when none was, so people who saw an earlier page still get the later ones. Never
+    /// lowered: a newer Studio may have written a higher number.
     /// </summary>
     public int SetupSeen
     {
@@ -90,6 +102,8 @@ public sealed class ModStudioSettings
             if (value < 0)
                 throw new ArgumentOutOfRangeException(
                     nameof(value), "The setup page number must not be negative.");
+            if (value <= setupSeen)
+                return;
             setupSeen = value;
             changedFields.Add(SetupSeenField);
         }
@@ -116,35 +130,104 @@ public sealed class ModStudioSettings
     public ModStudioSettings(string filePath)
     {
         FilePath = Path.GetFullPath(filePath);
+        FilesRead++;
         Load();
+    }
+
+    private ModStudioSettings(string filePath, bool load)
+    {
+        FilePath = Path.GetFullPath(filePath);
+        if (load)
+        {
+            FilesRead++;
+            Load();
+        }
+    }
+
+    /// <summary>
+    /// An empty settings object that reads nothing, for the fields of windows before the
+    /// real settings object is handed to them.
+    /// </summary>
+    internal static ModStudioSettings Unloaded() => new(DefaultFilePath, load: false);
+
+    /// <summary>
+    /// A copy of the values and the changed fields, so a failed save can be undone.
+    /// </summary>
+    internal readonly record struct SettingsSnapshot(
+        string? Blender, string? Mech3Ax, string? WorkFolder, int SetupSeen,
+        IReadOnlyCollection<string> ChangedFields);
+
+    internal SettingsSnapshot CaptureState() =>
+        new(blender, mech3Ax, workFolder, setupSeen, changedFields.ToArray());
+
+    /// <summary>
+    /// Puts the values and the changed fields back exactly as <paramref name="snapshot"/>
+    /// left them, so a failed save changes nothing, not even which fields count as changed.
+    /// </summary>
+    internal void Restore(SettingsSnapshot snapshot)
+    {
+        blender = snapshot.Blender;
+        mech3Ax = snapshot.Mech3Ax;
+        workFolder = snapshot.WorkFolder;
+        setupSeen = snapshot.SetupSeen;
+        changedFields.Clear();
+        foreach (var field in snapshot.ChangedFields)
+            changedFields.Add(field);
     }
 
     private void Load()
     {
         if (!File.Exists(FilePath)) return;
-        try
+        // A file that is only locked gets a second to become readable, because another
+        // Studio may just be saving it; then it counts as unreadable, and nothing that
+        // wasn't loaded may be written over the file's own values.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(1);
+        while (true)
         {
-            var model = ReadFile();
-            // One bad value must not lose the others, so each is read on its own.
-            var problems = new List<string>();
-            blender = ReadPath(model, BlenderField, problems);
-            mech3Ax = ReadPath(model, Mech3AxField, problems);
-            workFolder = ReadPath(model, WorkFolderField, problems);
-            setupSeen = ReadWholeNumber(model, SetupSeenField);
-            if (problems.Count > 0)
-                LoadProblem = $"{FilePath} could not be read: {string.Join(" ", problems)}";
-        }
-        catch (Exception error)
-        {
-            // A locked, missing or malformed settings file must never stop Mod Studio; it
-            // only means no tools are configured yet.
-            LoadProblem = $"{FilePath} could not be read: {error.Message}";
+            try
+            {
+                var model = ReadFile();
+                // One bad value must not lose the others, so each is read on its own.
+                var problems = new List<string>();
+                blender = ReadPath(model, BlenderField, problems);
+                mech3Ax = ReadPath(model, Mech3AxField, problems);
+                workFolder = ReadPath(model, WorkFolderField, problems);
+                setupSeen = ReadWholeNumber(model, SetupSeenField);
+                if (problems.Count > 0)
+                    LoadProblem = $"{FilePath} could not be read: {string.Join(" ", problems)}";
+                return;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException
+                && DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(100);
+            }
+            catch (Exception error)
+            {
+                // A locked, missing or malformed settings file must never stop Mod Studio; it
+                // only means no tools are configured yet.
+                LoadProblem = $"{FilePath} could not be read: {error.Message}";
+                return;
+            }
         }
     }
 
-    private JsonObject ReadFile() =>
-        JsonNode.Parse(File.ReadAllText(FilePath)) as JsonObject
-        ?? throw new InvalidDataException("settings.json must contain a JSON object.");
+    private JsonObject ReadFile()
+    {
+        var bytes = File.ReadAllBytes(FilePath);
+        var bomOffset = bytes.AsSpan().StartsWith(Encoding.UTF8.GetPreamble()) ? 3 : 0;
+        string text;
+        try
+        {
+            text = StrictUtf8.GetString(bytes.AsSpan(bomOffset));
+        }
+        catch (DecoderFallbackException error)
+        {
+            throw new InvalidDataException("settings.json is not valid UTF-8 text.", error);
+        }
+        return JsonNode.Parse(text) as JsonObject
+            ?? throw new InvalidDataException("settings.json must contain a JSON object.");
+    }
 
     private static string? ReadPath(JsonObject model, string field, List<string> problems)
     {
@@ -169,6 +252,11 @@ public sealed class ModStudioSettings
 
     public void Save()
     {
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        // The whole read-change-write runs under a lock file beside settings.json, opened
+        // with no sharing, so two Studios can't save at once. The first save while another
+        // Studio creates the file waits for the lock and then merges over that file.
+        using var saveLock = AcquireSaveLock();
         // Each section holds its own copy of the settings. Writing only what this copy changed,
         // over the file as it is now, keeps the other sections' values and unknown fields.
         JsonObject model;
@@ -184,9 +272,12 @@ public sealed class ModStudioSettings
         if (changedFields.Contains(BlenderField)) model[BlenderField] = blender;
         if (changedFields.Contains(Mech3AxField)) model[Mech3AxField] = mech3Ax;
         if (changedFields.Contains(WorkFolderField)) model[WorkFolderField] = workFolder;
-        if (changedFields.Contains(SetupSeenField)) model[SetupSeenField] = setupSeen;
+        if (changedFields.Contains(SetupSeenField))
+        {
+            // setup_seen is never lowered on disk either: a newer Studio may have written 2.
+            model[SetupSeenField] = Math.Max(setupSeen, ReadWholeNumber(model, SetupSeenField));
+        }
         var bytes = Encoding.UTF8.GetBytes(model.ToJsonString(SaveOptions) + "\n");
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
         var temporary = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -201,6 +292,33 @@ public sealed class ModStudioSettings
         // Only a save that reached this line forgets the changed values. A failed save keeps
         // them, so the next save writes them again instead of losing the change.
         changedFields.Clear();
+    }
+
+    // The lock file beside settings.json, held with no sharing for one whole save. Tried
+    // again for at most 3 seconds, then the save fails in plain words.
+    private FileStream AcquireSaveLock()
+    {
+        var lockPath = FilePath + ".lock";
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(100);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+        }
+        throw new IOException(
+            $"The settings file \"{FilePath}\" is open in another Studio, so this change couldn't "
+            + "be saved. Close the other Studio, or try again.");
     }
 
     private void KeepUnreadableCopy(Exception error)

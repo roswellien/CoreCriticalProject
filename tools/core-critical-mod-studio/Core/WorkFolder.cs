@@ -1,6 +1,10 @@
+using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
@@ -57,11 +61,17 @@ public sealed record WorkFolderContext
     public string? Mech3AxFolder { get; init; }
 
     /// <summary>
-    /// The write test: makes a file with a random name in the nearest existing folder above the
-    /// given one, removes it again (also after an error), and returns why the folder can't be
-    /// written to, or null when it can.
+    /// The write test: makes a folder with a random name in the nearest existing folder
+    /// above the given one, a file inside it, and removes both (also after an error), and
+    /// returns why the folder can't be written to, or null when it can.
     /// </summary>
     public Func<string, string?> WriteProbe { get; init; } = ProbeRealComputer;
+
+    /// <summary>
+    /// Resolves a path to its real path on this computer — short 8.3 names and subst
+    /// drives expanded — or the path as it is when resolving fails. Checks replace this.
+    /// </summary>
+    public Func<string, string> ResolveRealPath { get; init; } = ResolveRealPathOnComputer;
 
     /// <summary>The write test against the real computer.</summary>
     public static string? ProbeRealComputer(string folder)
@@ -80,28 +90,109 @@ public sealed record WorkFolderContext
                     + "Connect it, or choose a folder on another drive.";
             existing = parent;
         }
-        var probeFile = Path.Combine(existing, ".studio-write-" + Guid.NewGuid().ToString("N"));
+        // An ordinary user may make folders directly under C:\ but not files, so the test
+        // makes a folder with a random name, writes a file inside it and removes both.
+        var probeFolder = Path.Combine(existing, ".studio-write-" + Guid.NewGuid().ToString("N"));
         try
         {
-            using (var stream = new FileStream(probeFile, FileMode.CreateNew, FileAccess.Write,
-                FileShare.None, 1, FileOptions.DeleteOnClose))
+            Directory.CreateDirectory(probeFolder);
+            try
             {
+                // The file removes itself on close, so the folder is empty again below.
+                using var stream = new FileStream(Path.Combine(probeFolder, "probe.txt"),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None, 1,
+                    FileOptions.DeleteOnClose);
                 stream.WriteByte(0);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException
+                or NotSupportedException or System.Security.SecurityException)
+            {
+                return $"\"{full}\" can't be used, because Studio can't write files there. "
+                    + $"Choose another folder. Windows says: {error.Message}";
             }
             return null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException
             or NotSupportedException or System.Security.SecurityException)
         {
-            return $"\"{full}\" can't be used, because Studio can't write files there. "
+            return $"\"{full}\" can't be used, because Studio can't make folders there. "
                 + $"Choose another folder. Windows says: {error.Message}";
         }
         finally
         {
-            // The file removes itself on close; remove it again after an error as well.
-            try { if (File.Exists(probeFile)) File.Delete(probeFile); }
+            // Remove the probe folder again, also after an error.
+            try { Directory.Delete(probeFolder, recursive: false); }
             catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
+    }
+
+    // Resolves through the nearest existing ancestor's handle, then adds the missing rest.
+    // Asking for attributes only also works in a folder whose contents the user can't list.
+    private const uint FILE_READ_ATTRIBUTES_ONLY = 0x00000080;
+    private const uint FILE_SHARE_READ_ALL = 0x00000001, FILE_SHARE_WRITE_ALL = 0x00000002,
+        FILE_SHARE_DELETE_ALL = 0x00000004;
+    private const uint OPEN_EXISTING_ONLY = 3;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS_ONLY = 0x02000000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    /// <summary>
+    /// The real path of <paramref name="path"/> on this computer, or the path as it is
+    /// when resolving fails.
+    /// </summary>
+    public static string ResolveRealPathOnComputer(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var existing = full;
+        while (!Directory.Exists(existing) && !File.Exists(existing))
+        {
+            var parent = Path.GetDirectoryName(existing);
+            if (parent is null || parent == existing)
+                return full;
+            existing = parent;
+        }
+        string realExisting;
+        try
+        {
+            realExisting = FinalPathOf(existing);
+        }
+        catch (Exception)
+        {
+            // Resolving failed: use the path as it is.
+            return full;
+        }
+        var combined = realExisting + full.Substring(existing.Length);
+        // Keep a drive root such as C:\ intact.
+        return combined.Length > 3 ? Path.TrimEndingDirectorySeparator(combined) : combined;
+    }
+
+    private static string FinalPathOf(string path)
+    {
+        var isDirectory = Directory.Exists(path);
+        using var handle = CreateFileW(path, FILE_READ_ATTRIBUTES_ONLY,
+            FILE_SHARE_READ_ALL | FILE_SHARE_WRITE_ALL | FILE_SHARE_DELETE_ALL, IntPtr.Zero,
+            OPEN_EXISTING_ONLY, isDirectory ? FILE_FLAG_BACKUP_SEMANTICS_ONLY : 0, IntPtr.Zero);
+        if (handle.IsInvalid)
+            throw new IOException($"Could not open '{path}': "
+                + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        var buffer = new StringBuilder(32768);
+        // VOLUME_NAME_DOS: a subst drive resolves to the drive letter it really is.
+        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+        if (length == 0 || length >= buffer.Capacity)
+            throw new IOException($"Could not resolve the final path of '{path}'.");
+        var final = buffer.ToString();
+        if (final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            return @"\\" + final[8..];
+        if (final.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) return final[4..];
+        return final;
     }
 
     /// <summary>The context of the real computer: real drives, registry, folders and settings.</summary>
@@ -131,8 +222,7 @@ public sealed record WorkFolderContext
         catch (Exception) { installRoot = AppContext.BaseDirectory; }
 
         var dataRoot = LauncherPaths.DataRoot;
-        var gameFolders = new List<string>();
-        var packLibrary = ReadLauncherFolders(dataRoot, gameFolders);
+        var (gameFolders, packLibrary) = ReadLauncherFolders(dataRoot);
 
         string? mech3Ax = null;
         try { mech3Ax = new ModStudioSettings().Mech3Ax; }
@@ -156,14 +246,21 @@ public sealed record WorkFolderContext
 
     // Launcher settings that don't exist yet or can't be read mean "no game folder and no other
     // library", not an error, so every failure here just leaves the lists empty.
-    private static string? ReadLauncherFolders(string dataRoot, List<string> gameFolders)
+    internal static (IReadOnlyList<string> GameFolders, string? PackLibraryFolder)
+        ReadLauncherFolders(string dataRoot)
     {
+        var gameFolders = new List<string>();
         try
         {
             var path = Path.Combine(dataRoot, "settings.json");
-            if (!File.Exists(path)) return null;
+            if (!File.Exists(path)) return (gameFolders, null);
             ExportSource.RequireUnlinkedPath(path);
-            if (JsonNode.Parse(File.ReadAllBytes(path)) is not JsonObject model) return null;
+            var bytes = File.ReadAllBytes(path);
+            // A BOM is fine, and duplicate keys are refused, like the launcher's own reader.
+            var bomOffset = bytes.AsSpan().StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }) ? 3 : 0;
+            JsonFieldWriter.Parse(bytes, "launcher settings");
+            if (JsonNode.Parse(bytes.AsSpan(bomOffset)) is not JsonObject model)
+                return (gameFolders, null);
             var settings = new LauncherSettings
             {
                 GamePath = ReadText(model, "GamePath") ?? string.Empty,
@@ -175,16 +272,25 @@ public sealed record WorkFolderContext
                 {
                     PackLibrary.RequireOrdinaryPath(settings.GamePath);
                     if (Path.IsPathFullyQualified(settings.GamePath))
-                        gameFolders.Add(settings.GamePath);
+                    {
+                        // The saved game location may name Mech3.exe itself; then its
+                        // folder is the protected one.
+                        var gamePath = Path.GetFullPath(settings.GamePath);
+                        var folder = gamePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                            || File.Exists(gamePath)
+                            ? Path.GetDirectoryName(gamePath)!
+                            : gamePath;
+                        gameFolders.Add(folder);
+                    }
                 }
                 catch (IOException) { }
             }
             var library = PackLibrary.Resolve(settings, dataRoot);
-            return library.IsCustom ? library.Root : null;
+            return (gameFolders, library.IsCustom ? library.Root : null);
         }
         catch (Exception)
         {
-            return null;
+            return (gameFolders, null);
         }
 
         static string? ReadText(JsonObject model, string field) =>
@@ -223,8 +329,11 @@ public sealed record WorkFolderContext
         }
         return folders
             .Where(folder => !string.IsNullOrWhiteSpace(folder))
-            .Select(folder => Path.TrimEndingDirectorySeparator(folder.Trim()))
+            .Select(folder => folder.Trim())
             .Where(Path.IsPathFullyQualified)
+            // GetFullPath keeps a drive root such as C:\, which TrimEndingDirectorySeparator
+            // would turn into the drive-relative "C:".
+            .Select(folder => Path.GetFullPath(folder))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -299,7 +408,7 @@ public static class WorkFolder
 
     /// <summary>
     /// Why the folder can't be the work folder, in plain words with the reason and what to do,
-    /// or null when it can.
+    /// or null when it can. Never throws for anything a user can choose.
     /// </summary>
     public static string? Check(string? folder, WorkFolderContext context)
     {
@@ -315,18 +424,27 @@ public static class WorkFolder
             return $"\"{folder}\" can't be used, because it isn't an ordinary folder path. "
                 + @"Choose a folder such as D:\Core Critical Mod Studio.";
         }
-        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        var fullPath = Path.GetFullPath(folder);
+        var full = Path.TrimEndingDirectorySeparator(fullPath);
+        // Compare real paths, so short 8.3 names and subst drives are seen as they are.
+        var realRaw = context.ResolveRealPath(fullPath);
+        var real = Path.TrimEndingDirectorySeparator(realRaw);
+        var fullRoot = Path.GetPathRoot(fullPath) ?? string.Empty;
+        var realRoot = Path.GetPathRoot(realRaw) ?? string.Empty;
+        if (fullRoot.Length > 0 && realRoot.Length > 0
+            && !string.Equals(fullRoot, realRoot, StringComparison.OrdinalIgnoreCase))
+            return $"\"{full}\" can't be used, because it is another name for {real}. "
+                + "Choose that folder itself.";
         if (File.Exists(full))
             return $"\"{full}\" can't be used, because it is a file. Choose a folder.";
-        var root = Path.GetPathRoot(full) ?? string.Empty;
-        if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
-            return $"\"{full}\" can't be used, because it is a whole drive. Choose a folder on "
-                + $"it, such as {Path.Combine(root, SuggestedFolderName)}.";
-        if (full.Length > PackLibrary.MaxRootLength)
-            return $"This folder can't be used, because its path has {full.Length} characters. "
+        if (string.Equals(fullPath, fullRoot, StringComparison.OrdinalIgnoreCase))
+            return $"\"{fullPath}\" can't be used, because it is a whole drive. Choose a folder on "
+                + $"it, such as {Path.Combine(fullRoot, SuggestedFolderName)}.";
+        if (real.Length > PackLibrary.MaxRootLength)
+            return $"This folder can't be used, because its path has {real.Length} characters. "
                 + "The files inside a project need the rest of Windows' limit. Choose a folder "
                 + $"whose path has at most {PackLibrary.MaxRootLength} characters.";
-        var drive = DriveFor(full, context);
+        var drive = DriveFor(real, context);
         if (drive is null)
         {
             if (full.StartsWith(@"\\", StringComparison.Ordinal))
@@ -336,6 +454,9 @@ public static class WorkFolder
         }
         if (drive.Kind == WorkFolderDriveKind.Network)
             return NetworkRefusal;
+        if (drive.Format is null)
+            return $"\"{full}\" can't be used, because its drive isn't ready. "
+                + "Connect it, or choose a folder on another drive.";
         if (!string.Equals(drive.Format, "NTFS", StringComparison.OrdinalIgnoreCase))
             return "This drive can't be used, because Studio can't save projects safely on it. "
                 + "Choose a folder on a built-in Windows drive (NTFS).";
@@ -345,7 +466,17 @@ public static class WorkFolder
             return $"\"{full}\" can't be used, because it is a link to another folder or is "
                 + "inside one. Choose the real folder.";
         }
-        var reserved = CheckReservedAreas(full, context);
+        catch (InvalidDataException)
+        {
+            return $"\"{full}\" can't be used, because one of its folders is a file. "
+                + "Choose another folder.";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return $"\"{full}\" can't be used, because its folders can't be checked. "
+                + "Choose another folder.";
+        }
+        var reserved = CheckReservedAreas(full, real, context);
         if (reserved is not null) return reserved;
         foreach (var name in KindFolderNames)
         {
@@ -359,8 +490,18 @@ public static class WorkFolder
                 return $"\"{full}\" can't be used, because its folder \"{name}\" is a link to "
                     + "another folder. Remove the link, or choose another folder.";
             }
+            catch (IOException)
+            {
+                return $"\"{full}\" can't be used, because its folder \"{name}\" can't be "
+                    + "checked. Choose another folder.";
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return $"\"{full}\" can't be used, because its folder \"{name}\" can't be "
+                    + "checked. Choose another folder.";
+            }
         }
-        var project = CheckNotInsideProject(full, context);
+        var project = CheckNotInsideProject(real, context);
         if (project is not null) return project;
         return context.WriteProbe(full);
     }
@@ -391,44 +532,64 @@ public static class WorkFolder
     /// The suggested work folder: Documents\Core Critical Mod Studio, or the profile folder's
     /// one when Documents is inside a OneDrive folder, because OneDrive locks and uploads large
     /// files while the Studio writes. When the suggested drive has less than 5 GB free, the
-    /// suggestion moves to the root of the built-in NTFS drive with the most free space; when
-    /// none has 5 GB, the first suggestion stays. A suggestion has to pass the same checks as
-    /// a chosen folder.
+    /// roomiest built-in NTFS drive goes first. When the first suggestion doesn't pass the
+    /// checks for any reason (a network Documents folder, a too-long path, a non-NTFS drive),
+    /// the profile folder and then the built-in NTFS drives by free space are tried too. A
+    /// suggestion has to pass the same checks as a chosen folder.
     /// </summary>
     public static string Suggest(WorkFolderContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
         var baseFolder = context.DocumentsFolder;
         if (baseFolder is not null
-            && context.OneDriveFolders.Any(oneDrive => IsInsideOneDrive(baseFolder, oneDrive)))
+            && context.OneDriveFolders.Any(
+                oneDrive => IsInsideOneDrive(context, baseFolder, oneDrive)))
             baseFolder = context.UserProfileFolder;
         baseFolder ??= context.UserProfileFolder;
-        string primary;
+
+        var candidates = new List<string>();
+        void Add(string? folder)
+        {
+            if (folder is null) return;
+            var candidate = Path.Combine(folder, SuggestedFolderName);
+            if (!candidates.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                candidates.Add(candidate);
+        }
+
         if (baseFolder is not null)
         {
-            primary = Path.Combine(baseFolder, SuggestedFolderName);
+            Add(baseFolder);
         }
         else
         {
             var firstFixed = context.Drives.FirstOrDefault(
                 drive => drive.Kind == WorkFolderDriveKind.Fixed);
-            primary = Path.Combine(
-                firstFixed?.Root ?? Directory.GetCurrentDirectory(), SuggestedFolderName);
+            candidates.Add(Path.Combine(
+                firstFixed?.Root ?? Directory.GetCurrentDirectory(), SuggestedFolderName));
         }
 
-        var candidates = new List<string> { primary };
-        var primaryFree = DriveFor(Path.GetFullPath(primary), context)?.FreeSpaceBytes;
+        var primaryFree = DriveFor(Path.GetFullPath(candidates[0]), context)?.FreeSpaceBytes;
         if (primaryFree is not null && primaryFree.Value < LowFreeSpaceBytes)
         {
-            var fallback = context.Drives
+            var roomy = context.Drives
                 .Where(drive => drive.Kind == WorkFolderDriveKind.Fixed
                     && string.Equals(drive.Format, "NTFS", StringComparison.OrdinalIgnoreCase)
-                    && drive.FreeSpaceBytes is not null)
+                    && drive.FreeSpaceBytes is not null
+                    && drive.FreeSpaceBytes.Value >= LowFreeSpaceBytes)
                 .OrderByDescending(drive => drive.FreeSpaceBytes)
                 .FirstOrDefault();
-            if (fallback is not null && fallback.FreeSpaceBytes!.Value >= LowFreeSpaceBytes)
-                candidates.Insert(0, Path.Combine(fallback.Root, SuggestedFolderName));
+            if (roomy is not null)
+                candidates.Insert(0, Path.Combine(roomy.Root, SuggestedFolderName));
         }
+        // When the first suggestion doesn't pass the checks, try the profile folder and
+        // then the built-in NTFS drives by free space.
+        Add(context.UserProfileFolder);
+        foreach (var drive in context.Drives
+            .Where(drive => drive.Kind == WorkFolderDriveKind.Fixed
+                && string.Equals(drive.Format, "NTFS", StringComparison.OrdinalIgnoreCase)
+                && drive.FreeSpaceBytes is not null)
+            .OrderByDescending(drive => drive.FreeSpaceBytes))
+            Add(drive.Root);
         // A suggestion has to pass the same checks as a chosen folder.
         foreach (var candidate in candidates)
         {
@@ -440,39 +601,43 @@ public static class WorkFolder
 
     // The Studio's install, the launcher's data root, the pack library, the saved game folders
     // and the Mech3AX folder are all off limits, in both directions where the spec says so.
-    private static string? CheckReservedAreas(string full, WorkFolderContext context)
+    // Every protected folder is compared by its real path, like the chosen folder.
+    private static string? CheckReservedAreas(string full, string real, WorkFolderContext context)
     {
-        try { StudioProject.RequireOutsideInstall(full, context.InstallRoot); }
-        catch (IOException)
+        try { StudioProject.RequireOutsideInstall(real, context.InstallRoot); }
+        catch (Exception error) when (error is IOException or InvalidDataException
+            or UnauthorizedAccessException)
         {
             return "The work folder can't be at or inside the Studio's install folder "
                 + $"\"{context.InstallRoot}\", because the Studio keeps its own files there. "
                 + "Choose a folder outside it.";
         }
         if (context.InstallRoot is not null
-            && TryNormalize(context.InstallRoot, out var install)
-            && PackLibrary.IsAtOrInside(install, full))
+            && TryNormalize(context.ResolveRealPath(context.InstallRoot), out var install)
+            && PackLibrary.IsAtOrInside(install, real))
             return $"The work folder can't contain the Studio's install folder "
                 + $"\"{context.InstallRoot}\", because the Studio keeps its own files there. "
                 + "Choose a folder outside it.";
-        if (context.LauncherDataRoot is not null && Overlaps(full, context.LauncherDataRoot))
+        if (context.LauncherDataRoot is not null
+            && Overlaps(real, context.ResolveRealPath(context.LauncherDataRoot)))
             return $"The work folder can't be at, inside or above the launcher's data folder "
                 + $"\"{context.LauncherDataRoot}\", because the launcher keeps its settings and "
                 + "packs there. Choose a folder outside it.";
-        if (context.PackLibraryFolder is not null && Overlaps(full, context.PackLibraryFolder))
+        if (context.PackLibraryFolder is not null
+            && Overlaps(real, context.ResolveRealPath(context.PackLibraryFolder)))
             return $"The work folder can't be at, inside or above the pack library "
                 + $"\"{context.PackLibraryFolder}\", because installed packs live there. "
                 + "Choose a folder outside it.";
         foreach (var gameFolder in context.GameFolders)
         {
-            if (Overlaps(full, gameFolder))
+            if (Overlaps(real, context.ResolveRealPath(gameFolder)))
                 return $"The work folder can't be at, inside or above the game folder "
                     + $"\"{gameFolder}\", because the game's files must stay untouched. "
                     + "Choose a folder away from your games.";
         }
         if (context.Mech3AxFolder is not null
-            && TryNormalize(context.Mech3AxFolder, out var mech3Ax)
-            && PackLibrary.IsAtOrInside(full, mech3Ax))
+            && TryNormalize(context.ResolveRealPath(context.Mech3AxFolder), out var mech3Ax)
+            && PackLibrary.IsAtOrInside(real, mech3Ax))
             return $"The work folder can't be at or inside the Mech3AX folder "
                 + $"\"{context.Mech3AxFolder}\", because replacing Mech3AX could then delete your "
                 + "projects. Choose a folder outside it.";
@@ -520,7 +685,7 @@ public static class WorkFolder
         var bestLength = -1;
         foreach (var drive in context.Drives)
         {
-            if (!TryNormalize(drive.Root, out var driveRoot)) continue;
+            if (!TryNormalize(context.ResolveRealPath(drive.Root), out var driveRoot)) continue;
             if (!PackLibrary.IsAtOrInside(fullPath, driveRoot)) continue;
             if (driveRoot.Length > bestLength)
             {
@@ -531,11 +696,11 @@ public static class WorkFolder
         return best;
     }
 
-    private static bool IsInsideOneDrive(string documents, string oneDrive)
+    private static bool IsInsideOneDrive(WorkFolderContext context, string path, string oneDrive)
     {
-        return TryNormalize(documents, out var documentsRoot)
-            && TryNormalize(oneDrive, out var oneDriveRoot)
-            && PackLibrary.IsAtOrInside(documentsRoot, oneDriveRoot);
+        return TryNormalize(context.ResolveRealPath(path), out var pathRoot)
+            && TryNormalize(context.ResolveRealPath(oneDrive), out var oneDriveRoot)
+            && PackLibrary.IsAtOrInside(pathRoot, oneDriveRoot);
     }
 
     private static bool Overlaps(string full, string other)

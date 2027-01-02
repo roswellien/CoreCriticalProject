@@ -52,17 +52,51 @@ public partial class NewProjectWindow : Window
     {
         var name = NameEditor.Text;
         var reason = NewProjectFolder.CheckName(name);
-        NameError.Text = reason ?? "";
-        var taken = reason is null && NewProjectFolder.NameExists(kindFolder, name);
+        string? folderProblem = null;
+        var taken = false;
+        var suggestion = "";
+        if (reason is null)
+        {
+            try
+            {
+                taken = NewProjectFolder.NameExists(kindFolder, name);
+                if (taken)
+                    suggestion = NewProjectFolder.NextFreeName(kindFolder, name);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // A file system error shows as text in the window; it never leaves the
+                // event handler.
+                folderProblem = $"The folder \"{kindFolder}\" can't be read, so the name can't be "
+                    + $"checked: {error.Message}";
+            }
+        }
+        NameError.Text = reason ?? folderProblem ?? "";
         TakenRow.Visibility = taken ? Visibility.Visible : Visibility.Collapsed;
         if (taken)
-            SuggestButton.Content = $"Use \"{NewProjectFolder.NextFreeName(kindFolder, name)}\"";
+            SuggestButton.Content = SuggestionText(suggestion);
         PathText.Text = kindFolder + Path.DirectorySeparatorChar + name;
-        CreateButton.IsEnabled = reason is null && !taken;
+        CreateButton.IsEnabled = reason is null && folderProblem is null && !taken;
     }
 
-    private void SuggestClick(object sender, RoutedEventArgs e) =>
-        NameEditor.Text = NewProjectFolder.NextFreeName(kindFolder, NameEditor.Text);
+    // The button must fit even with the longest name, so a long name is shortened in the
+    // label; the full name goes into the editor when the button is used.
+    private static string SuggestionText(string nextFreeName) =>
+        NewProjectFolder.TrimLabel($"Use \"{nextFreeName}\"", 40);
+
+    private void SuggestClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            NameEditor.Text = NewProjectFolder.NextFreeName(kindFolder, NameEditor.Text);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            NameError.Text = $"The folder \"{kindFolder}\" can't be read, so the next free name "
+                + $"can't be found: {error.Message}";
+            CreateButton.IsEnabled = false;
+        }
+    }
 
     private void CreateClick(object sender, RoutedEventArgs e)
     {

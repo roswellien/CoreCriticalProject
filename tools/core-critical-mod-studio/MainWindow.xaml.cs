@@ -102,7 +102,12 @@ public partial class MainWindow : Window
     internal Func<ModStudioLayout, MapSupport> LoadMapSupport { get; set; }
     internal Func<NewMapDialogRequest, NewMapChoice?> ShowNewMapDialog { get; set; }
     internal Func<NewProjectDialogRequest, NewProjectChoice?> ShowNewProjectDialog { get; set; }
-    internal Action<bool> ShowSetupDialog { get; set; }
+
+    /// <summary>
+    /// Opens the setup page; returns true when a work folder was accepted there. Cancel in
+    /// the settings page returns false, so the caller can end its command.
+    /// </summary>
+    internal Func<bool, bool> ShowSetupDialog { get; set; }
 
     private bool IsAnyBusy => sections.Any(place => place.Section.IsBusy);
     private bool HasUnsavedChanges => sections.Any(place => place.Section.HasUnsavedChanges);
@@ -192,7 +197,7 @@ public partial class MainWindow : Window
             var layout = EnsureLayout();
             await NewProjectAsync("New campaign", ProjectKind.Campaign, "New Campaign",
                 "Choose where to keep your new campaign",
-                (folder, name, byName) => CreateCampaignProject(folder, layout, byName),
+                (folder, name, byName) => CreateCampaignProject(folder, layout, name, byName),
                 async created =>
                 {
                     await CampaignEditor.UseProjectAsync(created);
@@ -393,7 +398,9 @@ public partial class MainWindow : Window
                 work = null;
                 return true;
             case MissingWorkFolderChoice.ChooseFolder:
-                OpenSettingsPage();
+                // Cancel in the settings page ends the command, even if the old folder
+                // is back by now.
+                if (!OpenSettingsPage()) return false;
                 work = settings.WorkFolder;
                 return work is not null && Directory.Exists(work);
             default:
@@ -457,10 +464,18 @@ public partial class MainWindow : Window
     private bool IsOpen(StudioProject project) =>
         sections.Any(place => ReferenceEquals(place.Section.OpenProject, project));
 
-    private async void OpenProject(object sender, RoutedEventArgs e) =>
-        await ReplaceProjectAsync("Open a project folder",
-            (folder, layout) => StudioProject.Open(folder, layout.InstallRoot),
-            OpenStartFolder());
+    private async void OpenProject(object sender, RoutedEventArgs e)
+    {
+        // Everything, including the start folder and the picker, is inside the error
+        // handling, so a file system error can't leave the event handler.
+        try
+        {
+            await ReplaceProjectAsync("Open a project folder",
+                (folder, layout) => StudioProject.Open(folder, layout.InstallRoot),
+                OpenStartFolder());
+        }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
 
     // The current project stays open, with its edits, until its replacement has been read.
     // Changes are offered for saving first because the user may reopen the same folder.
@@ -469,10 +484,10 @@ public partial class MainWindow : Window
         string? startFolder = null)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
-        var folder = PickFolder(new FolderPickerRequest(pickerTitle, startFolder));
-        if (folder is null) return;
         try
         {
+            var folder = PickFolder(new FolderPickerRequest(pickerTitle, startFolder));
+            if (folder is null) return;
             var layout = EnsureLayout();
             var replacement = readProject(folder, layout);
             await OpenInSectionAsync(replacement);
@@ -515,12 +530,15 @@ public partial class MainWindow : Window
     };
 
     private static CampaignProject CreateCampaignProject(
-        string folder, ModStudioLayout layout, bool requireNewFolder = false)
+        string folder, ModStudioLayout layout, string? name, bool requireNewFolder = false)
     {
         var trimmed = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         var folderName = Path.GetFileName(trimmed);
-        var id = CampaignIdFromFolderName(folderName);
-        var title = string.IsNullOrWhiteSpace(folderName) ? "New Campaign" : folderName;
+        // "Choose another folder…" keeps the typed name as title and ID, as the map demo
+        // does; by name the folder already carries the typed name.
+        var titleSource = string.IsNullOrWhiteSpace(name) ? folderName : name!;
+        var title = string.IsNullOrWhiteSpace(titleSource) ? "New Campaign" : titleSource;
+        var id = CampaignIdFromFolderName(titleSource);
         return CampaignProject.Create(folder, id, title, layout.InstallRoot,
             requireNewFolder: requireNewFolder);
     }
@@ -630,14 +648,13 @@ public partial class MainWindow : Window
     }
 
     // File > Settings… opens the setup page again; its second button is then Cancel and
-    // changes nothing.
+    // changes nothing. Returns whether a work folder was accepted there.
     private void OpenSettings(object sender, RoutedEventArgs e) => OpenSettingsPage();
 
-    private void OpenSettingsPage()
+    private bool OpenSettingsPage()
     {
-        try { ShowSetupDialog(true); }
-        catch (Exception error) { ShowFolderProblem(error.Message); }
-        ShowLoadProblemOnce();
+        try { return ShowSetupDialog(true); }
+        catch (Exception error) { ShowFolderProblem(error.Message); return false; }
     }
 
     // Opens the setup page once, when the newest page wasn't finished or skipped yet. The app
@@ -645,7 +662,14 @@ public partial class MainWindow : Window
     // ever waits for it.
     internal void ShowSetupIfNeeded()
     {
-        if (settings.SetupSeen >= 1) return;
+        // A settings file that couldn't be read is reported and never answered with the
+        // setup page, whose save could write values that were not loaded over the file's
+        // own; the load problem is also shown when the page was already seen.
+        if (settings.LoadProblem is not null || settings.SetupSeen >= 1)
+        {
+            ShowLoadProblemOnce();
+            return;
+        }
         // Studio works without a work folder, so a setup page that fails must not stop it.
         try { ShowSetupDialog(false); }
         catch (Exception error) { ShowFolderProblem(error.Message); }
@@ -714,11 +738,12 @@ public partial class MainWindow : Window
         return dialog.Choice;
     }
 
-    private void ShowSetupDialogWindow(bool fromSettingsPage)
+    private bool ShowSetupDialogWindow(bool fromSettingsPage)
     {
         var dialog = new SetupWindow(settings, workFolderContext, fromSettingsPage)
         { Owner = this };
         dialog.ShowDialog();
+        return dialog.Choice == SetupChoice.Accepted;
     }
 
     private MissingWorkFolderChoice ShowMissingWorkFolderQuestion(string saved)

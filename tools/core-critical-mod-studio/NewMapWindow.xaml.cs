@@ -127,15 +127,31 @@ public partial class NewMapWindow : Window
         PackIdError.Text = idError ?? "";
         // Only when the map goes into the work folder does its title also name a folder.
         var folderError = kindFolder is null ? null : NewProjectFolder.CheckName(TitleEditor.Text);
-        var taken = folderError is null && kindFolder is not null
-            && NewProjectFolder.NameExists(kindFolder, TitleEditor.Text);
+        string? folderProblem = null;
+        var taken = false;
+        var suggestion = "";
+        if (folderError is null && kindFolder is not null)
+        {
+            try
+            {
+                taken = NewProjectFolder.NameExists(kindFolder, TitleEditor.Text);
+                if (taken)
+                    suggestion = NewProjectFolder.NextFreeName(kindFolder, TitleEditor.Text);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // A file system error shows as text in the window; it never leaves the
+                // event handler.
+                folderProblem = $"The folder \"{kindFolder}\" can't be read, so the title can't "
+                    + $"be checked: {error.Message}";
+            }
+        }
         if (kindFolder is not null)
         {
-            FolderNameError.Text = folderError ?? "";
+            FolderNameError.Text = folderError ?? folderProblem ?? "";
             TakenRow.Visibility = taken ? Visibility.Visible : Visibility.Collapsed;
             if (taken)
-                SuggestButton.Content =
-                    $"Use \"{NewProjectFolder.NextFreeName(kindFolder, TitleEditor.Text)}\"";
+                SuggestButton.Content = SuggestionText(suggestion);
             PathText.Text = kindFolder + Path.DirectorySeparatorChar + TitleEditor.Text;
         }
         var baseEntry = (BasePicker.SelectedItem as MapBaseOption)?.Entry;
@@ -146,8 +162,13 @@ public partial class NewMapWindow : Window
         bool mapOk = titleError is null && idError is null && baseOk && layoutOk;
         // Another folder can still take a map whose title is no good as a name in this one.
         ChooseFolderButton.IsEnabled = mapOk;
-        OkButton.IsEnabled = mapOk && folderError is null && !taken;
+        OkButton.IsEnabled = mapOk && folderError is null && folderProblem is null && !taken;
     }
+
+    // The button must fit even with the longest title, so a long one is shortened in the
+    // label; the full name goes into the editor when the button is used.
+    private static string SuggestionText(string nextFreeName) =>
+        NewProjectFolder.TrimLabel($"Use \"{nextFreeName}\"", 40);
 
     private void TitleChanged(object sender, TextChangedEventArgs e)
     {
@@ -198,8 +219,17 @@ public partial class NewMapWindow : Window
 
     private void SuggestClick(object sender, RoutedEventArgs e)
     {
-        if (kindFolder is not null)
+        if (kindFolder is null) return;
+        try
+        {
             TitleEditor.Text = NewProjectFolder.NextFreeName(kindFolder, TitleEditor.Text);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FolderNameError.Text = $"The folder \"{kindFolder}\" can't be read, so the next free "
+                + $"name can't be found: {error.Message}";
+            OkButton.IsEnabled = false;
+        }
     }
 
     private NewMapChoice MakeChoice(bool inAnotherFolder)
