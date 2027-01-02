@@ -132,12 +132,16 @@
             </DockPanel>
             <TextBlock x:Name="LegendText" DockPanel.Dock="Bottom" Margin="0,8,0,0" TextWrapping="Wrap"
                        Foreground="{StaticResource BrushMuted}" />
+            <!-- A tick box does not take over the text colour of the panel, so each one names it. -->
             <WrapPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                 <CheckBox x:Name="BoneColoursBox" Content="Bone colours" IsChecked="True"
+                          Foreground="{StaticResource BrushInk}"
                           Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center" />
                 <CheckBox x:Name="JointsBox" Content="Joints" IsChecked="True"
+                          Foreground="{StaticResource BrushInk}"
                           Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center" />
                 <CheckBox x:Name="MotionDonorBox" Content="MW3 mech" IsChecked="True"
+                          Foreground="{StaticResource BrushInk}"
                           Click="DisplayChanged" VerticalContentAlignment="Center" />
             </WrapPanel>
             <viewer:StudioViewport x:Name="SceneView" />
