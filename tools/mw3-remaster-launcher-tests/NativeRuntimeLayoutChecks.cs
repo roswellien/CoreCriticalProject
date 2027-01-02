@@ -285,6 +285,7 @@ static class NativeRuntimeLayoutChecks
             CheckPerformanceMonitorProjection(root, descriptor);
             CheckNightVisibilityProjection(root, descriptor);
             CheckDaytimeLightingProjection(root, descriptor);
+            CheckUpscalingProjection(root, descriptor);
             CheckOptionalEffectsContractAndProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
@@ -1407,6 +1408,86 @@ static class NativeRuntimeLayoutChecks
             }
         }
         finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #869: the saved FSR choices reach a runtime that declares them. An older runtime never gets
+    /// the unknown options, and the launch says why. The saved anti-aliasing is always passed.
+    /// </summary>
+    private static void CheckUpscalingProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        var savedChoices = new[]
+        {
+            new LauncherSettings { AntiAliasing = "4" },
+            new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr" },
+            new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr", UpscaleMode = "native",
+                UpscaleSharpness = "0", FsrVersion = "3" },
+            new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr",
+                UpscaleMode = "performance", UpscaleSharpness = "80" }
+        };
+        try
+        {
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("fsr-upscaling");
+                else candidate["capabilities"]!["fsr-upscaling"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsFsrUpscaling != supported)
+                    throw new Exception("FSR upscaling capability version was not respected.");
+                foreach (var settings in savedChoices)
+                {
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract,
+                        800, Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "upscaling-data")),
+                        "upscaling-test");
+                    var plan = RunMw3RePlanner(json);
+                    var argv = plan["argv"]!.AsArray()
+                        .Select(value => value!.GetValue<string>()).ToList();
+                    // Null when the option was not passed.
+                    string ValueOf(string option)
+                    {
+                        var position = argv.IndexOf(option);
+                        return position < 0 ? null : argv[position + 1];
+                    }
+                    var fsrChosen = settings.Upscaler == "fsr";
+                    var fsrActive = fsrChosen && supported;
+                    if (ValueOf("--cc-upscaler") != (supported ? settings.Upscaler : null) ||
+                        ValueOf("--cc-upscale-mode") != (fsrActive ? settings.UpscaleMode : null) ||
+                        ValueOf("--cc-upscale-sharpness") !=
+                            (fsrActive ? settings.UpscaleSharpness : null) ||
+                        ValueOf("--cc-fsr-version") != (fsrActive ? settings.FsrVersion : null))
+                        throw new Exception(
+                            "Upscaling argv did not follow the settings and runtime.");
+                    // The planner calls 4x supersampling "ssaa4".
+                    if (ValueOf("--cc-aa") != "ssaa4")
+                        throw new Exception("The launch lost the anti-aliasing FSR falls back to.");
+                    var reported = plan["skipped_features"]!.AsArray()
+                        .Any(item => item!["feature"]!.GetValue<string>() == "upscaler");
+                    if (reported != (fsrChosen && !supported))
+                        throw new Exception(
+                            "Missing FSR upscaling was not reported to the player.");
+                }
+            }
+            var unknownRefused = false;
+            try
+            {
+                NativeGameRunner.PlanningOptionsForSettings(
+                    new LauncherSettings { Upscaler = "unknown" },
+                    Mw3ReRuntimeContract.ReadStructure(root), 800, Array.Empty<string>(),
+                    Array.Empty<string>(), null);
+            }
+            catch (InvalidOperationException) { unknownRefused = true; }
+            if (!unknownRefused) throw new Exception("An unknown saved upscaler reached a launch.");
+        }
+        finally
+        {
+            File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor));
+        }
     }
 
     private static void CheckOptionalEffectsContractAndProjection(string root, JsonObject descriptor)

@@ -8,14 +8,37 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     bool LoadCache = true, bool Vsync = false, string PomQuality = "off",
     bool UpscaledCutscenes = true, string MechNormalMaps = "light", bool MissileExhaust = true,
     bool EnhancedExplosions = false, bool WorldRain = false, bool CanopyDrops = false,
-    string NightVisibility = "off", bool DaytimeLighting = false)
+    string NightVisibility = "off", bool DaytimeLighting = false,
+    string Upscaler = "off", string UpscaleMode = "quality", string UpscaleSharpness = "auto",
+    string FsrVersion = "auto")
 {
     public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
         s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail,
         s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps,
         s.MissileExhaust, s.EnhancedExplosions, s.WorldRain, s.CanopyDrops,
-        s.NightVisibility, s.DaytimeLighting);
+        s.NightVisibility, s.DaytimeLighting,
+        s.Upscaler, s.UpscaleMode, s.UpscaleSharpness, s.FsrVersion);
+
+    public static bool IsKnownUpscaler(string value) => value is "off" or "fsr";
+    public static bool IsKnownUpscaleMode(string value) =>
+        value is "native" or "quality" or "balanced" or "performance";
+    public static bool IsKnownUpscaleSharpness(string value) =>
+        value is "auto" or "0" or "25" or "50" or "80";
+    public static bool IsKnownFsrVersion(string value) => value is "auto" or "3";
+
+    /// <summary>A summary's name for FSR at this quality, such as "AMD FSR (Quality)".</summary>
+    public static string FsrDisplayName(string upscaleMode)
+    {
+        var modeName = upscaleMode switch
+        {
+            "native" => "Native",
+            "balanced" => "Balanced",
+            "performance" => "Performance",
+            _ => "Quality"
+        };
+        return $"AMD FSR ({modeName})";
+    }
 
     public void Validate()
     {
@@ -35,6 +58,21 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
             throw new InvalidOperationException("Choose a supported mech normal map level.");
         if (NightVisibility is not ("off" or "low" or "medium" or "high"))
             throw new InvalidOperationException("Choose a supported night visibility level.");
+        ValidateUpscaling(Upscaler, UpscaleMode, UpscaleSharpness, FsrVersion);
+    }
+
+    /// <summary>Shared with the launch path, which reads saved settings directly.</summary>
+    public static void ValidateUpscaling(string upscaler, string mode, string sharpness,
+        string fsrVersion)
+    {
+        if (!IsKnownUpscaler(upscaler))
+            throw new InvalidOperationException("Choose a supported upscaler.");
+        if (!IsKnownUpscaleMode(mode))
+            throw new InvalidOperationException("Choose a supported FSR quality.");
+        if (!IsKnownUpscaleSharpness(sharpness))
+            throw new InvalidOperationException("Choose a supported FSR sharpness.");
+        if (!IsKnownFsrVersion(fsrVersion))
+            throw new InvalidOperationException("Choose a supported FSR version.");
     }
 
     public void ApplyTo(LauncherSettings s)
@@ -53,6 +91,8 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.WorldRain=WorldRain;
         s.CanopyDrops=CanopyDrops;
         s.NightVisibility=NightVisibility; s.DaytimeLighting=DaytimeLighting;
+        s.Upscaler=Upscaler; s.UpscaleMode=UpscaleMode;
+        s.UpscaleSharpness=UpscaleSharpness; s.FsrVersion=FsrVersion;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;
         s.UpscaledCutscenes=UpscaledCutscenes;

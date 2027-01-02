@@ -18,6 +18,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     private bool _supportsCanopyDrops;
     private bool _supportsNightVisibility;
     private bool _supportsDaytimeLighting;
+    private bool _supportsFsrUpscaling;
     private bool _hasExplicitRuntimeSupport;
     private string? _runtimeBasePath;
     private string? _runtimeDataRoot;
@@ -33,6 +34,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     public bool SupportsCanopyDrops => _supportsCanopyDrops;
     public bool SupportsNightVisibility => _supportsNightVisibility;
     public bool SupportsDaytimeLighting => _supportsDaytimeLighting;
+    public bool SupportsFsrUpscaling => _supportsFsrUpscaling;
 
     /// <summary>False on the Settings page, whose own tabs pick the section.</summary>
     public bool ShowsSectionTabs
@@ -182,6 +184,18 @@ public partial class GraphicsPreferencesPanel : UserControl
             if (!ComboResolution.Items.OfType<ComboBoxItem>().Any(x => x.Tag?.ToString() == resolution))
                 ComboResolution.Items.Add(new ComboBoxItem { Content = resolution + " (saved display resolution)", Tag = resolution });
             Select(ComboResolution, resolution);
+            // An unknown saved value shows as its default, like Night Visibility below.
+            Select(ComboUpscaler,
+                GraphicsPreferences.IsKnownUpscaler(settings.Upscaler) ? settings.Upscaler : "off");
+            Select(ComboUpscaleMode,
+                GraphicsPreferences.IsKnownUpscaleMode(settings.UpscaleMode)
+                    ? settings.UpscaleMode : "quality");
+            Select(ComboUpscaleSharpness,
+                GraphicsPreferences.IsKnownUpscaleSharpness(settings.UpscaleSharpness)
+                    ? settings.UpscaleSharpness : "auto");
+            Select(ComboFsrVersion,
+                GraphicsPreferences.IsKnownFsrVersion(settings.FsrVersion)
+                    ? settings.FsrVersion : "auto");
             Select(ComboAA, settings.AntiAliasing == "1" ? "off" : settings.AntiAliasing);
             Select(ComboAF, settings.AnisotropicFiltering.ToString());
             Select(ComboDrawDist, settings.DrawDistance.ToString());
@@ -229,7 +243,9 @@ public partial class GraphicsPreferencesPanel : UserControl
             Value(ComboMechNormalMaps), ChkMissileExhaust.IsChecked == true,
             ChkEnhancedExplosions.IsChecked == true, ChkWorldRain.IsChecked == true,
             ChkCanopyDrops.IsChecked == true, Value(ComboNightVisibility),
-            ChkDaytimeLighting.IsChecked == true);
+            ChkDaytimeLighting.IsChecked == true,
+            Value(ComboUpscaler), Value(ComboUpscaleMode), Value(ComboUpscaleSharpness),
+            Value(ComboFsrVersion));
         result.Validate();
         return result;
     }
@@ -241,14 +257,18 @@ public partial class GraphicsPreferencesPanel : UserControl
         var canopy = runtime?.SupportsCanopyDrops == true;
         var nightVisibility = runtime?.SupportsNightVisibility == true;
         var daytimeLighting = runtime?.SupportsDaytimeLighting == true;
+        var fsrUpscaling = runtime?.SupportsFsrUpscaling == true;
         var changed = explosions != _supportsEnhancedExplosions ||
             rain != _supportsWorldRain || canopy != _supportsCanopyDrops ||
-            nightVisibility != _supportsNightVisibility || daytimeLighting != _supportsDaytimeLighting;
+            nightVisibility != _supportsNightVisibility ||
+            daytimeLighting != _supportsDaytimeLighting ||
+            fsrUpscaling != _supportsFsrUpscaling;
         _supportsEnhancedExplosions = explosions;
         _supportsWorldRain = rain;
         _supportsCanopyDrops = canopy;
         _supportsNightVisibility = nightVisibility;
         _supportsDaytimeLighting = daytimeLighting;
+        _supportsFsrUpscaling = fsrUpscaling;
         UpdateOptionalEffectsUi();
         if (changed) RuntimeSupportChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -258,7 +278,10 @@ public partial class GraphicsPreferencesPanel : UserControl
         if (ChkEnhancedExplosions == null || ChkWorldRain == null || ChkCanopyDrops == null ||
             TxtEnhancedExplosionsStatus == null || TxtWorldRainStatus == null || TxtCanopyDropsStatus == null ||
             ComboNightVisibility == null || TxtNightVisibilityStatus == null ||
-            ChkDaytimeLighting == null || TxtDaytimeLightingStatus == null)
+            ChkDaytimeLighting == null || TxtDaytimeLightingStatus == null ||
+            ComboUpscaler == null || TxtUpscalerStatus == null || ComboUpscaleMode == null ||
+            ComboUpscaleSharpness == null || ComboFsrVersion == null ||
+            ComboAA == null || TxtAntiAliasingStatus == null)
             return;
 
         const string unavailableInRuntime =
@@ -282,6 +305,22 @@ public partial class GraphicsPreferencesPanel : UserControl
         ComboNightVisibility.IsEnabled = _supportsNightVisibility;
         TxtNightVisibilityStatus.Visibility = _supportsNightVisibility ? Visibility.Collapsed : Visibility.Visible;
         TxtNightVisibilityStatus.Text = _supportsNightVisibility ? "" : unavailableInRuntime;
+
+        ComboUpscaler.IsEnabled = _supportsFsrUpscaling;
+        TxtUpscalerStatus.Visibility = _supportsFsrUpscaling
+            ? Visibility.Collapsed : Visibility.Visible;
+        TxtUpscalerStatus.Text = _supportsFsrUpscaling ? "" : unavailableInRuntime;
+        var fsrChosen = (ComboUpscaler.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "fsr";
+        var fsrActive = _supportsFsrUpscaling && fsrChosen;
+        ComboUpscaleMode.IsEnabled = fsrActive;
+        ComboUpscaleSharpness.IsEnabled = fsrActive;
+        ComboFsrVersion.IsEnabled = fsrActive;
+        ComboAA.IsEnabled = !fsrActive;
+        TxtAntiAliasingStatus.Visibility = fsrActive ? Visibility.Visible : Visibility.Collapsed;
+        TxtAntiAliasingStatus.Text = fsrActive
+            ? "FSR does the anti-aliasing. " +
+              "Your choice here is kept and used if FSR cannot run on this graphics card."
+            : "";
 
         ChkWorldRain.IsEnabled = _supportsWorldRain;
         TxtWorldRainStatus.Visibility = _supportsWorldRain ? Visibility.Collapsed : Visibility.Visible;

@@ -407,6 +407,8 @@ public sealed class NativeGameRunner
             throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
         if (settings.NightVisibility is not ("off" or "low" or "medium" or "high"))
             throw new InvalidOperationException("Unknown night visibility level: " + settings.NightVisibility);
+        GraphicsPreferences.ValidateUpscaling(settings.Upscaler, settings.UpscaleMode,
+            settings.UpscaleSharpness, settings.FsrVersion);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -463,7 +465,12 @@ public sealed class NativeGameRunner
                 NightVisibility = settings.NightVisibility,
                 SupportsNightVisibility = contract.SupportsNightVisibility,
                 DaytimeLighting = settings.DaytimeLighting && settings.DynamicLighting,
-                SupportsDaytimeLighting = contract.SupportsDaytimeLighting
+                SupportsDaytimeLighting = contract.SupportsDaytimeLighting,
+                Upscaler = settings.Upscaler,
+                UpscaleMode = settings.UpscaleMode,
+                UpscaleSharpness = settings.UpscaleSharpness,
+                FsrVersion = settings.FsrVersion,
+                SupportsFsrUpscaling = contract.SupportsFsrUpscaling
             }
         };
     }

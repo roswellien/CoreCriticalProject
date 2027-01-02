@@ -5,6 +5,60 @@ using System.Text.Json.Nodes;
 
 static class GraphicsPreferencesChecks
 {
+    /// <summary>#869: upscaling defaults to off, every FSR choice persists, settings saved before
+    /// it load as off, and unknown values are refused.</summary>
+    private static void CheckUpscaling(string root, SettingsManager settings,
+        string savedSettingsPath,
+        GraphicsPreferences choice)
+    {
+        static bool HasDefaults(GraphicsPreferences preferences) => preferences is
+            { Upscaler: "off", UpscaleMode: "quality",
+              UpscaleSharpness: "auto", FsrVersion: "auto" };
+        if (!HasDefaults(choice) || !HasDefaults(GraphicsPreferences.From(new LauncherSettings())))
+            throw new Exception(
+                "Upscaling must default to off, quality, automatic sharpness and version.");
+
+        var fsr = choice with
+            { Upscaler = "fsr", UpscaleMode = "balanced",
+              UpscaleSharpness = "80", FsrVersion = "3" };
+        fsr.ApplyTo(settings.Current);
+        settings.Save();
+        if (GraphicsPreferences.From(new SettingsManager(root, root).Current) != fsr)
+            throw new Exception("The FSR choices did not persist.");
+        // Turning FSR off keeps its other choices for next time.
+        var fsrTurnedOff = fsr with { Upscaler = "off" };
+        fsrTurnedOff.ApplyTo(settings.Current);
+        settings.Save();
+        if (GraphicsPreferences.From(new SettingsManager(root, root).Current) != fsrTurnedOff)
+            throw new Exception("Turning FSR off lost its other choices.");
+
+        var olderSettings = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+        foreach (var name in new[] { "Upscaler", "UpscaleMode", "UpscaleSharpness", "FsrVersion" })
+            if (!olderSettings.Remove(name))
+                throw new Exception($"The saved settings file has no {name} entry.");
+        File.WriteAllText(savedSettingsPath, olderSettings.ToJsonString());
+        if (!HasDefaults(GraphicsPreferences.From(new SettingsManager(root, root).Current)))
+            throw new Exception("Settings saved before upscaling must load as off.");
+
+        var unknownChoices = new[]
+        {
+            choice with { Upscaler = "dlss" },
+            choice with { UpscaleMode = "ultra" },
+            choice with { UpscaleSharpness = "101" },
+            choice with { FsrVersion = "4" }
+        };
+        foreach (var unknown in unknownChoices)
+        {
+            var refused = false;
+            try { unknown.Validate(); }
+            catch (InvalidOperationException) { refused = true; }
+            if (!refused)
+                throw new Exception("An unknown upscaling choice passed validation: " + unknown);
+        }
+        choice.ApplyTo(settings.Current);
+        settings.Save();
+    }
+
     public static void Run()
     {
         var root=Path.Combine(Path.GetTempPath(),"MW3GraphicsSetup-"+Guid.NewGuid().ToString("N"));
@@ -80,6 +134,7 @@ static class GraphicsPreferencesChecks
             File.WriteAllText(savedSettingsPath, withoutNightVisibility.ToJsonString());
             if (new SettingsManager(root, root).Current.NightVisibility != "off")
                 throw new Exception("Settings saved before Night Visibility must load as off.");
+            CheckUpscaling(root, settings, savedSettingsPath, choice);
             // #1287: Daytime Lighting defaults to off and persists.
             if (choice.DaytimeLighting || new LauncherSettings().DaytimeLighting)
                 throw new Exception("Daytime Lighting must default to off.");
