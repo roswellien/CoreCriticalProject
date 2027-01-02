@@ -740,6 +740,7 @@ class ServerListTest(MachineTestCase):
         wait_until(lambda: self.reporter.describe(server.id)["is_listed"])
         self.reporter.stop()
         self.assertEqual(self.list.reports[4]["servers"], [])
+        self.assertFalse(self.reporter.describe(server.id)["is_listed"])
         self.assertEqual(len({report["secret"] for report in self.list.reports}), 1)
 
     def test_nothing_is_sent_if_nothing_is_public(self) -> None:
@@ -791,6 +792,18 @@ class ServerListTest(MachineTestCase):
         self.assertEqual(reporter._send([], 0.4), "unreachable")
         self.assertLess(time.monotonic() - began_at, 2)
 
+    def test_late_connection_sends_nothing(self) -> None:
+        connect = http.client.HTTPConnection.connect
+
+        def connect_late(connection) -> None:
+            time.sleep(0.4)
+            connect(connection)
+
+        with mock.patch.object(http.client.HTTPConnection, "connect", connect_late):
+            self.assertEqual(self.reporter._send([], 0.1), "unreachable")
+            time.sleep(0.6)
+        self.assertEqual(self.list.reports, [])
+
     def test_strange_answers_of_the_list(self) -> None:
         for answer in (b"", b"[" * 4000, b"[]", b'{"error": ""}', b"\xff"):
             self.assertEqual(server_list._reason_in(answer, 500), "error 500")
@@ -814,6 +827,7 @@ class ServerListTest(MachineTestCase):
         with mock.patch.object(server_list, "ask_game_server", ask_slowly):
             self.reporter._look()
         self.assertEqual(self.list.reports, [])
+        self.assertEqual(self.reporter.describe(server.id)["problem"], "")
 
     def test_one_silent_server_does_not_blame_the_other(self) -> None:
         good = self.start_public_server("Good")
@@ -828,6 +842,11 @@ class ServerListTest(MachineTestCase):
             self.reporter._look()
         self.assertEqual(self.reporter.describe(good.id), {"is_listed": True, "problem": ""})
         self.assertIn("does not answer", self.reporter.describe(silent.id)["problem"])
+        # It is asked again soon, and not only with the next regular report.
+        time.sleep(0.1)
+        self.reporter._look()
+        self.assertEqual(len(self.list.reports[1]["servers"]), 2)
+        self.assertEqual(self.reporter.describe(silent.id), {"is_listed": True, "problem": ""})
 
     def test_secret_stays_and_is_private(self) -> None:
         path = self.folder / "secret"

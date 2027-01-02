@@ -146,7 +146,9 @@ class ServerList:
         if self._thread.is_alive() or not self._is_on_the_list():
             return
         try:
-            self._send([], SHUTDOWN_TIMEOUT_S)
+            if not self._send([], SHUTDOWN_TIMEOUT_S):
+                with self._lock:
+                    self._listed_ids = set()
         except Exception as error:  # noqa: BLE001 - the game servers still have to be stopped
             _log(repr(error))
 
@@ -180,6 +182,8 @@ class ServerList:
         if not public and not self._is_on_the_list():
             self._set_problem("")
             self._reported_key = ()
+            with self._lock:
+                self._silent_ids = set()
             return
         # Players come and go too often to report each of them at once.
         key = [
@@ -218,7 +222,11 @@ class ServerList:
         entries = [entry for entry in entries if (entry["key"], entry["port"]) in still_public]
         answered_ids = {entry["key"] for entry in entries}
         with self._lock:
-            self._silent_ids = {server["id"] for server in servers} - answered_ids
+            self._silent_ids = {
+                server["id"] for server in servers if (server["id"], server["port"]) in still_public
+            } - answered_ids
+        if len(entries) < len(servers):
+            self._reported_key = ()  # Not everything is told yet, so the next report comes soon.
         if not entries and not self._is_on_the_list():
             self._set_problem("")
             return
@@ -258,6 +266,8 @@ class _Request:
         self, url: urllib.parse.SplitResult, source: str, message: str, timeout_s: float
     ) -> None:
         self._outcome = "unreachable"
+        self._is_given_up = False
+        self._lock = threading.Lock()
         is_secure = url.scheme == "https"
         kind = http.client.HTTPSConnection if is_secure else http.client.HTTPConnection
         self._connection = kind(url.netloc, timeout=timeout_s, source_address=(source, 0))
@@ -270,14 +280,20 @@ class _Request:
         if not self._thread.is_alive():
             return self._outcome
         _log("no connection: it takes too long")
-        # Ends whatever the thread still waits for.
-        with contextlib.suppress(OSError, AttributeError):
+        # Ends what the thread still waits for. Without a connection yet, it ends by itself.
+        with self._lock, contextlib.suppress(OSError, AttributeError):
+            self._is_given_up = True
             self._connection.sock.shutdown(socket.SHUT_RDWR)
         return "unreachable"
 
     def _run(self, path: str, body: bytes) -> None:
         headers = {"Content-Type": "application/json", "User-Agent": "CoreCritical-ServerManager"}
         try:
+            self._connection.connect()
+            with self._lock:
+                # By now the report may be wrong, such as when a server was switched off the list.
+                if self._is_given_up:
+                    return
             self._connection.request("POST", path, body, headers)
             response = self._connection.getresponse()
             if response.status == 200:
