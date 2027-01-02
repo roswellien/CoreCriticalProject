@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mw3-read-controller-request-v1.schema.json",
+  "title": "mw3-read-controller-request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "motion_donor",
+    "output"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "motion_donor": {
+      "$ref": "#/$defs/model"
+    },
+    "output": {
+      "$ref": "#/$defs/absolute_path"
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,14}$",
+      "not": {
+        "enum": [
+          "soil",
+          "icon"
+        ]
+      }
+    },
+    "absolute_path": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 32767,
+      "pattern": "^(?!.*(?:^|[\\\\/])\\.{1,2}(?:[\\\\/]|$))(?:[A-Za-z]:[\\\\/]|/(?!/))[^\\x00-\\x1f]+$",
+      "description": "Local absolute path. A consumer must verify ownership and refuse UNC, reparse points and changing inputs."
+    }
+  }
+}
