@@ -11,7 +11,7 @@ From the repository root:
 python -B tools/release/build_mod_tools.py --output-dir reports/releases/mod-tools-review-1 `
     --mech3ax-archive <path>\mech3ax-v0.7.0-rc3-windows.zip `
     --mech3ax-source <path>\mech3ax-v0.7.0-rc3-source.zip `
-    --mech3ax-notices <path>\mech3ax-v0.7.0-rc3-library-notices.txt
+    --mech3ax-notices tools/release/mech3ax-library-notices.html
 ```
 
 Use a fresh output folder. `mod-tools-files.json` is an explicit list of source,
