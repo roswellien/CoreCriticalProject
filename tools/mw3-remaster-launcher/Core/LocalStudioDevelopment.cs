@@ -184,6 +184,33 @@ public static class LocalStudioDevelopment
             throw new InvalidDataException("Invalid pending receipt name: " + name);
     }
 
+    /// <summary>Writes a receipt file so its bytes reach the disk before any later rename.</summary>
+    private static void WriteBytesDurable(string path, byte[] bytes)
+    {
+        PackStorage.EnsureNoLinks(path);
+        using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        file.Write(bytes);
+        file.Flush(flushToDisk: true);
+    }
+
+    /// <summary>
+    /// Sets a bad helper file or folder aside by renaming it (never deleting it silently),
+    /// so one unreadable receipt or journal cannot break recovery for every other pack.
+    /// </summary>
+    internal static void SetAsideBadFile(string path)
+    {
+        PackStorage.EnsureNoLinks(path);
+        if (File.Exists(path)) File.Move(path, path + ".bad", overwrite: true);
+        else if (Directory.Exists(path))
+        {
+            var setAside = Path.Combine(
+                Path.GetDirectoryName(Path.GetFullPath(path))!, ".unusable-" + Path.GetFileName(path));
+            // The same bad name can come back; an earlier folder set aside is kept.
+            if (Directory.Exists(setAside)) setAside += "-" + Guid.NewGuid().ToString("N");
+            Directory.Move(path, setAside);
+        }
+    }
+
     /// <summary>Writes the receipt to a pending file; the transaction commits it by renaming.</summary>
     public static string WritePending(string modsRoot, StudioDevelopmentReceipt receipt)
     {
@@ -192,7 +219,7 @@ public static class LocalStudioDevelopment
         Directory.CreateDirectory(folder);
         var name = PendingPrefix + Guid.NewGuid().ToString("N") + ".json";
         var path = Path.Combine(folder, name);
-        File.WriteAllBytes(path, receipt.ToBytes());
+        WriteBytesDurable(path, receipt.ToBytes());
         PackStorage.EnsureNoLinks(path);
         return name;
     }
@@ -493,10 +520,10 @@ public static class LocalStudioDevelopment
         knownDevelopment |= File.Exists(receiptPath) || Directory.Exists(receiptPath);
         var manifestFile = Path.Combine(directory, PackCheck.ManifestName);
         var reserved = false;
+        PackManifest? ordinary = null;
         try
         {
-            var ordinary = PackStorage.ReadManifest(manifestFile);
-            if (!knownDevelopment) return ordinary;
+            ordinary = PackStorage.ReadManifest(manifestFile);
         }
         catch (InvalidDataException error) when (IsDevelopmentRefusal(error))
         {
@@ -513,6 +540,14 @@ public static class LocalStudioDevelopment
             if (HasReservedVersionInRejectedMetadata(manifestFile))
                 throw DevelopmentRefusal(id, error.Message, error);
             throw;
+        }
+        if (ordinary is not null)
+        {
+            // A valid manifest without the reserved version is an ordinary pack: a leftover
+            // active development receipt is stale, so clear it (the caller holds the pack
+            // storage lock) and load the pack — a stale receipt must never block PLAY.
+            DeleteActive(modsRoot, id);
+            return ordinary;
         }
         if (!reserved)
             throw DevelopmentRefusal(id, "the installed manifest no longer matches its development receipt");
@@ -589,30 +624,6 @@ public static class LocalStudioDevelopment
         new(PackCheck.ReservedEngineVersionCode + ": the local Mod Studio development pack '" + id +
             "' is refused: " + reason + ". Re-test it in Mod Studio or install a released pack.", inner);
 
-    /// <summary>Revalidates a selected pack before changing its visuals.</summary>
-    public static void RequireAdmittedIfReserved(string modsRoot, string packDirectory) =>
-        ReadAdmittedManifest(modsRoot, packDirectory);
-
-    /// <summary>Requires development receipts and the tested runtime before launch.</summary>
-    public static void RequireLaunchAdmission(string packDirectory, string runtimeExecutable)
-    {
-        var modsRoot = Path.GetDirectoryName(Path.GetFullPath(packDirectory))!;
-        try { ReadAdmittedManifest(modsRoot, packDirectory, runtimeExecutable); }
-        catch (InvalidDataException error) when (IsDevelopmentRefusal(error))
-        {
-            throw new InvalidOperationException(error.Message, error);
-        }
-        catch (InvalidDataException)
-        {
-            // The ordinary selectors retain responsibility for malformed ordinary packs.
-        }
-        catch (IOException)
-        {
-            // An unreadable ordinary optional pack is skipped by the legacy selectors.
-        }
-        catch (UnauthorizedAccessException) { }
-    }
-
     // Only receipt-bearing transactions need a journal. Ordinary packs retain their existing path.
     internal sealed class Transaction
     {
@@ -659,11 +670,22 @@ public static class LocalStudioDevelopment
         {
             PackStorage.EnsureNoLinks(path);
             if (!File.Exists(path)) return null;
-            if (new FileInfo(path).Length > StudioDevelopmentReceipt.MaxBytes)
-                throw new InvalidDataException("The transaction receipt is too large.");
-            var bytes = File.ReadAllBytes(path);
-            StudioDevelopmentReceipt.ParseStrict(bytes);
-            return bytes;
+            try
+            {
+                if (new FileInfo(path).Length > StudioDevelopmentReceipt.MaxBytes)
+                    throw new InvalidDataException("The transaction receipt is too large.");
+                var bytes = File.ReadAllBytes(path);
+                StudioDevelopmentReceipt.ParseStrict(bytes);
+                return bytes;
+            }
+            catch (InvalidDataException)
+            {
+                // An unreadable receipt counts as absent, so reinstalling the pack works.
+                // The bad file is set aside (renamed, never deleted silently); discovery
+                // keeps refusing — and naming — the pack while no readable receipt exists.
+                SetAsideBadFile(path);
+                return null;
+            }
         }
 
         private static string? ManifestHash(string directory)
@@ -702,6 +724,7 @@ public static class LocalStudioDevelopment
             if (transaction is null) return;
             var journal = Path.Combine(Folder(root), JournalName);
             PackStorage.EnsureNoLinks(journal);
+            PackStorage.FaultStep("journal-clear");
             File.Delete(journal);
             PackStorage.TransactionBoundary("journal-cleared");
         }
@@ -719,29 +742,40 @@ public static class LocalStudioDevelopment
             var journal = Path.Combine(Folder(root), JournalName);
             PackStorage.EnsureNoLinks(journal);
             if (!File.Exists(journal)) return;
-            if (new FileInfo(journal).Length > 4 * StudioDevelopmentReceipt.MaxBytes)
-                throw new InvalidDataException("The development transaction journal is too large.");
-            Transaction transaction;
             try
             {
-                using var document = JsonDocument.Parse(File.ReadAllBytes(journal));
-                PackStorage.ValidateUniqueProperties(document.RootElement);
-                var fields = new[] { "Version", "Operation", "PackId", "StageName", "OldManifest", "IncomingManifest",
-                    "ActiveReceipt", "RollbackReceipt", "IncomingReceipt", "Committed", "RemovingIncoming", "RemovingStage" };
-                if (document.RootElement.ValueKind != JsonValueKind.Object
-                    || document.RootElement.EnumerateObject().Count() != fields.Length
-                    || document.RootElement.EnumerateObject().Any(property => !fields.Contains(property.Name)))
-                    throw new InvalidDataException("The development transaction journal has an invalid field set.");
-                transaction = JsonSerializer.Deserialize<Transaction>(document.RootElement.GetRawText())
-                    ?? throw new InvalidDataException("The development transaction journal is empty.");
+                if (new FileInfo(journal).Length > 4 * StudioDevelopmentReceipt.MaxBytes)
+                    throw new InvalidDataException("The development transaction journal is too large.");
+                Transaction transaction;
+                try
+                {
+                    using var document = JsonDocument.Parse(File.ReadAllBytes(journal));
+                    PackStorage.ValidateUniqueProperties(document.RootElement);
+                    var fields = new[] { "Version", "Operation", "PackId", "StageName", "OldManifest", "IncomingManifest",
+                        "ActiveReceipt", "RollbackReceipt", "IncomingReceipt", "Committed", "RemovingIncoming", "RemovingStage" };
+                    if (document.RootElement.ValueKind != JsonValueKind.Object
+                        || document.RootElement.EnumerateObject().Count() != fields.Length
+                        || document.RootElement.EnumerateObject().Any(property => !fields.Contains(property.Name)))
+                        throw new InvalidDataException("The development transaction journal has an invalid field set.");
+                    transaction = JsonSerializer.Deserialize<Transaction>(document.RootElement.GetRawText())
+                        ?? throw new InvalidDataException("The development transaction journal is empty.");
+                }
+                catch (JsonException error)
+                {
+                    throw new InvalidDataException("The development transaction journal is invalid.", error);
+                }
+                transaction.Validate();
+                transaction.Restore(root);
+                Complete(root, transaction);
             }
-            catch (JsonException error)
+            catch (InvalidDataException)
             {
-                throw new InvalidDataException("The development transaction journal is invalid.", error);
+                // A damaged or unusable journal (for example one whose pack folder has no
+                // pack.json) must not switch off every pack: set it aside by renaming —
+                // never delete it silently — and go on. Discovery refuses only the pack
+                // whose receipt no longer matches its bytes, and names it.
+                SetAsideBadFile(journal);
             }
-            transaction.Validate();
-            transaction.Restore(root);
-            Complete(root, transaction);
         }
 
         private void Validate()
@@ -790,7 +824,7 @@ public static class LocalStudioDevelopment
             }
             var pending = path + ".restore";
             PackStorage.EnsureNoLinks(pending);
-            File.WriteAllBytes(pending, bytes);
+            WriteBytesDurable(pending, bytes!);
             File.Move(pending, path, overwrite: true);
         }
 
@@ -812,10 +846,15 @@ public static class LocalStudioDevelopment
             if (stage.Length != 0) PackStorage.EnsureNoLinks(stage);
             if (Operation == "uninstall")
             {
-                // The intent remains durable until every old authorization and payload is gone.
+                // The intent remains durable until every old authorization and payload is
+                // gone — but a target folder whose manifest no longer matches the
+                // uninstalled one holds a newer released pack: keep that folder and clear
+                // only the receipts and the journal.
+                var targetManifest = Path.Combine(target, PackCheck.ManifestName);
+                var targetReplaced = File.Exists(targetManifest) && ManifestHash(target) != OldManifest;
                 DeleteAll(root, PackId);
                 DeleteTree(previous);
-                DeleteTree(target);
+                if (!targetReplaced) DeleteTree(target);
                 return;
             }
             if (Operation == "rollback")
@@ -920,48 +959,71 @@ public static class LocalStudioDevelopment
         // An older recovery may itself have stopped after moving the saved payload back.
         foreach (var saved in Directory.GetFiles(folder, RollbackPrefix + "*.json"))
         {
-            var id = PackStorage.ValidateId(Path.GetFileName(saved)[RollbackPrefix.Length..^5]);
-            var target = PackStorage.Resolve(root, id);
-            if (Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id)) || !Directory.Exists(target)) continue;
-            PackStorage.EnsureNoLinks(saved);
-            if (new FileInfo(saved).Length > StudioDevelopmentReceipt.MaxBytes)
-                throw new InvalidDataException("The retained development receipt is too large.");
-            var receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(saved));
-            if (ReceiptMatches(receipt, target)) MatchReceiptToRecoveredPack(root, id);
+            try
+            {
+                var id = PackStorage.ValidateId(Path.GetFileName(saved)[RollbackPrefix.Length..^5]);
+                var target = PackStorage.Resolve(root, id);
+                if (Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id)) || !Directory.Exists(target)) continue;
+                PackStorage.EnsureNoLinks(saved);
+                if (new FileInfo(saved).Length > StudioDevelopmentReceipt.MaxBytes)
+                    throw new InvalidDataException("The retained development receipt is too large.");
+                var receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(saved));
+                if (ReceiptMatches(receipt, target)) MatchReceiptToRecoveredPack(root, id);
+            }
+            catch (InvalidDataException)
+            {
+                // One bad receipt file must not break recovery for every other pack.
+                SetAsideBadFile(saved);
+            }
         }
         foreach (var pending in Directory.GetFiles(folder, PendingPrefix + "*.json"))
         {
-            PackStorage.EnsureNoLinks(pending);
-            if (new FileInfo(pending).Length > StudioDevelopmentReceipt.MaxBytes) continue;
-            StudioDevelopmentReceipt receipt;
-            try { receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(pending)); }
-            catch (InvalidDataException) { continue; }
-            var target = PackStorage.Resolve(root, receipt.PackId);
-            var previous = PackStorage.Resolve(root, ".rollback-" + receipt.PackId);
-            if (ReceiptMatches(receipt, target))
-                File.Move(pending, ReceiptPath(root, receipt.PackId), overwrite: true);
-            else if (ReceiptMatches(receipt, previous))
-                File.Move(pending, RollbackReceiptPath(root, receipt.PackId), overwrite: true);
-            else
+            try
             {
-                foreach (var stage in Directory.GetDirectories(root, ".staging-*"))
+                PackStorage.EnsureNoLinks(pending);
+                if (new FileInfo(pending).Length > StudioDevelopmentReceipt.MaxBytes) continue;
+                StudioDevelopmentReceipt receipt;
+                try { receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(pending)); }
+                catch (InvalidDataException) { continue; }
+                var target = PackStorage.Resolve(root, receipt.PackId);
+                var previous = PackStorage.Resolve(root, ".rollback-" + receipt.PackId);
+                if (ReceiptMatches(receipt, target))
+                    File.Move(pending, ReceiptPath(root, receipt.PackId), overwrite: true);
+                else if (ReceiptMatches(receipt, previous))
+                    File.Move(pending, RollbackReceiptPath(root, receipt.PackId), overwrite: true);
+                else
                 {
-                    if (!ReceiptMatches(receipt, stage)) continue;
-                    var destination = Directory.Exists(target) ? previous : target;
-                    if (Directory.Exists(destination)) break;
-                    Directory.Move(stage, destination);
-                    var receiptPath = destination == target ? ReceiptPath(root, receipt.PackId)
-                        : RollbackReceiptPath(root, receipt.PackId);
-                    File.Move(pending, receiptPath, overwrite: true);
-                    break;
+                    foreach (var stage in Directory.GetDirectories(root, ".staging-*"))
+                    {
+                        if (!ReceiptMatches(receipt, stage)) continue;
+                        var destination = Directory.Exists(target) ? previous : target;
+                        if (Directory.Exists(destination)) break;
+                        Directory.Move(stage, destination);
+                        var receiptPath = destination == target ? ReceiptPath(root, receipt.PackId)
+                            : RollbackReceiptPath(root, receipt.PackId);
+                        File.Move(pending, receiptPath, overwrite: true);
+                        break;
+                    }
                 }
+            }
+            catch (InvalidDataException)
+            {
+                // A bad pending temp file never blocks the other packs; CleanPending
+                // removes leftover pending files between transactions.
             }
         }
         foreach (var file in Directory.GetFiles(folder, "*.json"))
         {
             var name = Path.GetFileName(file);
             if (name.StartsWith('.')) continue;
-            var id = PackStorage.ValidateId(Path.GetFileNameWithoutExtension(name));
+            string id;
+            try { id = PackStorage.ValidateId(Path.GetFileNameWithoutExtension(name)); }
+            catch (InvalidDataException)
+            {
+                // An invalidly named helper file is set aside by renaming, not fatal.
+                SetAsideBadFile(file);
+                continue;
+            }
             var target = PackStorage.Resolve(root, id);
             var previous = PackStorage.Resolve(root, ".rollback-" + id);
             if (!Directory.Exists(target) && !Directory.Exists(previous))
@@ -969,40 +1031,32 @@ public static class LocalStudioDevelopment
                 DeleteAll(root, id);
                 continue;
             }
-            var saved = RollbackReceiptPath(root, id);
-            if (!Directory.Exists(target) || !Directory.Exists(previous) || !File.Exists(saved)) continue;
-            try
-            {
-                PackStorage.EnsureNoLinks(saved);
-                if (new FileInfo(saved).Length > StudioDevelopmentReceipt.MaxBytes) continue;
-                var activeReceipt = Read(root, id);
-                var savedReceipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(saved));
-                if (activeReceipt is null || activeReceipt != savedReceipt || activeReceipt.PackId != id) continue;
-                var ordinary = PackStorage.ReadManifest(Path.Combine(target, PackCheck.ManifestName));
-                // Older release activation could leave both copies of the prior authorization.
-                // Clear only that exact verified rollback pair, never an unrelated development receipt.
-                if (ordinary.Id == id && ordinary.GameId == GameCatalog.Mw3 && ReceiptMatches(savedReceipt, previous))
-                    DeleteActive(root, id);
-            }
-            catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
-            {
-                // Unproven or unreadable evidence stays fail-closed in normal discovery admission.
-            }
+            // A receipt beside a released pack is stale and is cleared by the admission
+            // reader itself (ReadAdmittedManifest), which refuses only a reserved pack
+            // whose receipt does not match its bytes.
         }
         foreach (var file in Directory.GetFiles(folder, RollbackPrefix + "*.json"))
         {
-            var id = PackStorage.ValidateId(Path.GetFileName(file)[RollbackPrefix.Length..^5]);
-            if (!Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id)))
+            try
             {
-                PackStorage.EnsureNoLinks(file);
-                if (new FileInfo(file).Length > StudioDevelopmentReceipt.MaxBytes)
-                    throw new InvalidDataException("The retained development receipt is too large.");
-                var receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(file));
-                var stranded = Directory.GetDirectories(root, ".staging-*")
-                    .FirstOrDefault(stage => ReceiptMatches(receipt, stage));
-                if (stranded is not null && Directory.Exists(PackStorage.Resolve(root, id)))
-                    Directory.Move(stranded, PackStorage.Resolve(root, ".rollback-" + id));
-                else File.Delete(file);
+                var id = PackStorage.ValidateId(Path.GetFileName(file)[RollbackPrefix.Length..^5]);
+                if (!Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id)))
+                {
+                    PackStorage.EnsureNoLinks(file);
+                    if (new FileInfo(file).Length > StudioDevelopmentReceipt.MaxBytes)
+                        throw new InvalidDataException("The retained development receipt is too large.");
+                    var receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(file));
+                    var stranded = Directory.GetDirectories(root, ".staging-*")
+                        .FirstOrDefault(stage => ReceiptMatches(receipt, stage));
+                    if (stranded is not null && Directory.Exists(PackStorage.Resolve(root, id)))
+                        Directory.Move(stranded, PackStorage.Resolve(root, ".rollback-" + id));
+                    else File.Delete(file);
+                }
+            }
+            catch (InvalidDataException)
+            {
+                // A zero-byte or corrupt .rollback-*.json is set aside by renaming.
+                SetAsideBadFile(file);
             }
         }
     }

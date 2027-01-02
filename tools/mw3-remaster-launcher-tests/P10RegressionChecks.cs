@@ -227,14 +227,16 @@ public static partial class LocalStudioDevelopmentChecks
         return (manager, pack, first, second, runtime);
     }
 
-    private static void RequireWorkingPack(PackManager manager, string runtime)
+    private static void RequireWorkingPack(PackManager manager, string runtime, string dataRoot)
     {
         manager.RefreshPacks();
         Require(manager.Packs.Any(pack => pack.Id == "dev-pack"), "Recovery stranded every working development build.");
         var active = manager.Packs.Single(pack => pack.Id == "dev-pack");
         Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot, active.DirectoryPath, out _, out var error),
             "Recovery lost the working pack's receipt: " + error);
-        LocalStudioDevelopment.RequireLaunchAdmission(active.DirectoryPath, runtime);
+        // The real launch admission path: one selection snapshot with the tested runtime.
+        NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), dataRoot, false,
+            [active.DirectoryPath], runtime);
     }
 
     private static async Task PartialReceiptSwap()
@@ -246,7 +248,7 @@ public static partial class LocalStudioDevelopmentChecks
             var saved = Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".rollback-dev-pack.json");
             using (var held = new FileStream(saved, FileMode.Open, FileAccess.Read, FileShare.None))
                 Expect<IOException>(() => manager.RollbackPack(pack), "The locked rollback receipt did not stop its move.");
-            RequireWorkingPack(manager, runtime);
+            RequireWorkingPack(manager, runtime, root);
             Require(ModPayload(manager, "dev-pack").Contains("second working build"), "Failed rollback changed the active pack.");
         }
         finally { Directory.Delete(root, true); }
@@ -262,7 +264,7 @@ public static partial class LocalStudioDevelopmentChecks
             var receipt = LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack");
             File.Move(receipt, Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".pending-interrupted.json"));
             var secondHash = Sha256File(Path.Combine(manager.ModsRoot, ".staging-interrupted", "pack.json"));
-            RequireWorkingPack(manager, runtime);
+            RequireWorkingPack(manager, runtime, root);
             // Recovery must preserve admission for the retained copy as well, rather than delete its receipt.
             var pendingFolder = LocalStudioDevelopment.Folder(manager.ModsRoot);
             Require(Directory.GetFiles(pendingFolder, "*.json").Any(file =>
@@ -284,7 +286,7 @@ public static partial class LocalStudioDevelopmentChecks
             var previousReceipt = Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".rollback-dev-pack.json");
             File.Copy(previousReceipt, receipt, overwrite: true);
             // target B, rollback A, receipt A and pending B are the exact pre-commit replacement state.
-            RequireWorkingPack(manager, runtime);
+            RequireWorkingPack(manager, runtime, root);
         }
         finally { Directory.Delete(root, true); }
     }

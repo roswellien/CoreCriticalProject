@@ -353,6 +353,9 @@ public sealed class NativeGameRunner
         modsFolder = PackLibrary.ModsRoot(packLibraryRoot, GameCatalog.Mw3);
         if (!Directory.Exists(modsFolder)) return false;
 
+        // Admission may clear a stale development receipt beside a released pack, which
+        // belongs under the same pack storage lock that pack mutations use.
+        using var storageLock = PackStorage.Lock(modsFolder);
         foreach (var dir in Directory.GetDirectories(modsFolder))
         {
             if (Path.GetFileName(dir).StartsWith('.')) continue;
@@ -407,6 +410,12 @@ public sealed class NativeGameRunner
     {
         // One manifest snapshot serves every legacy selector and the library preflight.
         // Only development packs pay for payload admission and a tested-runtime digest.
+        var library = PackLibrary.Resolve(settings, dataRoot);
+        var libraryModsRoot = library.IsAvailable ? PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3) : null;
+        // The selection snapshot runs under the pack storage lock: admission may clear a
+        // stale development receipt beside a released pack, just like pack mutations do.
+        using var storageLock = libraryModsRoot is not null && Directory.Exists(libraryModsRoot)
+            ? PackStorage.Lock(libraryModsRoot) : null;
         var manifests = new Dictionary<string, PackManifest?>(StringComparer.OrdinalIgnoreCase);
         var legacyDirectories = new List<string>();
         var models = new List<string>();
@@ -462,10 +471,9 @@ public sealed class NativeGameRunner
             }
         }
         IReadOnlyList<string> libraryArguments = Array.Empty<string>();
-        var library = PackLibrary.Resolve(settings, dataRoot);
         if (!packsOffForSession && library.IsAvailable)
         {
-            var modsRoot = PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3);
+            var modsRoot = libraryModsRoot!;
             var hasRuntimePack = false;
             if (Directory.Exists(modsRoot))
                 foreach (var directory in Directory.GetDirectories(modsRoot))

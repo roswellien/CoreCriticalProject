@@ -215,9 +215,18 @@ namespace MW3RemasterLauncher.Core
             if (!IsAvailable || !Directory.Exists(_modsRoot)) return;
 
             using var storageLock = PackStorage.Lock(_modsRoot);
-            PackStorage.Recover(_modsRoot);
-            LocalStudioDevelopment.CleanPending(_modsRoot);
-            // Loose archives require an explicit import. Startup never overwrites installed content.
+            try
+            {
+                PackStorage.Recover(_modsRoot);
+                // Loose archives require an explicit import. Startup never overwrites installed content.
+                LocalStudioDevelopment.CleanPending(_modsRoot);
+            }
+            catch (Exception error) when (PackEntryTicks.IsDiscoveryFailure(error))
+            {
+                // Recovery damage must not switch off every pack: record it and scan anyway;
+                // each pack's own reader below is isolated like any other discovery failure.
+                DiscoveryErrors.Add("pack recovery: " + error.Message);
+            }
             var discovered = new List<PackManifest>();
 
             // 1. Scan subdirectories under mods/
@@ -482,7 +491,7 @@ namespace MW3RemasterLauncher.Core
             if (!installed.Any(item => item.Id == pack.Id && item.HasVisuals))
                 throw new InvalidOperationException("This installed pack has no visuals section.");
             // A reserved development pack is revalidated before its visuals are turned on or off.
-            LocalStudioDevelopment.RequireAdmittedIfReserved(_modsRoot, pack.DirectoryPath);
+            LocalStudioDevelopment.ReadAdmittedManifest(_modsRoot, pack.DirectoryPath);
             var selected = Visuals.Read(installed).ToList();
             if (enabled && !selected.Contains(pack.Id, StringComparer.Ordinal))
                 selected.Add(pack.Id);
@@ -624,7 +633,7 @@ namespace MW3RemasterLauncher.Core
                 // safe unknown-pack warning, while rewriting after a failed tick step is not.
                 if (installed != null && enabled != null && EntryWarnings.Count == 0)
                     WriteVisualsSelection(installed, enabled);
-                LocalStudioDevelopment.Transaction.Complete(_modsRoot, transaction);
+                if (transaction is not null) LocalStudioDevelopment.Transaction.Complete(_modsRoot, transaction);
             }
 
             _ = RefreshContentReportAsync();
@@ -701,11 +710,11 @@ namespace MW3RemasterLauncher.Core
                     LocalStudioDevelopment.SwapReceiptsForRollback(_modsRoot, pack.Id);
                 throw;
             }
-            transaction?.Commit(_modsRoot);
+            if (transaction is not null) transaction.Commit(_modsRoot);
             PackStorage.FaultStep("rollback-finish");
             Directory.Move(swap, previous);
             PackStorage.TransactionBoundary("rollback-held-retained");
-            LocalStudioDevelopment.Transaction.Complete(_modsRoot, transaction);
+            if (transaction is not null) LocalStudioDevelopment.Transaction.Complete(_modsRoot, transaction);
             restored.DirectoryPath = target;
             restored.IsEnabled = pack.IsEnabled;
             restored.Priority = pack.Priority;

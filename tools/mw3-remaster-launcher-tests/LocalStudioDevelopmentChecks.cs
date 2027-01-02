@@ -180,6 +180,13 @@ namespace MW3RemasterLauncherTests
             Console.WriteLine("Running local Mod Studio development pack checks...");
             Require(RunP10Regressions() == 0, "Local development regressions failed.");
             ReservedVersionPolicy();
+            BadHelperFilesBesideOrdinaryPack().Wait();
+            UninstallRecoveryKeepsNewerRelease().Wait();
+            StaleReceiptDoesNotBlockRelease().Wait();
+            CorruptReceiptAllowsReinstall().Wait();
+            OlderLauncherMovedTheFolders().Wait();
+            OrdinaryInstallSkipsArchiveHash().Wait();
+            CommittedInstallSurvivesJournalClearFailure().Wait();
             OrdinaryInstallRefusal().Wait();
             GoodLocalInstall().Wait();
             WrongArchiveDigest().Wait();
@@ -200,17 +207,19 @@ namespace MW3RemasterLauncherTests
 
         private static void ReservedVersionPolicy()
         {
-            // Version numbers, not text: every spelling of zero is reserved.
+            // Version numbers, not text: every three-part spelling of zero is reserved.
             foreach (var spelling in new[] { "0.0.0", "00.0.0", "0.00.0", "0.0.00000", "000.000.00000" })
                 Require(PackCheck.IsReservedEngineVersion(spelling), spelling + " must be reserved.");
             foreach (var fine in new[] { "0.0.1", "1.0.0", "10.0.0", "0.1.0" })
                 Require(!PackCheck.IsReservedEngineVersion(fine), fine + " must not be reserved.");
             Require(!PackCheck.IsReservedEngineVersion(null), "null must not be reserved.");
             Require(!PackCheck.IsReservedEngineVersion("abc"), "malformed must not be reserved.");
-            // The numeric comparison itself also calls "0.0" reserved (every component is
-            // zero), exactly like Python's int() walk; the schema gate makes that spelling
-            // manifest-invalid before this helper ever sees it in a manifest.
-            Require(PackCheck.IsReservedEngineVersion("0.0"), "every-component-zero must be reserved.");
+            // Only an exact three-part zero triple is reserved: "0", "0.0" and "0.0.0.0"
+            // are not. The manifest schema and the native reader's version pattern reject
+            // those spellings as manifest-invalid before any reserved-value logic, and
+            // tools/packs/check_pack.py now agrees with both.
+            foreach (var notReserved in new[] { "0", "0.0", "0.0.0.0", "0.0.0.0.0" })
+                Require(!PackCheck.IsReservedEngineVersion(notReserved), notReserved + " must not be reserved.");
 
             // The shared fixture reports only the reserved code ordinarily and is otherwise valid.
             var repoRoot = FindRepositoryRoot();
@@ -237,6 +246,299 @@ namespace MW3RemasterLauncherTests
                 }
                 finally { Directory.Delete(root, true); }
             }
+        }
+
+        /// <summary>
+        /// One bad helper file in the receipt folder must not switch off every pack:
+        /// recovery sets it aside (renamed, never deleted silently), refuses only its own
+        /// pack id, and refresh still lists the ordinary pack beside every damaged state.
+        /// </summary>
+        private static async Task BadHelperFilesBesideOrdinaryPack()
+        {
+            var root = NewRoot("bad-helper-files");
+            try
+            {
+                var manager = NewManager(root);
+                var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                var ordinary = BuildArchive(Path.Combine(root, "ordinary.mw3pack"), "ordinary-pack", "1.0.0", "1.0.0", "ordinary bytes");
+                await manager.InstallPackAsync(ordinary);
+                var dev = BuildArchive(Path.Combine(root, "dev.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "dev bytes");
+                await manager.InstallLocalModStudioDevelopmentAsync(dev, RequestFor(dev, preparation, runtime));
+                manager.RefreshPacks();
+                Require(manager.Packs.Count == 2, "Fixture must list both packs before the damage.");
+
+                var folder = LocalStudioDevelopment.Folder(manager.ModsRoot);
+
+                // A zero-byte .rollback-*.json without its folder.
+                var badRollback = Path.Combine(folder, ".rollback-orphan.json");
+                File.WriteAllBytes(badRollback, Array.Empty<byte>());
+                // An invalidly named *.json.
+                var badName = Path.Combine(folder, "Bad Name!.json");
+                File.WriteAllText(badName, "not json at all");
+                // A journal whose pack folder has no pack.json.
+                var ghost = Path.Combine(manager.ModsRoot, "ghost");
+                Directory.CreateDirectory(ghost);
+                var journal = Path.Combine(folder, ".transaction.json");
+                File.WriteAllText(journal, JsonSerializer.Serialize(new
+                {
+                    Version = 1,
+                    Operation = "install",
+                    PackId = "ghost",
+                    StageName = ".staging-" + Guid.NewGuid().ToString("N"),
+                    OldManifest = new string('a', 64),
+                    IncomingManifest = new string('b', 64),
+                    ActiveReceipt = (byte[]?)null,
+                    RollbackReceipt = (byte[]?)null,
+                    IncomingReceipt = (byte[]?)null,
+                    Committed = false,
+                    RemovingIncoming = false,
+                    RemovingStage = false
+                }));
+
+                manager.RefreshPacks(); // Must not throw: one bad file must not switch off every pack.
+                Require(manager.Packs.Any(pack => pack.Id == "ordinary-pack"),
+                    "The ordinary pack was switched off by bad helper files.");
+                Require(manager.Packs.Any(pack => pack.Id == "dev-pack"),
+                    "The receipted development pack was switched off by bad helper files.");
+                Require(manager.DiscoveryErrors.All(error => !error.StartsWith("ordinary-pack:", StringComparison.Ordinal)),
+                    "The ordinary pack gained a discovery error from unrelated damage.");
+                Require(!File.Exists(badRollback) && File.Exists(badRollback + ".bad"),
+                    "The zero-byte rollback receipt was not set aside by renaming.");
+                Require(!File.Exists(badName) && File.Exists(badName + ".bad"),
+                    "The invalidly named receipt file was not set aside by renaming.");
+                Require(!File.Exists(journal) && File.Exists(journal + ".bad"),
+                    "The unusable journal was not set aside by renaming.");
+
+                // The same badly named rollback folder twice: both are set aside, neither is lost.
+                for (var round = 0; round < 2; round++)
+                {
+                    Directory.CreateDirectory(Path.Combine(manager.ModsRoot, ".rollback-Bad Name!"));
+                    manager.RefreshPacks();
+                    Require(manager.DiscoveryErrors.All(error => !error.StartsWith("pack recovery:", StringComparison.Ordinal)),
+                        "A badly named rollback folder stopped recovery.");
+                }
+                Require(Directory.GetDirectories(manager.ModsRoot, ".unusable-*").Length == 2,
+                    "A badly named rollback folder was not set aside both times.");
+
+                // A corrupt active receipt refuses only its own pack, which stays named.
+                var active = LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack");
+                File.WriteAllText(active, "{ not json");
+                manager.RefreshPacks();
+                Require(manager.Packs.Any(pack => pack.Id == "ordinary-pack"),
+                    "The ordinary pack was switched off by a corrupt receipt.");
+                Require(manager.Packs.All(pack => pack.Id != "dev-pack")
+                    && manager.DiscoveryErrors.Any(error => error.StartsWith("dev-pack:", StringComparison.Ordinal)),
+                    "The corrupt-receipt pack was not refused and named at discovery.");
+
+                // Install and uninstall still work beside the damage.
+                var extra = BuildArchive(Path.Combine(root, "extra.mw3pack"), "extra-pack", "1.0.0", "1.0.0", "extra bytes");
+                var installed = manager.InstallPack(extra);
+                Require(installed.Id == "extra-pack", "Install failed beside bad helper files.");
+                manager.RefreshPacks();
+                Require(manager.Packs.Any(pack => pack.Id == "extra-pack"), "The newly installed pack was not listed.");
+                Require(manager.UninstallPack(installed), "Uninstall failed beside bad helper files.");
+                AssertConsistent(manager);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>An interrupted uninstall must not delete a newer released pack in the target folder.</summary>
+        private static async Task UninstallRecoveryKeepsNewerRelease()
+        {
+            var root = NewRoot("uninstall-keeps-release");
+            try
+            {
+                var manager = NewManager(root);
+                var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                var dev = BuildArchive(Path.Combine(root, "dev.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "dev bytes");
+                var release = BuildArchive(Path.Combine(root, "rel.mw3pack"), "dev-pack", "2.0.0", "1.0.0", "release bytes");
+                await manager.InstallLocalModStudioDevelopmentAsync(dev, RequestFor(dev, preparation, runtime));
+                var devManifestHash = Sha256File(Path.Combine(manager.ModsRoot, "dev-pack", "pack.json"));
+                await manager.InstallPackAsync(release);
+                Require(ModPayload(manager, "dev-pack").Contains("release bytes"), "Release replacement fixture failed.");
+                // An uninstall that began while the development build was active, but whose
+                // target folder now holds the newer released pack.
+                var journal = Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction.json");
+                File.WriteAllText(journal, JsonSerializer.Serialize(new
+                {
+                    Version = 1,
+                    Operation = "uninstall",
+                    PackId = "dev-pack",
+                    StageName = "",
+                    OldManifest = devManifestHash,
+                    IncomingManifest = (string?)null,
+                    ActiveReceipt = (byte[]?)null,
+                    RollbackReceipt = (byte[]?)null,
+                    IncomingReceipt = (byte[]?)null,
+                    Committed = false,
+                    RemovingIncoming = false,
+                    RemovingStage = false
+                }));
+                manager.RefreshPacks(); // Runs recovery; must keep the newer released pack.
+                Require(Directory.Exists(Path.Combine(manager.ModsRoot, "dev-pack")),
+                    "Uninstall recovery deleted the newer released pack folder.");
+                Require(ModPayload(manager, "dev-pack").Contains("release bytes"),
+                    "Uninstall recovery deleted the newer released pack.");
+                manager.RefreshPacks();
+                Require(manager.Packs.Count == 1 && manager.Packs.Single().Id == "dev-pack"
+                    && manager.Packs.Single().Version == "2.0.0" && !manager.Packs.Single().IsLocalStudioDevelopment,
+                    "The newer released pack was not listed after uninstall recovery.");
+                Require(!File.Exists(journal), "The uninstall journal survived recovery.");
+                Require(!File.Exists(LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack")),
+                    "Receipts survived uninstall recovery.");
+                AssertConsistent(manager);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>A stale active receipt must not refuse a released pack and block PLAY.</summary>
+        private static async Task StaleReceiptDoesNotBlockRelease()
+        {
+            var root = NewRoot("stale-receipt-release");
+            try
+            {
+                var manager = NewManager(root);
+                var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                var dev = BuildArchive(Path.Combine(root, "dev.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "dev bytes");
+                var release = BuildArchive(Path.Combine(root, "rel.mw3pack"), "dev-pack", "2.0.0", "1.0.0", "release bytes");
+                await manager.InstallLocalModStudioDevelopmentAsync(dev, RequestFor(dev, preparation, runtime));
+                await manager.InstallPackAsync(release);
+                // An interrupted release activation that left the development receipt
+                // active beside the released manifest.
+                var folder = LocalStudioDevelopment.Folder(manager.ModsRoot);
+                var active = LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack");
+                File.Copy(Path.Combine(folder, ".rollback-dev-pack.json"), active, overwrite: true);
+                Require(File.Exists(active), "Fixture did not restore a stale active receipt.");
+                // PLAY loads the released pack instead of refusing it.
+                var selected = NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                    [Path.Combine(manager.ModsRoot, "dev-pack")], runtime);
+                Require(selected.LibraryArguments.SequenceEqual(new[] { "--pack-library", manager.ModsRoot }),
+                    "The released pack was not selected at launch.");
+                Require(!File.Exists(active), "The stale active receipt survived launch admission.");
+                manager.RefreshPacks();
+                Require(manager.Packs.Count == 1 && !manager.Packs.Single().IsLocalStudioDevelopment
+                    && manager.Packs.Single().Version == "2.0.0", "Discovery did not list the released pack.");
+                AssertConsistent(manager);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>An unreadable receipt counts as absent so reinstalling works; the refused pack stays named.</summary>
+        private static async Task CorruptReceiptAllowsReinstall()
+        {
+            var root = NewRoot("corrupt-receipt-reinstall");
+            try
+            {
+                var manager = NewManager(root);
+                var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                var v1 = BuildArchive(Path.Combine(root, "v1.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "first build");
+                await manager.InstallLocalModStudioDevelopmentAsync(v1, RequestFor(v1, preparation, runtime));
+                // A corrupt (unparseable) active receipt blocks the advised repair today.
+                File.WriteAllText(LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack"), "{ not json");
+                manager.RefreshPacks();
+                Require(manager.Packs.All(pack => pack.Id != "dev-pack")
+                    && manager.DiscoveryErrors.Any(error => error.StartsWith("dev-pack:", StringComparison.Ordinal)),
+                    "The corrupt-receipt pack was not refused and named at discovery.");
+                // Reinstalling over the corrupt receipt must work.
+                var v2 = BuildArchive(Path.Combine(root, "v2.mw3pack"), "dev-pack", "1.1.0", "0.0.0", "second build");
+                var installed = await manager.InstallLocalModStudioDevelopmentAsync(v2, RequestFor(v2, preparation, runtime));
+                Require(installed.Id == "dev-pack", "Reinstall over a corrupt receipt failed.");
+                Require(ModPayload(manager, "dev-pack").Contains("second build"), "Reinstall did not activate the new build.");
+                manager.RefreshPacks();
+                Require(manager.Packs.Count == 1 && manager.Packs.Single().IsLocalStudioDevelopment,
+                    "The reinstalled pack was not admitted at discovery.");
+                Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot,
+                    Path.Combine(manager.ModsRoot, "dev-pack"), out _, out var error),
+                    "The reinstalled pack lost admission: " + error);
+                AssertConsistent(manager);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>An ordinary install never hashes the whole archive.</summary>
+        private static async Task OrdinaryInstallSkipsArchiveHash()
+        {
+            var root = NewRoot("no-archive-hash");
+            try
+            {
+                var manager = NewManager(root);
+                var archive = BuildArchive(Path.Combine(root, "ordinary.mw3pack"), "ordinary-pack", "1.0.0", "1.0.0", "ordinary bytes");
+                InjectFault("archive-hash");
+                try
+                {
+                    manager.InstallPack(archive); // Must succeed: no archive hashing happens.
+                }
+                finally { ClearFault(); }
+                Require(Directory.Exists(Path.Combine(manager.ModsRoot, "ordinary-pack")),
+                    "Ordinary install did not complete without an archive-hash step.");
+                // A development install does hash the archive, so the same fault stops it.
+                var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                var dev = BuildArchive(Path.Combine(root, "dev.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "dev bytes");
+                InjectFault("archive-hash");
+                try
+                {
+                    await manager.InstallLocalModStudioDevelopmentAsync(dev, RequestFor(dev, preparation, runtime));
+                    throw new Exception("The archive-hash fault did not fire on the development path.");
+                }
+                catch (InvalidDataException error)
+                {
+                    Require(error.Message.Contains("Injected failure at transaction step archive-hash"),
+                        "Wrong fault message: " + error.Message);
+                }
+                finally { ClearFault(); }
+                AssertConsistent(manager);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>After the journal commit, a failure to clear it must not undo the install.</summary>
+        private static async Task CommittedInstallSurvivesJournalClearFailure()
+        {
+            var root = NewRoot("journal-clear-failure");
+            try
+            {
+                var manager = NewManager(root);
+                var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                var v1 = BuildArchive(Path.Combine(root, "v1.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "first build");
+                await manager.InstallLocalModStudioDevelopmentAsync(v1, RequestFor(v1, preparation, runtime));
+                var v2 = BuildArchive(Path.Combine(root, "v2.mw3pack"), "dev-pack", "1.1.0", "0.0.0", "second build");
+                InjectFault("journal-clear");
+                try
+                {
+                    await manager.InstallLocalModStudioDevelopmentAsync(v2, RequestFor(v2, preparation, runtime));
+                    throw new Exception("The journal-clear fault did not fire.");
+                }
+                catch (InvalidDataException error)
+                {
+                    Require(error.Message.Contains("Injected failure at transaction step journal-clear"),
+                        "Wrong fault message: " + error.Message);
+                }
+                finally { ClearFault(); }
+                // The committed install must survive: payload and receipt stay at v2.
+                Require(ModPayload(manager, "dev-pack").Contains("second build"),
+                    "A journal-clear failure undid the committed install.");
+                Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot,
+                    Path.Combine(manager.ModsRoot, "dev-pack"), out _, out var admitError),
+                    "The committed install lost its receipt: " + admitError);
+                var journal = Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction.json");
+                Require(File.Exists(journal), "The journal was not left for the next Recover.");
+                // The next refresh finishes the transaction instead of undoing it.
+                manager.RefreshPacks();
+                manager.RefreshPacks();
+                Require(!File.Exists(journal), "Recovery did not clear the journal.");
+                Require(manager.Packs.Count == 1 && manager.Packs.Single().Version == "1.1.0",
+                    "Recovery undid the committed install.");
+                Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot,
+                    Path.Combine(manager.ModsRoot, "dev-pack"), out _, out _), "Admission was lost after recovery.");
+                AssertConsistent(manager);
+            }
+            finally { Directory.Delete(root, true); }
         }
 
         private static string FindRepositoryRoot()
@@ -511,15 +813,18 @@ namespace MW3RemasterLauncherTests
                 Directory.CreateDirectory(preparation);
                 var installed = await manager.InstallLocalModStudioDevelopmentAsync(archive,
                     RequestFor(archive, preparation, runtime));
-                // The tested runtime launches the pack.
-                LocalStudioDevelopment.RequireLaunchAdmission(installed.DirectoryPath, runtime);
+                // The tested runtime launches the pack through the real selection path.
+                NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                    [installed.DirectoryPath], runtime);
                 // An older or changed runtime refuses it.
                 Expect<InvalidOperationException>(
-                    () => LocalStudioDevelopment.RequireLaunchAdmission(installed.DirectoryPath, older),
+                    () => NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                        [installed.DirectoryPath], older),
                     "An older runtime was admitted at launch.");
                 try
                 {
-                    LocalStudioDevelopment.RequireLaunchAdmission(installed.DirectoryPath, older);
+                    NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                        [installed.DirectoryPath], older);
                 }
                 catch (InvalidOperationException error)
                 {
@@ -529,7 +834,8 @@ namespace MW3RemasterLauncherTests
                 // Without a receipt, even the matching runtime cannot launch it.
                 File.Delete(LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack"));
                 Expect<InvalidOperationException>(
-                    () => LocalStudioDevelopment.RequireLaunchAdmission(installed.DirectoryPath, runtime),
+                    () => NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                        [installed.DirectoryPath], runtime),
                     "Launch admitted a pack without a receipt.");
                 Require(!NativeGameRunner.HasInstalledRuntimePack(root, out _),
                     "HasInstalledRuntimePack counted an unreceipted development pack.");
@@ -677,6 +983,73 @@ namespace MW3RemasterLauncherTests
                 RequireAdmitted(manager, "after rolling forward");
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        /// <summary>
+        /// A launcher from before this feature moves pack folders but knows nothing of receipts,
+        /// so the receipts it leaves behind belong to another version or to no pack at all.
+        /// </summary>
+        private static async Task OlderLauncherMovedTheFolders()
+        {
+            foreach (var did in new[] { "uninstalled", "installed a release", "rolled back" })
+            {
+                var root = NewRoot("older-launcher");
+                try
+                {
+                    var manager = NewManager(root);
+                    var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+                    var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+                    var ordinary = BuildArchive(Path.Combine(root, "other.mw3pack"), "ordinary-pack", "1.0.0", "1.0.0", "other bytes");
+                    var first = BuildArchive(Path.Combine(root, "v1.mw3pack"), "dev-pack", "1.0.0", "0.0.0", "first build");
+                    var second = BuildArchive(Path.Combine(root, "v2.mw3pack"), "dev-pack", "1.1.0", "0.0.0", "second build");
+                    var release = BuildArchive(Path.Combine(root, "rel.mw3pack"), "dev-pack", "2.0.0", "1.0.0", "release bytes");
+                    await manager.InstallPackAsync(ordinary);
+                    await manager.InstallLocalModStudioDevelopmentAsync(first, RequestFor(first, preparation, runtime));
+                    await manager.InstallLocalModStudioDevelopmentAsync(second, RequestFor(second, preparation, runtime));
+
+                    var active = Path.Combine(manager.ModsRoot, "dev-pack");
+                    var previous = Path.Combine(manager.ModsRoot, ".rollback-dev-pack");
+                    if (did == "uninstalled")
+                    {
+                        Directory.Delete(active, true);
+                        Directory.Delete(previous, true);
+                    }
+                    else if (did == "installed a release")
+                    {
+                        Directory.Delete(previous, true);
+                        Directory.Move(active, previous);
+                        System.IO.Compression.ZipFile.ExtractToDirectory(release, active);
+                    }
+                    else
+                    {
+                        var aside = Path.Combine(root, "aside");
+                        Directory.Move(active, aside);
+                        Directory.Move(previous, active);
+                        Directory.Move(aside, previous);
+                    }
+
+                    // The new launcher starts again. No receipt may pass for another version.
+                    AssertConsistent(manager);
+                    Require(manager.Packs.Any(pack => pack.Id == "ordinary-pack"),
+                        "After an older launcher " + did + ", another pack was switched off.");
+                    var listed = manager.Packs.SingleOrDefault(pack => pack.Id == "dev-pack");
+                    if (did == "installed a release")
+                        Require(listed is { Version: "2.0.0", IsLocalStudioDevelopment: false },
+                            "The release that an older launcher installed was not listed.");
+                    if (did == "uninstalled")
+                        Require(listed is null, "A pack that an older launcher removed is still listed.");
+
+                    // Mod Studio can always put its build back, and the launcher can remove it.
+                    await manager.InstallLocalModStudioDevelopmentAsync(second, RequestFor(second, preparation, runtime));
+                    RequireAdmitted(manager, "after an older launcher " + did);
+                    Require(ModPayload(manager, "dev-pack").Contains("second build"),
+                        "Installing after an older launcher " + did + " left another build active.");
+                    Require(manager.UninstallPack(manager.Packs.Single(pack => pack.Id == "dev-pack")),
+                        "Uninstalling after an older launcher " + did + " failed.");
+                    AssertConsistent(manager);
+                }
+                finally { Directory.Delete(root, true); }
+            }
         }
 
         private static void RequireAdmitted(PackManager manager, string when)

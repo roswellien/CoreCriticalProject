@@ -333,7 +333,15 @@ public static class PackStorage
         LocalStudioDevelopment.Transaction.Recover(root);
         foreach (var previous in Directory.GetDirectories(root, ".rollback-*"))
         {
-            var id = ValidateId(Path.GetFileName(previous)[10..]);
+            string id;
+            try { id = ValidateId(Path.GetFileName(previous)[10..]); }
+            catch (InvalidDataException)
+            {
+                // A badly named rollback folder cannot belong to any pack; set it aside
+                // so one bad name cannot break recovery for every pack.
+                LocalStudioDevelopment.SetAsideBadFile(previous);
+                continue;
+            }
             var target = Resolve(root, id);
             EnsureNoLinks(previous);
             if (!Directory.Exists(target))
@@ -450,13 +458,20 @@ public static class PackStorage
         {
             progress?.Report(new("Checking archive", 0, 0));
             using var source = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            // Hash the archive once, up front: a development receipt binds to exactly these bytes.
-            var archiveSha256 = Convert.ToHexString(SHA256.HashData(source)).ToLowerInvariant();
-            source.Position = 0;
+            // Hash the whole archive only when a signed update download or a development
+            // receipt binds to its digest; an ordinary install verifies each member against
+            // the manifest's file table instead of reading every archive byte up front.
+            string? archiveSha256 = null;
+            if (expectation?.Archive is not null || development is not null)
+            {
+                FaultStep("archive-hash");
+                archiveSha256 = Convert.ToHexString(SHA256.HashData(source)).ToLowerInvariant();
+                source.Position = 0;
+            }
             if (expectation?.Archive is { } artifact)
             {
                 if (source.Length != artifact.Bytes ||
-                    !archiveSha256.Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase))
+                    !archiveSha256!.Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidDataException("Asset pack archive does not match the signed update download.");
                 }
@@ -480,7 +495,7 @@ public static class PackStorage
             if (development is not null)
             {
                 development.Validate();
-                if (!development.ArchiveSha256.Equals(archiveSha256, StringComparison.OrdinalIgnoreCase))
+                if (!development.ArchiveSha256.Equals(archiveSha256!, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("The local Mod Studio development request does not match the archive's digest.");
                 // The local development path installs only the reserved development version;
                 // a released archive never takes this path.
@@ -670,7 +685,7 @@ public static class PackStorage
             var previous = Resolve(root, ".rollback-" + manifest.Id);
             var replacing = Directory.Exists(target);
             var incomingReceipt = development is null ? null :
-                LocalStudioDevelopment.BuildReceipt(manifest, stage, archiveSha256, development);
+                LocalStudioDevelopment.BuildReceipt(manifest, stage, archiveSha256!, development);
             var transaction = LocalStudioDevelopment.Transaction.Begin(root, "install", manifest.Id,
                 stage, incomingReceipt);
             // Retain a recoverable previous version until the next successful replacement.
@@ -720,14 +735,16 @@ public static class PackStorage
                 }
                 FaultStep("activated");
                 activated?.Invoke(manifest, replacing);
-                transaction?.Commit(root);
-                LocalStudioDevelopment.Transaction.Complete(root, transaction);
+                if (transaction is not null) transaction.Commit(root);
+                if (transaction is not null) LocalStudioDevelopment.Transaction.Complete(root, transaction);
             }
             catch
             {
                 if (transaction is not null)
                 {
-                    transaction.Abort(root);
+                    // A committed transaction whose journal could not be cleared stays on
+                    // disk: the next Recover finishes it instead of undoing the install.
+                    if (!transaction.Committed) transaction.Abort(root);
                     if (pendingReceipt != null) LocalStudioDevelopment.DiscardPending(root, pendingReceipt);
                     throw;
                 }
