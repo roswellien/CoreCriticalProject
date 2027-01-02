@@ -53,51 +53,11 @@ const state = {
             is_interior: false,
         },
         objectives: {
-            primary: [
-                {
-                    id: "obj_pri_1",
-                    desc: "Neutralize Clan Smoke Jaguar defenders",
-                    target: "any_enemy",
-                    completed: false,
-                },
-                {
-                    id: "obj_pri_2",
-                    desc: "Proceed to designated Extraction Zone",
-                    target: "trig_evac",
-                    completed: false,
-                },
-            ],
-            secondary: [
-                {
-                    id: "obj_sec_1",
-                    desc: "Destroy auxiliary fuel storage silos",
-                    target: "fuel_tank",
-                    completed: false,
-                },
-            ],
-            briefing_text:
-                "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
-            audio_track: "action_theme_1",
+            // Ours (#1020): empty goals inherit the base mission until the author adds one.
+            primary: [],
+            secondary: [],
         },
-        drop_config: {
-            player_mech: "mech_madcat",
-            drop_type: "orbital_drop_pod",
-            tonnage: 75.0,
-            armor_tons: 14.0,
-            heatsinks: 16,
-            jump_jets: 0,
-            weapons: {
-                left_arm: "ER PPC",
-                right_arm: "ER PPC",
-                left_torso: "Clan LRM-20",
-                right_torso: "Clan LRM-20",
-                center_torso: "Medium Pulse Laser",
-            },
-            lancemates: [
-                { name: "Lt. Alan Mattila", mech: "mech_bushwacker", orders: "escort" },
-                { name: "Sgt. Epona Rhi", mech: "mech_shadowcat", orders: "free_fire" },
-            ],
-        },
+        drop_config: {},
         assets: [],
     },
     activeTool: null, // asset type string or null
@@ -208,7 +168,7 @@ const OP_ENV_METADATA = {
         reconMap: null,
     },
     c1: {
-        name: "Op 1: Coastal Basin / Big Lake",
+        name: "Op 1: Big Lake",
         center: [-1408, 0],
         waterLevel: 3.0,
         hasWater: true,
@@ -227,7 +187,7 @@ const OP_ENV_METADATA = {
         },
     },
     c2: {
-        name: "Op 2: Desert Canyons",
+        name: "Op 2: Grasslands",
         center: [-512, -1152],
         waterLevel: -200.0,
         hasWater: false,
@@ -246,7 +206,7 @@ const OP_ENV_METADATA = {
         },
     },
     c3: {
-        name: "Op 3: Volcanic Badlands",
+        name: "Op 3: Rolling Hills",
         center: [256, -3200],
         waterLevel: -20.0,
         hasWater: true,
@@ -265,7 +225,7 @@ const OP_ENV_METADATA = {
         },
     },
     c4: {
-        name: "Op 4: Highland Mountains",
+        name: "Op 4: Gorge",
         center: [128, 1280],
         waterLevel: -10.0,
         hasWater: true,
@@ -3748,9 +3708,6 @@ function confirmCreateNewMission() {
         .replace(/[^a-z0-9_]/g, "_");
     const biome = document.getElementById("new-mission-biome")?.value || "flat";
     const template = document.getElementById("new-mission-template")?.value || "blank";
-    const playerMech =
-        document.getElementById("new-mission-mech")?.value || "Mad Cat / Timber Wolf";
-
     let assets = [];
     if (template === "blank") {
         assets = [
@@ -3865,26 +3822,11 @@ function confirmCreateNewMission() {
     state.project.terrain.height_modifications = {};
     state.project.assets = assets;
     state.project.objectives = {
-        primary: [{ id: "obj_1", description: "Neutralize hostile forces in sector" }],
+        // Ours (#1020): examples without targets must never become playable goals.
+        primary: [],
         secondary: [],
-        briefing_text: `Tactical briefing for ${title}. Eliminate enemy presence and secure the area.`,
-        audio_track: "theme1",
     };
-    state.project.drop_config = {
-        player_mech: playerMech,
-        drop_type: "pod",
-        weapons: {
-            left_arm: "Clan ER PPC",
-            center_torso: "Medium Pulse Laser",
-            right_arm: "Clan ER PPC",
-            left_torso: "Clan LRM-20 Rack",
-            right_torso: "Clan LRM-20 Rack",
-        },
-        armor_tons: 14.0,
-        heatsinks: 16,
-        jump_jets: 0,
-        lancemates: [],
-    };
+    state.project.drop_config = {};
 
     // Update form inputs in sub-bar
     const titleInput = document.getElementById("project-title");

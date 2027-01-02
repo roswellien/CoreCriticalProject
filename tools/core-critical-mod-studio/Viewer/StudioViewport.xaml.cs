@@ -91,7 +91,7 @@ public partial class StudioViewport : UserControl, IDisposable
             viewport.EffectsManager = effects;
             viewport.Camera = camera;
             viewport.ModelUpDirection = basis.Up;
-            viewport.BackgroundColor = Colors.DarkSlateGray;
+            viewport.BackgroundColor = ViewerTheme.Background;
             viewport.ShowCoordinateSystem = true;
             viewport.Items.Add(new AmbientLight3D { Color = Colors.Gray });
             viewport.Items.Add(new DirectionalLight3D
@@ -104,6 +104,19 @@ public partial class StudioViewport : UserControl, IDisposable
             ViewportFrame.Child = viewport;
         }
         catch (Exception error) { FailRendering(error); }
+    }
+
+    /// <summary>
+    /// Frees the graphics device but keeps the scene and the camera, so that
+    /// <see cref="Start"/> can show the same view again.
+    /// </summary>
+    public void Stop()
+    {
+        if (disposed || viewport is null) return;
+        viewport.StopSpin();
+        // Detach what is kept, because disposing the viewport disposes the items still in it.
+        viewport.Items.Remove(meshes);
+        ReleaseGraphics();
     }
 
     /// <summary>

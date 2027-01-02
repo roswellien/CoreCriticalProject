@@ -47,7 +47,7 @@ public sealed record StudioViewSettings(
         return null;
     }
 
-    private static StudioCamera? ReadCamera(JsonObject camera)
+    internal static StudioCamera? ReadCamera(JsonObject camera)
     {
         var position = ReadVector(camera, "position");
         var look = ReadVector(camera, "look");

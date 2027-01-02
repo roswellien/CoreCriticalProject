@@ -1,0 +1,75 @@
+<Window x:Class="CoreCriticalModStudio.NewMapWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="New map" Width="520" MinWidth="440" SizeToContent="Height" MinHeight="380"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource BrushGround}" Foreground="{StaticResource BrushInk}"
+        FontFamily="{StaticResource FontBody}" FontSize="13">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <Label Content="Title" Target="{Binding ElementName=TitleEditor}"
+                   Style="{StaticResource StudioLabel}" />
+            <TextBox x:Name="TitleEditor" TextChanged="TitleChanged"
+                     AutomationProperties.Name="New map title"
+                     Style="{StaticResource StudioTextBox}" />
+            <TextBlock x:Name="TitleError" Style="{StaticResource StudioErrorText}"
+                       AutomationProperties.Name="New map title error" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="1" Margin="0,0,0,10">
+            <Label Content="Pack ID" Target="{Binding ElementName=PackIdEditor}"
+                   Style="{StaticResource StudioLabel}" />
+            <TextBox x:Name="PackIdEditor" TextChanged="PackIdChanged"
+                     AutomationProperties.Name="New map pack ID"
+                     Style="{StaticResource StudioTextBox}" />
+            <TextBlock x:Name="PackIdError" Style="{StaticResource StudioErrorText}"
+                       AutomationProperties.Name="New map pack ID error" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="2" Margin="0,0,0,10">
+            <Label Content="Base operation" Target="{Binding ElementName=BasePicker}"
+                   Style="{StaticResource StudioLabel}" />
+            <ComboBox x:Name="BasePicker" SelectionChanged="BaseChanged"
+                      AutomationProperties.Name="New map base operation"
+                      Style="{StaticResource StudioComboBox}">
+                <ComboBox.ItemContainerStyle>
+                    <Style TargetType="ComboBoxItem"
+                           BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                        <Setter Property="IsEnabled" Value="{Binding Entry.Available}" />
+                        <Setter Property="ToolTip" Value="{Binding Entry.Reason}" />
+                    </Style>
+                </ComboBox.ItemContainerStyle>
+            </ComboBox>
+            <TextBlock x:Name="BaseLight" TextWrapping="Wrap" Margin="0,4,0,0"
+                       Foreground="{StaticResource BrushMuted}" Visibility="Collapsed"
+                       AutomationProperties.Name="Light of the chosen base" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="3" Margin="0,0,0,4">
+            <Label Content="Starting layout" Target="{Binding ElementName=LayoutPicker}"
+                   Style="{StaticResource StudioLabel}" />
+            <ComboBox x:Name="LayoutPicker" SelectionChanged="LayoutChanged"
+                      AutomationProperties.Name="New map starting layout"
+                      Style="{StaticResource StudioComboBox}" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right"
+                    Margin="0,10,0,0">
+            <Button x:Name="OkButton" Content="OK" Click="OkClick" Padding="16,5"
+                    Margin="0,0,8,0" IsEnabled="False"
+                    AutomationProperties.Name="Create the new map"
+                    Style="{StaticResource StudioPrimaryButton}" />
+            <Button x:Name="CancelButton" Content="Cancel" Click="CancelClick" Padding="16,5"
+                    AutomationProperties.Name="Cancel the new map"
+                    Style="{StaticResource StudioButton}" />
+        </StackPanel>
+    </Grid>
+</Window>
