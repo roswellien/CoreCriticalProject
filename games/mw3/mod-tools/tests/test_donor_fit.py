@@ -229,7 +229,7 @@ class DonorFitTests(unittest.TestCase):
         canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text());aliases=self.table['aliases']
         def choose(**settings):
             direct,_,_=map_joints(self.skeleton,aliases,settings['joint_mappings'])
-            return select_joints(self.skeleton,aliases,direct,canonical,settings)['Upperarm_Left']
+            return select_joints(self.skeleton,aliases,direct,canonical,settings).get('Upperarm_Left')
         # 'left' carries the arm's own name; 'aux' is a weapon joint below it.
         self.assertEqual(choose(joint_mappings={}),'left')
         # Listed in either order, the named joint stays the turning point.
@@ -249,7 +249,8 @@ class DonorFitTests(unittest.TestCase):
         with self.assertRaisesRegex(FitError,'give the bone a pivot') as refusal:
             choose(joint_mappings=unnamed)
         self.assertEqual(sorted(refusal.exception.ids),['aux','right'])
-        choose(joint_mappings=unnamed,pivots={'Upperarm_Left':[0,2,5]})
+        # The pivot decides then. Posing by either joint would turn the arm around a point nobody chose.
+        self.assertIsNone(choose(joint_mappings=unnamed,pivots={'Upperarm_Left':[0,2,5]}))
 
     def test_parts_that_touched_at_rest_report_the_gap_they_open(self):
         scene={'version':1,'objects':[self.surface([[name,1]])['objects'][0] for name in ('Torso_Twist','Upperarm_Left')]}

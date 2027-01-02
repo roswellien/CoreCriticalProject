@@ -348,6 +348,9 @@ def select_joints(skeleton, aliases, direct, canonical_data, settings):
     the bone's own name. To turn around another joint, match that named joint to a
     different bone or set a pivot. MW5 feet have several toe joints with the same
     owner; the name listed first in the joint table wins, whatever the file's order.
+
+    A bone with several joints but no named one turns around its pivot. It has no joint
+    to pose by, so it is left out here and keeps the pose it has in the file.
     """
     selected = {}
     preference = {alias: place for place, alias in enumerate(aliases)}
@@ -359,7 +362,7 @@ def select_joints(skeleton, aliases, direct, canonical_data, settings):
         # Guessing between unnamed joints could quietly move a hip to the ground.
         _check(bool(named) or len(matches) <= 1 or name in settings.get("pivots", {}), name,
                f"Joints {', '.join(matches)} all belong to this bone. Keep one, or give the bone a pivot.", matches)
-        if matches:
+        if named or len(matches) == 1:
             selected[name] = (named or matches)[0]
     return selected
 
