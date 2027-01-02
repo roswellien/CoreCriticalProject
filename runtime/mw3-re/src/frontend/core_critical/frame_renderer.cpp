@@ -30,6 +30,7 @@
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/map_sun_settings.hpp"  // Ours (#1019).
 #include "renderer/kept_pixels.hpp"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
@@ -2313,12 +2314,12 @@ public:
     // chosen time of day. Only the lighting uses the borrowed id: the mission
     // identity (terrain materials, effect lights) stays the arena map's own.
     const std::string &arena_lighting = ::platform::arena_lighting_mission();
-    const std::string lighting_id = mw34::campaign::lighting_mission_id(
+    const std::string lighting_id = mw34::campaign::map_lighting_mission_id(
         id, arena_lighting, bridge_config_.daytime_lighting);
     mw34::campaign::ResolvedMissionLighting resolved{};
     if (!lighting_id.empty())
-      resolved = mw34::campaign::resolve_mission_lighting(lighting_id);
-    lighting_ = mw34::campaign::mission_sun_settings(
+      resolved = mw34::campaign::resolve_map_mission_lighting(lighting_id);
+    lighting_ = mw34::campaign::map_mission_sun_settings(
         base_lighting_, resolved, campaign_enabled_, sun_explicit_,
         environment_.get(), lighting_id);
     const bool profile_active =
@@ -2339,9 +2340,7 @@ public:
     // here, because this runtime's base settings always leave it off.
     // Daytime Lighting (#1287) replaces only the light, so the rain stays the
     // loaded mission's own. An arena match keeps its borrowed mission's rain.
-    const auto rain_source = arena_lighting.empty()
-                                 ? mw34::campaign::resolve_mission_lighting(id)
-                                 : resolved;
+    const auto rain_source = mw34::campaign::map_rain_lighting(id, arena_lighting, resolved);
     campaign_rain_intensity_ = profile_active && rain_source.environment &&
                                        !rain_source.environment->is_interior
                                    ? rain_source.environment->rain_intensity

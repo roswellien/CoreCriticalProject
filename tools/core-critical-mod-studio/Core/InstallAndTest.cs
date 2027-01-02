@@ -26,6 +26,9 @@ public sealed record InstallAndTestResult(PackManifest InstalledPack, bool Launc
 /// </summary>
 public sealed class InstallAndTest
 {
+    internal const string UnavailableLibraryMessage =
+        "The pack folder is not available. Choose a folder on the MODS & PACKS tab.";
+
     private readonly string dataRoot;
     private readonly BridgeClient bridge;
     private readonly Func<LauncherInputs> loadInputs;
@@ -34,13 +37,18 @@ public sealed class InstallAndTest
     private readonly Func<LauncherSettings, IReadOnlyList<string>, Action<string>?,
         IReadOnlyList<string>, StudioLaunch> launch;
     private readonly Func<Process, Task<int>> waitForCompletion;
+    private readonly Func<ExportRun, LauncherInputs, string, CancellationToken, Task> checkPack;
+    private readonly IReadOnlyList<string> launchArguments;
 
     public InstallAndTest(ModStudioLayout layout, string dataRoot, BridgeClient bridge,
         Func<LauncherInputs>? loadInputs = null,
         Func<IReadOnlyList<int>>? runningGames = null,
         Func<string, string, IStudioPackInstaller>? createInstaller = null,
-        Func<LauncherSettings, IReadOnlyList<string>, Action<string>?, IReadOnlyList<string>, StudioLaunch>? launch = null,
-        Func<Process, Task<int>>? waitForCompletion = null)
+        Func<LauncherSettings, IReadOnlyList<string>, Action<string>?,
+            IReadOnlyList<string>, StudioLaunch>? launch = null,
+        Func<Process, Task<int>>? waitForCompletion = null,
+        Func<ExportRun, LauncherInputs, string, CancellationToken, Task>? checkPack = null,
+        IReadOnlyList<string>? launchArguments = null)
     {
         PackLibrary.RequireOrdinaryPath(dataRoot);
         if (!Path.IsPathFullyQualified(dataRoot))
@@ -59,25 +67,45 @@ public sealed class InstallAndTest
             return new StudioLaunch(process, runner.LastSessionCompletion);
         });
         this.waitForCompletion = waitForCompletion ?? GameRunner.WaitForCompletionAsync;
+        this.checkPack = checkPack ?? ((export, inputs, _, cancellation) =>
+            this.bridge.CheckPackAsync(
+                export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation));
+        this.launchArguments = launchArguments is null
+            ? new[] { "--open-ia" }
+            : launchArguments.ToArray();
     }
 
+    public static (string LibraryRoot, string ModsRoot) ResolvePackLibrary(
+        LauncherSettings settings, string dataRoot)
+    {
+        var library = PackLibrary.Resolve(settings, dataRoot);
+        if (!library.IsAvailable)
+            throw new IOException(UnavailableLibraryMessage);
+        return (library.Root, PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3));
+    }
+
+    /// <param name="chooseLaunch">
+    /// Gets the folder that directly holds the installed packs, which is the one the game reads,
+    /// after the installation. It returns the launch arguments, or throws to
+    /// keep the game from starting. Without it the constructor's arguments are used.
+    /// </param>
     public async Task<InstallAndTestResult> InstallAsync(ExportRun export,
         IProgress<PackInstallProgress>? progress = null, Action<string>? log = null,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default,
+        Func<LauncherInputs, string, CancellationToken, Task<IReadOnlyList<string>>>? chooseLaunch
+            = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var inputs = loadInputs();
         var settings = inputs.Settings;
-        var library = PackLibrary.Resolve(settings, dataRoot);
-        if (!library.IsAvailable)
-            throw new IOException("The pack folder is not available. Choose a folder on the MODS & PACKS tab.");
+        var (libraryRoot, modsRoot) = ResolvePackLibrary(settings, dataRoot);
         RequireWritableRootOutsideStock(dataRoot, inputs.StockRoot);
-        RequireWritableRootOutsideStock(PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3), inputs.StockRoot);
+        RequireWritableRootOutsideStock(modsRoot, inputs.StockRoot);
         if (!string.IsNullOrWhiteSpace(settings.ModularContentProfile))
             throw new InvalidOperationException(NativeGameRunner.ModularExtraArgumentsRefusal);
         RequireGameClosed();
         RequireCheckedBytes(export);
-        await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
+        await checkPack(export, inputs, modsRoot, cancellation);
         // Keep the bytes stable from the final hash check through the installer read.
         using var archiveGuard = new FileStream(export.Archive, FileMode.Open, FileAccess.Read, FileShare.Read);
         RequireCheckedBytes(export);
@@ -85,7 +113,7 @@ public sealed class InstallAndTest
 
         // Both construction and Refresh create coordination/storage files. They belong strictly
         // after the read-only guards and final cancellation check.
-        var installer = createInstaller(dataRoot, library.Root);
+        var installer = createInstaller(dataRoot, libraryRoot);
         var activePacks = (settings.ActivePacks ?? new()).Where(id => !string.IsNullOrWhiteSpace(id))
             .Distinct(StringComparer.Ordinal).ToList();
         installer.Refresh(new List<string>(activePacks));
@@ -110,7 +138,15 @@ public sealed class InstallAndTest
             var directories = activeDirectories.Where(directory => !Path.GetFullPath(directory)
                 .Equals(installedDirectory, StringComparison.OrdinalIgnoreCase)).ToList();
             directories.Add(installed.DirectoryPath);
-            var started = launch(settings, directories, log, ["--open-ia"]);
+            var arguments = launchArguments;
+            if (chooseLaunch is not null)
+            {
+                arguments = await chooseLaunch(inputs, modsRoot, cancellation);
+                // Choosing takes a moment, in which someone can start a game or cancel.
+                RequireGameClosed();
+                cancellation.ThrowIfCancellationRequested();
+            }
+            var started = launch(settings, directories, log, arguments);
             // Capture completion at launch, before a later launch could replace a runner's property.
             var observation = ObserveSessionAsync(started, log);
             return new InstallAndTestResult(installed, true, false, installedMessage,

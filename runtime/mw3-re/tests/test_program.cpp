@@ -9,6 +9,7 @@
 #include "mech3/mech_skin.h"
 #include "mech3/veh_controls.h"
 #include <array>
+#include "platform/map_lighting.hpp"  // Ours (#1019).
 // The program's pieces that run without a window (docs/program.md): the
 // message DLL, the mounts and write dir, the music lookup, and the start-up
 // through InitInstance and the original main loop to the main menu's state.
@@ -208,6 +209,10 @@
 #include "platform/silent_sound.h"
 #include "mech3/mech_names.h"
 #include "mech3/mech_reader.h"
+
+namespace mech3 {  // mission_launch.h's Handle clashes with mission.h's
+bool launch_reads_map_loadout(int32_t world_index, int32_t type);
+}
 
 namespace {
 
@@ -4339,6 +4344,103 @@ TEST(mission_end_frees_what_the_next_does_not_need_headless) {
   mech3::reset_states();
   reset_process_state();
   mech3::options() = mech3::Options{};
+}
+
+// Ours (#1345): an engine for tests without a game copy. The game ends the program when it
+// finds no message DLL, as the original does.
+struct NoMessagesEngine : mech3::GameEngine {
+  using GameEngine::GameEngine;
+  uint32_t message_dll_load(const char*) override { return 1; }
+};
+
+// Ours (#1345): empty authored sound sets exercise mission reset without original game data.
+TEST(mission_base_sound_sets_load_with_map_sets) {
+  SavedMounts keep_mounts;
+  const auto saved_worlds = mech3::mod_worlds();
+  const auto saved_bases = mech3::mod_world_bases();
+  const auto saved_missions = mech3::missions();
+  const auto saved_sound = zsnd::state();
+  const auto saved_options = mech3::options();
+  auto* saved_app = mech3::app_if_any();
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(temp_dir("map_base_sounds"));
+  mech3::mod_worlds() = {"coast"};
+  mech3::mod_world_bases() = {{"coast", 4}};
+  mech3::missions() = mech3::Missions{};
+  zsnd::Set map, map_mission, base, base_mission;
+  map.name = "coast", map_mission.name = "coastm4";
+  base.name = "c4b", base_mission.name = "c4bm4";
+  zsnd::state() = zsnd::State{};
+  int32_t detail = 0;
+  zsnd::state().lod = &detail;
+  zsnd::state().archives_on = 0;
+  zsnd::state().sets = {&map, &map_mission, &base, &base_mission};
+  {
+    mech3::Platform platform;
+    NoMessagesEngine engine(platform, "mech3.exe -nofmv");
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    app.set_defaults();
+    mech3::GameEngine::Launch launch;
+    launch.index = 9, launch.number = 4;
+    launch.type = 6;  // No nav waynet is made for this fixture.
+    engine.set_launch(launch);
+    engine.missions_reset(0x6098d0);
+    EXPECT(map.loaded && map_mission.loaded && base.loaded && base_mission.loaded);
+    engine.voice_release("coastm4");
+    engine.voice_release("c4bm4");
+    EXPECT(!map_mission.loaded && !base_mission.loaded);
+    EXPECT(map.loaded && base.loaded);
+    EXPECT(zsnd::unload_set(&base_mission) == 0);
+    zsnd::unload_set("missing");
+    map.loaded = map_mission.loaded = base.loaded = base_mission.loaded = 0;
+    app.no_voices() = 1;
+    engine.missions_reset(0x6098d0);
+    EXPECT(!map.loaded && !map_mission.loaded && !base.loaded && !base_mission.loaded);
+    app.no_voices() = 0;
+    launch.index = 0;
+    engine.set_launch(launch);
+    engine.missions_reset(0x6098d0);
+    EXPECT(!map.loaded && !map_mission.loaded && !base.loaded && !base_mission.loaded);
+  }
+  zsnd::state() = saved_sound;
+  mech3::missions() = saved_missions;
+  mech3::mod_worlds() = saved_worlds;
+  mech3::mod_world_bases() = saved_bases;
+  mech3::options() = saved_options;
+  mech3::set_app(saved_app);
+}
+
+// Ours (#1346): every start sets its launch on the engine, and that alone decides whether
+// the map's own loadout is read. Each launch follows one that decides the other way.
+TEST(map_loadout_follows_the_launch_set_on_the_engine) {
+  const auto saved_worlds = mech3::mod_worlds();
+  auto* saved_app = mech3::app_if_any();
+  mech3::mod_worlds() = {"coast"};
+  {
+    mech3::Platform platform;
+    NoMessagesEngine engine(platform, "mech3.exe -nofmv");
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    mech3::GameEngine::Launch campaign;
+    campaign.index = 9;
+    campaign.keep_pilot = true;
+    mech3::GameEngine::Launch started_at_once;  // a command line mission, MODS Edit and Test
+    started_at_once.index = 9;
+    mech3::GameEngine::Launch instant_action = campaign;
+    instant_action.type = 2;
+    for (int round = 0; round < 2; ++round) {
+      engine.set_launch(campaign);
+      EXPECT(!mech3::launch_reads_map_loadout(9, campaign.type));
+      engine.set_launch(started_at_once);
+      EXPECT(mech3::launch_reads_map_loadout(9, started_at_once.type));
+      EXPECT(!mech3::launch_reads_map_loadout(0, started_at_once.type));  // a stock world
+    }
+    engine.set_launch(instant_action);
+    EXPECT(mech3::launch_reads_map_loadout(9, instant_action.type));
+  }
+  mech3::mod_worlds() = saved_worlds;
+  mech3::set_app(saved_app);
 }
 
 // The nets' begin (0x004d52b0, docs/ai.md The nets' begin and end): every
@@ -16075,6 +16177,51 @@ TEST(world_rain_table_and_queue_limits) {
   stock.wind_x = 3.0f;
   const auto wet = mech3::rain_for_mission(stock, 0.55f);
   EXPECT(wet.intensity == 0.55f && wet.wind_x == 3.0f);
+  // Ours (#1019): zero is an authored dry map, not permission to inherit stock rain.
+  EXPECT(mech3::rain_for_mission(stock, 0.0f).intensity == stock.intensity);
+  const auto dry_map = mech3::rain_for_mission(stock, 0.0f, true);
+  EXPECT(dry_map.intensity == 0.0f && dry_map.wind_x == stock.wind_x);
+  {
+    struct RainRenderer : platform::Render3D {
+      bool wants = true, enhanced = true;
+      int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+      void release_texture(int32_t) override {}
+      void update_texture(int32_t, int, int, const uint8_t*) override {}
+      void set_viewport(int, int, int, int) override {}
+      void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+      void begin_scene() override {}
+      void end_scene() override {}
+      void draw(platform::Primitive, const platform::TLVertex*, int,
+                const platform::DrawState&) override {}
+      void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+      void present() override {}
+      bool wants_world_rain() const override { return wants; }
+      bool enhanced_campaign_lighting() const noexcept override { return enhanced; }
+    } renderer;
+    struct RestoreRain {
+      platform::Render3D* renderer = zvid::render3d();
+      mech3::WorldWeather weather = mech3::mission_weather();
+      std::optional<mw34::campaign::MissionEnvironment> map = platform::map_lighting();
+      ~RestoreRain() {
+        zvid::set_render3d(renderer);
+        mech3::mission_weather() = weather;
+        platform::map_lighting() = map;
+      }
+    } restore;
+    zvid::set_render3d(&renderer);
+    mech3::mission_weather() = stock;
+    platform::map_lighting().emplace();
+    EXPECT(mech3::world_rain_replaces_original());
+    renderer.wants = false;
+    EXPECT(!mech3::world_rain_replaces_original());
+    renderer.wants = true;
+    renderer.enhanced = false;
+    mech3::mission_weather() = {};
+    EXPECT(!mech3::world_rain_replaces_original());
+    renderer.enhanced = true;
+    platform::map_lighting().reset();
+    EXPECT(!mech3::world_rain_replaces_original());
+  }
 
   EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, -0.1f).intensity == 0.0f);
   EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, 0.0f).intensity == 0.0f);
@@ -18652,6 +18799,144 @@ TEST(mod_broken_motion_falls_back_or_refuses_the_mech_headless) {
   std::printf("  a broken madcat_walk: with the install's copy the Mad Cat plays %d; with none it is refused (played %d), no crash\n",
               fell_back, refused_played);
   EXPECT(fell_back && !refused_played);
+}
+
+// Ours (#1346): a record's tree back in the file's own form.
+std::string reader_node_bytes(const zrdr::Node& node) {
+  const auto word = [](uint32_t value) {
+    return std::string(reinterpret_cast<const char*>(&value), sizeof value);
+  };
+  std::string bytes = word(static_cast<uint32_t>(node.type));
+  if (node.type == zrdr::String) {
+    const std::string text = node.s;
+    return bytes + word(static_cast<uint32_t>(text.size())) + text;
+  }
+  if (node.type != zrdr::List) return bytes + word(static_cast<uint32_t>(node.i));  // a float's bits too
+  const int32_t count = zrdr::list_count(&node);  // one more than the items, in the file as well
+  bytes += word(static_cast<uint32_t>(count));
+  for (int32_t item = 1; item < count; ++item) bytes += reader_node_bytes(node.list[item]);
+  return bytes;
+}
+
+// Ours (#1346): one more record in a reader archive, whose table and count stand at its end.
+std::string with_reader_record(const std::string& archive, const char* name, const std::string& record) {
+  uint32_t version_and_count[2] = {};
+  const size_t tail_at = archive.size() - sizeof version_and_count;
+  std::memcpy(version_and_count, archive.data() + tail_at, sizeof version_and_count);
+  const size_t table_at = tail_at - version_and_count[1] * sizeof(zutl_zar::Entry);
+  zutl_zar::Entry entry{};
+  entry.start = static_cast<uint32_t>(table_at);
+  entry.length = static_cast<uint32_t>(record.size());
+  std::snprintf(entry.name, sizeof entry.name, "%s", name);
+  ++version_and_count[1];
+  return archive.substr(0, table_at) + record + archive.substr(table_at, tail_at - table_at) +
+         std::string(reinterpret_cast<const char*>(&entry), sizeof entry) +
+         std::string(reinterpret_cast<const char*>(version_and_count), sizeof version_and_count);
+}
+
+// Ours (#1346): an added world's mission 1, started at once, gives the map's own mech (here a
+// Daishi with its first stock loadout); the same mission of a campaign keeps the pilot's Mad Cat.
+TEST(map_loadout_is_used_by_a_mission_started_at_once_headless) {
+  if (!have_game()) return;
+  namespace fs = std::filesystem;
+  SavedMounts keep;
+  const std::string write_dir = temp_dir("map_loadout_write");
+  const fs::path mod = fs::path(write_dir) / "mods" / "mymap";
+  const fs::path world = mod / "zbd" / "mymap";
+  std::error_code ec;
+  fs::create_directories(world, ec);
+  for (const auto& file : fs::directory_iterator(fs::path(MW3_GAME_DIR) / "zbd" / "c1", ec)) {
+    if (file.path().filename() == "readerm1.zbd") continue;  // written below, never through a link
+    std::error_code copy_error;
+    EXPECT(mirror_fixture_entry(file.path(), world / file.path().filename(), copy_error));
+  }
+  const auto read_file = [](const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(write_dir);
+  zutl::mount(MW3_GAME_DIR);
+  zrdr::close_archives(true);
+  EXPECT(zrdr::open_archive((fs::path(MW3_GAME_DIR) / "zbd" / "reader.zbd").string().c_str(), true));
+  zrdr::Node* definition = zrdr::load("dfn_daishi.zrd");
+  zrdr::Node* loadouts = definition ? zrdr::find(definition, "configurations") : nullptr;
+  EXPECT(loadouts && loadouts->type == zrdr::List && zrdr::list_count(loadouts) >= 3);
+  if (!loadouts) return;
+  const auto word_node = [](int32_t type, uint32_t value) {
+    const uint32_t words[2] = {static_cast<uint32_t>(type), value};
+    return std::string(reinterpret_cast<const char*>(words), sizeof words);
+  };
+  const auto text_node = [&](const std::string& text) {
+    return word_node(zrdr::String, static_cast<uint32_t>(text.size())) + text;
+  };
+  const auto list_node = [&](uint32_t items) { return word_node(zrdr::List, items + 1); };
+  const std::string record = list_node(1) + list_node(6) + text_node("version") + list_node(1) +
+                             word_node(zrdr::Int, 1) + text_node("mech") + list_node(1) +
+                             text_node("daishi") + text_node("configuration") + list_node(1) +
+                             reader_node_bytes(loadouts->list[2]);  // [1] is the loadout's name
+  zrdr::free_node(definition);
+  zrdr::close_archives(true);
+  const std::string reader = read_file(fs::path(MW3_GAME_DIR) / "zbd" / "c1" / "readerm1.zbd");
+  std::ofstream(world / "readerm1.zbd", std::ios::binary)
+      << with_reader_record(reader, "player_loadout.zrd", record);
+  std::ofstream(mod / "mod.txt") << "name=My Map\nworld=mymap\n";
+  std::ofstream(mod / "mymap.gs") << "source c1.gs\n";
+
+  const auto launched_roster = [&](bool keep_pilot) {
+    zutl::mounts() = zutl::Mounts{};
+    zutl::set_write_dir(write_dir);
+    mech3::mod_worlds().clear(), mech3::mod_ia_worlds().clear();
+    mech3::mods_mount(write_dir, {"mymap"}, {MW3_GAME_DIR});
+    zutl::mount(MW3_GAME_DIR);
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::mech_types_forget();
+    mech3::player_controls_instance() = nullptr;
+    mech3::options() = mech3::Options{};
+    FakeWindow window;
+    FakeAlert alert;
+    FakeClock clock;
+    FakeScreen screen;
+    platform::SilentSoundOutput sound;
+    mech3::MountFiles files;
+    mech3::Platform p;
+    p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+    p.screen = &screen, p.sound = &sound, p.files = &files;
+    int32_t roster = -1;
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch launch;  // mission 1 with a Mad Cat, as from the command line
+    launch.index = 9;
+    launch.keep_pilot = keep_pilot;
+    engine.set_launch(launch);
+    app.post_intro_ = &mech3::states().load;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core || roster >= 0) return;
+      mech3::LaunchedMech launched;
+      if (mech3::launched_mech(&launched)) roster = launched.roster;
+    };
+    CountingPump pump;
+    pump.limit = 300;
+    pump.stop = [&] { return roster >= 0; };
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    return roster;
+  };
+  EXPECT(launched_roster(false) == mech3::mech_index("daishi"));
+  EXPECT(launched_roster(true) == 9);  // the Mad Cat the launch names
+  mech3::mod_worlds().clear(), mech3::mod_ia_worlds().clear();
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
 }
 
 // A mod's new world (docs/modding.md, M2): mods\mymap declares world=mymap
