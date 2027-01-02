@@ -210,6 +210,71 @@ public static class NativeGameSession
         return found;
     }
 
+    // Modes that read or check files without a window and then end. The launcher and the Mod Studio
+    // always give them first. The game program accepts them anywhere, but only the first argument
+    // counts here, so a mod or folder with such a name can't hide a real game.
+    private static readonly string[] ReadingModes =
+    [
+        "--export-mech-donor", "--inventory-mech-source", "--check-mech-source", "--check-stock-shares",
+        "--check-mod", "--content-report"
+    ];
+
+    /// <summary>
+    /// Whether one of these processes, all started from a game program, may be an open game. Short runs
+    /// that only read or check files, as the Mod Studio starts them, are not. A process that can't be
+    /// looked into counts as a game: refusing once too often is safer than changing packs under one.
+    /// </summary>
+    public static bool AnyIsGame(IEnumerable<Process> processes) =>
+        processes.Any(process => !IsReadingOnly(process) && !HasEnded(process));
+
+    private static bool IsReadingOnly(Process process)
+    {
+        try
+        {
+            // A reading mode always names a folder or option next. With an empty one the program opens
+            // the game.
+            return SplitCommandLine(CommandLineOf(process)) is { Length: > 2 } arguments
+                && ReadingModes.Contains(arguments[1]) && arguments[2].Length > 0;
+        }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasEnded(Process process)
+    {
+        try { return process.HasExited; }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException) { return false; }
+    }
+
+    /// <summary>
+    /// Asks Windows itself. The WMI service used above can take seconds, and pack changes check for
+    /// an open game several times, partly while the window waits.
+    /// </summary>
+    private static string CommandLineOf(Process process)
+    {
+        const int commandLineInformation = 60, longestCommandLine = 32767;
+        const int bufferSize = 64 + 2 * longestCommandLine;
+        const int queryLimitedInformation = 0x1000;
+        var handle = OpenProcess(queryLimitedInformation, false, process.Id);
+        if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var buffer = Marshal.AllocHGlobal(bufferSize);
+        try
+        {
+            var status = NtQueryInformationProcess(handle, commandLineInformation, buffer, bufferSize, out _);
+            if (status < 0) throw new Win32Exception("The command line can't be read.");
+            // A UNICODE_STRING: its length in bytes, then a pointer to text in the same buffer.
+            var characters = (ushort)Marshal.ReadInt16(buffer) / 2;
+            return Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer, IntPtr.Size), characters);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+            CloseHandle(handle);
+        }
+    }
+
     private static string? ArgumentValue(IReadOnlyList<string> arguments, string option)
     {
         // Match complete Windows arguments, not substrings of another path or flag value.
@@ -245,6 +310,16 @@ public static class NativeGameSession
         }
         finally { LocalFree(pointer); }
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(int access, bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr process, int informationClass,
+        IntPtr information, int informationLength, out int returnedLength);
 
     [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);

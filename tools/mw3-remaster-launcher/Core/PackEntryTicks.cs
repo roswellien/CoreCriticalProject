@@ -29,15 +29,19 @@ public sealed class PackEntryTicks
         // This is NativeGameRunner's standard profile. Legacy modular content profiles
         // use a different write directory and are not part of this pack-tick path.
         WriteDirectory = Path.GetFullPath(writeDirectory ?? NativeGameRunner.StandardWriteDirectory(dataRoot));
-        this.gameIsRunning = gameIsRunning ?? AnyGameRunning;
+        this.gameIsRunning = gameIsRunning ?? (() => AnyGameRunning(GamePrograms));
     }
 
-    private static bool AnyGameRunning()
+    private static readonly string[] GamePrograms =
+        ["entry_commandline", "Mech3", "MW3RemasterNative", "mw3", "mw3pm"];
+
+    /// <summary>Whether a program with one of these names is open as a game, not just reading files.</summary>
+    public static bool AnyGameRunning(IEnumerable<string> programNames)
     {
-        foreach (var name in new[] { "entry_commandline", "Mech3", "MW3RemasterNative", "mw3", "mw3pm" })
+        foreach (var name in programNames)
         {
             var processes = Process.GetProcessesByName(name);
-            try { if (processes.Length != 0) return true; }
+            try { if (NativeGameSession.AnyIsGame(processes)) return true; }
             finally { foreach (var process in processes) process.Dispose(); }
         }
         return false;

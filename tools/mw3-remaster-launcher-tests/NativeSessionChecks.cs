@@ -308,6 +308,8 @@ public static class NativeSessionChecks
             Assert(!running.Contains(reportProcess.Id), "running games: a content report was taken for a game");
             Assert(!NativeGameSession.RunningGames(Path.Combine(root, "other")).Contains(gameProcess.Id),
                 "running games: a game on another folder was found");
+            Assert(NativeGameSession.AnyIsGame([gameProcess]), "open game: the running game doesn't count");
+            await CheckReadingOnly();
             // Every launch is refused while it runs, before anything of the launch is made.
             var refused = false;
             try { new NativeGameRunner(AppContext.BaseDirectory, root).Launch(new LauncherSettings(), Array.Empty<string>()); }
@@ -327,6 +329,53 @@ public static class NativeSessionChecks
             Assert(!NativeGameSession.RunningGames(profiles).Contains(gameProcess.Id), "running games: an ended game was still found");
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    // The Mod Studio runs the game program to read a mech. That must not count as an open game.
+    private static async Task CheckReadingOnly()
+    {
+        // cmd keeps its command line and waits for its input, so it stands for the game program here.
+        // Its copy has a name of its own: a real game open beside the tests must not change the answer.
+        var folder = Directory.CreateTempSubdirectory("MW3-open-game-").FullName;
+        var program = Path.Combine(folder, "open-game-" + Guid.NewGuid().ToString("N") + ".exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), program);
+        try
+        {
+            await CheckCounted(program, false, "--export-mech-donor", "folder");
+            await CheckCounted(program, false, "--inventory-mech-source", "folder");
+            await CheckCounted(program, false, "--check-mech-source", "folder");
+            await CheckCounted(program, false, "--check-stock-shares", "folder");
+            await CheckCounted(program, false, "--check-mod", "folder");
+            await CheckCounted(program, false, "--content-report", "--install");
+            await CheckCounted(program, true, "--install", "folder");
+            await CheckCounted(program, true, "--mod", "--check-mod");
+            await CheckCounted(program, true, "--check-mod", "");
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    private static async Task CheckCounted(string program, bool isGame, params string[] arguments)
+    {
+        var start = new ProcessStartInfo(program)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
+        };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var shown = string.Join(" ", arguments);
+        try
+        {
+            Assert(NativeGameSession.AnyIsGame([process]) == isGame, "open game: wrong answer for " + shown);
+            // What pack changes ask before they start.
+            Assert(PackEntryTicks.AnyGameRunning([Path.GetFileNameWithoutExtension(program)]) == isGame,
+                "pack change: wrong answer for " + shown);
+        }
+        finally
+        {
+            process.StandardInput.Close();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        Assert(!NativeGameSession.AnyIsGame([process]), "open game: an ended process still counts: " + shown);
     }
 
     private static void AssertGateHeld(string root)
