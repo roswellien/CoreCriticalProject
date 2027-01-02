@@ -421,7 +421,6 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       draw.prepared_model = true;
       apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                              group_load_epoch_, textures_.at(texture).version);
-      draw.sampler |= 0x10000U;
       draw.push.mode[3] = 0; // Preserve prepared smooth-normal orientation.
       // Prepared textures are RGB565 and alpha belongs to the source material,
       // so take alpha from the staged diffuse, which already includes node opacity.

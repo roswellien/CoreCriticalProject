@@ -8658,6 +8658,7 @@ int main(int argc, char **argv) {
         check_campaign_fog_color();
         check_model_sky_eye();
         check_distance_fog(window, backend);
+        check_model_texture_filtering(window, backend);
         check_owned_rigid_capture(window, backend);
         check_strict_geometry(window, backend);
         check_gpu_screen_2d(window, backend);

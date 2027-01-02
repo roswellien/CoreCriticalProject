@@ -9087,6 +9087,10 @@ private:
       si.anisotropyEnable = VK_TRUE;
       si.maxAnisotropy = float(anisotropy());
       si.maxLod = VK_LOD_CLAMP_NONE;
+      // Half a step towards the next larger copy. Without it grass and roads at middle
+      // distance looked too soft; a whole step gives little more and may shimmer.
+      // The owner chose this from pictures of all three.
+      si.mipLodBias = -.5f;
       // AMD's rule: log2(render size / output size) - 1.
       if (for_fsr)
         si.mipLodBias = std::log2(float(world_scale_percent()) / 100.f) - 1.f;
