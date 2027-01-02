@@ -92,7 +92,9 @@ const ModCampaign* entered_campaign();
 // files refused, `why`), every pilot listed now saved and let go, the
 // pilots folder set to it and its pilots loaded; their campaign games are
 // ModCampaignGames on its list. campaign_leave goes back to the original's.
-bool campaign_enter(const ModCampaign& c, std::string* why);
+// `entry`: the entry played, whose folder holds the pilots: a copy of the campaign
+// has its own. "" the campaign's own entry (<mod>~<id>).
+bool campaign_enter(const ModCampaign& c, std::string* why, const std::string& entry = "");
 void campaign_leave();
 // The player's removal of every pilot of a campaign, on their choice only:
 // nothing happens unless `confirm` says yes, and only a folder with our

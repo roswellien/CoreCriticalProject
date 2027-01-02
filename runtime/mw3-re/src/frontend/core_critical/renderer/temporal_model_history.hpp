@@ -19,6 +19,9 @@ namespace mw34::temporal {
 // and prepared skin identity. Never keyed by draw order or raw pointer alone.
 struct ModelObjectKey {
   std::uint32_t view_role{};   // 0 = MainWorld, 1 = WorldZoom
+  // The recorded pose is model-to-camera, not model-to-world. The cockpit sits so close to the eye
+  // that world coordinates would round its motion by a visible part of a pixel.
+  bool camera_space{};
   std::uint32_t kind{};        // 1 = native GPU, 2 = prepared GPU, 3 = prepared cockpit
   std::uintptr_t node{};
   std::uint64_t node_life{};
@@ -36,7 +39,8 @@ struct ModelObjectKey {
   }
 
   bool operator==(const ModelObjectKey &other) const noexcept {
-    return view_role == other.view_role && kind == other.kind && node == other.node &&
+    return view_role == other.view_role && camera_space == other.camera_space &&
+           kind == other.kind && node == other.node &&
            node_life == other.node_life && node_serial == other.node_serial &&
            source_revision == other.source_revision && load_epoch == other.load_epoch &&
            geometry_key == other.geometry_key && geometry_hash == other.geometry_hash &&
@@ -46,6 +50,7 @@ struct ModelObjectKey {
 
   bool operator<(const ModelObjectKey &other) const noexcept {
     if (view_role != other.view_role) return view_role < other.view_role;
+    if (camera_space != other.camera_space) return camera_space < other.camera_space;
     if (kind != other.kind) return kind < other.kind;
     if (node != other.node) return node < other.node;
     if (node_life != other.node_life) return node_life < other.node_life;
@@ -62,7 +67,7 @@ struct ModelObjectKey {
 
 struct ModelPoseSnapshot {
   std::uint64_t frame{};
-  std::array<float, 12> world{}; // 3x4 dot-product rows (matching ModelInstance::sun_world)
+  std::array<float, 12> world{}; // 3x4 rows: ModelInstance::sun_world, or camera if camera_space
   std::vector<mw34::skinning::Bone> bones;
   bool ambiguous{};
 };
@@ -172,7 +177,7 @@ public:
       return nullptr;
     const ModelObjectKey *match = nullptr;
     for (const auto &[candidate, pose] : storage_->completed) {
-      if (candidate.view_role != key.view_role ||
+      if (candidate.view_role != key.view_role || candidate.camera_space != key.camera_space ||
           candidate.kind != key.kind ||
           candidate.geometry_key != key.geometry_key ||
           candidate.model_ptr != key.model_ptr ||

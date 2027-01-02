@@ -63,9 +63,11 @@ class RoundHost {
   RoundHost& operator=(RoundHost&&) = delete;
 
   // Starts loading a new round only on an explicit operator request when the
-  // transport hosts a two-slot dedicated session with exactly two admitted,
-  // distinct nonzero pilot IDs. Never retries automatically.
-  HostResult request_load(sdlfe::EnetTransport& transport, TimePoint now);
+  // transport hosts a dedicated session with at least two admitted, distinct
+  // nonzero pilot IDs. Never retries automatically.
+  // The round begins without the pilots named as left out, who do not count either.
+  HostResult request_load(sdlfe::EnetTransport& transport, TimePoint now,
+                          const std::vector<uint32_t>& left_out = {});
 
   // Server-thread post-service session and deadline check. Call after
   // EnetTransport::service() and before processing readiness or advancing
@@ -99,8 +101,8 @@ class RoundHost {
   // What the transport reports about a round's places (Match has the rules).
   HostResult pilot_departed(uint64_t generation, uint32_t pilot_id, TimePoint now);
   HostResult pilot_returned(uint64_t generation, uint32_t pilot_id, TimePoint now);
-  HostResult pilot_replaced(uint64_t generation, uint32_t departed_id, uint32_t new_id,
-                            TimePoint now);
+  HostResult pilot_left(uint64_t generation, uint32_t pilot_id);  // after its departure
+  HostResult pilot_joined(uint64_t generation, uint32_t pilot_id, TimePoint now);
 
   // Aborts a loading round back to lobby on server load failure for the
   // matching generation without automatic retry.

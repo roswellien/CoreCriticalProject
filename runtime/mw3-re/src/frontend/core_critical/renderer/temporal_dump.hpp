@@ -237,6 +237,12 @@ struct TemporalFrameDiagnostics {
   }
 };
 
+// Why a pixel has no trusted motion, by the codes in temporal_motion.comp.
+// Code 0 is real motion and not a fallback.
+inline constexpr std::array<const char *, 7> kFallbackReasonNames{
+    "real",       "unknown_owner",  "depth_mismatch", "object_history",
+    "projection", "no_camera_pair", "unusable_depth"};
+
 struct TemporalDumpViewRequest {
   std::uint64_t frame{};
   unsigned view_role{}; // 0 = main (owner 128), 1 = zoom (owner 255)
@@ -248,6 +254,10 @@ struct TemporalDumpViewRequest {
   const std::vector<std::uint8_t> *validity{};
   const std::vector<std::uint8_t> *owner_mask{};
   const TemporalFrameDiagnostics *frame_diagnostics{};
+  const std::vector<std::array<float, 2>> *fsr_motion{};
+  const std::vector<std::uint8_t> *fsr_reactive{};
+  const std::vector<std::uint8_t> *fallback_reason{};
+  bool reset_required{};
 };
 
 struct TemporalDumpStats {
@@ -262,6 +272,7 @@ struct TemporalDumpStats {
   unsigned invalid_history_pixels{};
   unsigned invalid_computation_pixels{};
   std::uint64_t owner_0{};
+  std::uint64_t owner_32{};
   std::uint64_t owner_64{};
   std::uint64_t owner_128{};
   std::uint64_t owner_192{};
@@ -270,6 +281,7 @@ struct TemporalDumpStats {
   double valid_percent{};
   double motion_mean{};
   double motion_max{};
+  std::array<std::uint64_t, kFallbackReasonNames.size()> fallback_pixels{};
 };
 
 namespace dump_detail {
@@ -389,6 +401,17 @@ inline std::array<std::uint8_t, 3> hsv_to_rgb(float hue_deg, float sat, float va
   return {to_u8(r + m), to_u8(g + m), to_u8(b + m)};
 }
 
+// Hue is the direction, brightness the length up to 16 pixels; black for none.
+inline std::array<std::uint8_t, 3> motion_to_rgb(const std::array<float, 2> &motion) {
+  const double length = std::hypot(double(motion[0]), double(motion[1]));
+  if (!std::isfinite(length) || length <= 0.0)
+    return {0u, 0u, 0u};
+  double hue = std::atan2(double(motion[1]), double(motion[0])) * 180.0 / 3.14159265358979323846;
+  if (hue < 0.0)
+    hue += 360.0;
+  return hsv_to_rgb(float(hue), 1.0f, float(std::clamp(length / 16.0, 0.0, 1.0)));
+}
+
 inline std::string json_hex_u64(std::uint64_t value) {
   char buf[32]{};
   std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(value));
@@ -453,6 +476,15 @@ inline std::string build_plane_json(const TemporalDumpViewRequest &req, const ch
   json += "  \"depth_convention\": \"reversed_near_over_z_near_1_inf_0\",\n";
   json += "  \"depth_scope\": \"shared_composited_full_extent\",\n";
   json += "  \"view_isolation\": \"" + json_escape(view_isolation) + "\",\n";
+  json += "  \"reset_required\": " + std::string(req.reset_required ? "true" : "false") + ",\n";
+  json += "  \"fallback_pixels\": {";
+  for (std::size_t reason = 1; reason < stats.fallback_pixels.size(); ++reason) {
+    if (reason > 1)
+      json += ", ";
+    json += "\"" + std::string(kFallbackReasonNames[reason]) + "\": " +
+            std::to_string(stats.fallback_pixels[reason]);
+  }
+  json += "},\n";
   if (motion_convention) {
     json += "  \"motion_convention\": \"" + json_escape(motion_convention) + "\",\n";
     json += "  \"motion_visual_clamp_px\": 16,\n";
@@ -483,6 +515,7 @@ inline std::string build_plane_json(const TemporalDumpViewRequest &req, const ch
   json += "    \"invalid_computation\": " + std::to_string(stats.invalid_computation_pixels) +
           ",\n";
   json += "    \"owner_bytes\": {\"0\": " + std::to_string(stats.owner_0) +
+          ", \"32\": " + std::to_string(stats.owner_32) +
           ", \"64\": " + std::to_string(stats.owner_64) +
           ", \"128\": " + std::to_string(stats.owner_128) +
           ", \"192\": " + std::to_string(stats.owner_192) +
@@ -561,7 +594,7 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
   static_assert(std::endian::native == std::endian::little,
                 "Temporal dump raw float output requires little-endian host");
   if (!req.pair || !req.pair->current || !req.depth || !req.motion || !req.validity ||
-      !req.owner_mask)
+      !req.owner_mask || !req.fsr_motion || !req.fsr_reactive || !req.fallback_reason)
     throw std::runtime_error("Temporal dump request is missing required buffers or snapshot");
   if (req.view_role > 1u)
     throw std::runtime_error("Temporal dump unsupported view role");
@@ -570,7 +603,9 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
 
   const std::size_t pixel_count = std::size_t(req.width) * req.height;
   if (req.depth->size() != pixel_count || req.motion->size() != pixel_count ||
-      req.validity->size() != pixel_count || req.owner_mask->size() != pixel_count)
+      req.validity->size() != pixel_count || req.owner_mask->size() != pixel_count ||
+      req.fsr_motion->size() != pixel_count || req.fsr_reactive->size() != pixel_count ||
+      req.fallback_reason->size() != pixel_count)
     throw std::runtime_error("Temporal dump buffer size mismatch");
 
   std::error_code dir_ec;
@@ -598,6 +633,10 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
   std::vector<std::uint8_t> validity_rgba(pixel_count * 4u, 0u);
   std::vector<std::uint8_t> motion_rgba(pixel_count * 4u, 0u);
   std::vector<std::uint8_t> depth_rgba(pixel_count * 4u, 0u);
+  std::vector<float> view_reactive(pixel_count, 0.0f);
+  std::vector<std::array<float, 2>> view_fsr_motion(pixel_count, {0.0f, 0.0f});
+  std::vector<std::uint8_t> reactive_rgba(pixel_count * 4u, 0u);
+  std::vector<std::uint8_t> fsr_motion_rgba(pixel_count * 4u, 0u);
 
   constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
   TemporalDumpStats stats{};
@@ -612,6 +651,9 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
     switch (owner) {
     case 0u:
       ++stats.owner_0;
+      break;
+    case 32u:
+      ++stats.owner_32;
       break;
     case 64u:
       ++stats.owner_64;
@@ -633,8 +675,28 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
     const bool is_this_static = req.view_role == 0u ? (owner == 128u) : (owner == 255u);
     const bool is_this_object = req.view_role == 0u ? (owner == 64u) : (owner == 192u);
     const bool is_other_view =
-        req.view_role == 0u ? (owner == 255u || owner == 192u) : (owner == 128u || owner == 64u);
+        req.view_role == 0u ? (owner == 255u || owner == 192u || owner == 32u)
+                            : (owner == 128u || owner == 64u);
     const bool owner_matches = is_this_static || is_this_object;
+    // Surfaces without trusted motion: 32 in the zoom view, 0 everywhere else.
+    const bool is_this_untrusted = req.view_role == 0u ? owner == 0u : owner == 32u;
+    reactive_rgba[rgba_idx + 3u] = 255u;
+    fsr_motion_rgba[rgba_idx + 3u] = 255u;
+    if (owner_matches || is_this_untrusted) {
+      const std::size_t reason = (*req.fallback_reason)[i];
+      if (reason >= stats.fallback_pixels.size())
+        throw std::runtime_error("Temporal dump found an unknown fallback reason");
+      ++stats.fallback_pixels[reason];
+      const std::uint8_t reactive = (*req.fsr_reactive)[i];
+      const auto resolved_motion = (*req.fsr_motion)[i];
+      view_reactive[i] = float(reactive) / 255.0f;
+      view_fsr_motion[i] = resolved_motion;
+      const auto motion_rgb = dump_detail::motion_to_rgb(resolved_motion);
+      for (unsigned channel = 0; channel < 3u; ++channel) {
+        reactive_rgba[rgba_idx + channel] = reactive;
+        fsr_motion_rgba[rgba_idx + channel] = motion_rgb[channel];
+      }
+    }
     const bool pixel_valid = history_valid && ((*req.validity)[i] != 0u) && owner_matches;
     if (owner_matches) {
       if (!history_valid) {
@@ -738,6 +800,26 @@ inline TemporalDumpStats write_temporal_view_dump(const std::string &directory_o
       output_dir / (stem + "depth.json"),
       dump_detail::build_plane_json(req, view_name, "depth", "R32_SFLOAT", "VK_FORMAT_R32_SFLOAT",
                                     "shared_composited_full_extent", nullptr, stats));
+
+  // Resolved upscaler inputs, fallbacks included (view-isolated by owner role)
+  dump_detail::write_rgba_png(output_dir / (stem + "reactive.png"), req.width, req.height,
+                              reactive_rgba);
+  dump_detail::write_binary_file(output_dir / (stem + "reactive.bin"), view_reactive.data(),
+                                 view_reactive.size() * sizeof(float));
+  dump_detail::write_text_file(
+      output_dir / (stem + "reactive.json"),
+      dump_detail::build_plane_json(req, view_name, "reactive", "R32_SFLOAT", "VK_FORMAT_R8_UNORM",
+                                    "owner_role_filtered", nullptr, stats));
+  dump_detail::write_rgba_png(output_dir / (stem + "fsr_motion.png"), req.width, req.height,
+                              fsr_motion_rgba);
+  dump_detail::write_binary_file(output_dir / (stem + "fsr_motion.bin"), view_fsr_motion.data(),
+                                 view_fsr_motion.size() * sizeof(std::array<float, 2>));
+  dump_detail::write_text_file(
+      output_dir / (stem + "fsr_motion.json"),
+      dump_detail::build_plane_json(
+          req, view_name, "fsr_motion", "RG32_SFLOAT", "VK_FORMAT_R32G32_SFLOAT",
+          "owner_role_filtered",
+          "prev_minus_curr_unjittered_internal_pixels_with_labelled_camera_fallback", stats));
 
   const auto &snap = *req.pair->current;
   if (req.frame_diagnostics) {

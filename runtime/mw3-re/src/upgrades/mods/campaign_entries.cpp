@@ -84,6 +84,32 @@ void mod_entries(const ModInfo& m, std::vector<CampaignEntry>& out, size_t text_
   }
 }
 
+// Which campaign file `entry` plays, found by walking base= from copy to original (#1365). A copy whose
+// original cannot be played gets an error: without one it would start the game's own campaign instead.
+void find_played_campaign(const std::vector<CampaignEntry>& all, CampaignEntry& entry) {
+  std::set<std::string> seen;
+  const CampaignEntry* at = &entry;
+  while (at->campaign.empty() && !at->base.empty()) {
+    seen.insert(at->id);
+    const CampaignEntry* original = find_entry(all, at->base);
+    if (!original || original->missing) {
+      entry.error = "the campaign it was copied from (" + at->base + ") is not there any more: import it again";
+      return;
+    }
+    if (seen.count(original->id)) {
+      entry.error = "the campaigns it was copied from are copies of each other (base=" + at->base + ")";
+      return;
+    }
+    at = original;
+  }
+  if (at->campaign.empty()) return;  // the game's own campaign
+  if (at != &entry && !at->error.empty()) {
+    entry.error = "the campaign it was copied from (" + at->id + ") cannot be played: " + at->error;
+    return;
+  }
+  entry.played_mod = at->mod, entry.played_campaign = at->campaign;
+}
+
 }  // namespace
 
 std::vector<CampaignEntry> official_entries() {
@@ -143,6 +169,10 @@ std::vector<CampaignEntry> campaign_entries(const std::string& write_dir) {
                                         : "its mod is not installed in the mods folder or pack library";
     out.push_back(e);
   }
+  // Worked out on a copy of the list, so that one entry's new error is not read as its copies' original's.
+  const std::vector<CampaignEntry> listed = out;
+  for (CampaignEntry& e : out)
+    if (!e.missing) find_played_campaign(listed, e);
   return out;
 }
 

@@ -37,6 +37,10 @@ struct RestartTo {
 // --open-training are destinations removed and replaced for each restart.
 std::vector<std::string> restart_args(const std::vector<std::string>& args, const RestartTo& to);
 
+// The same arguments for the log, without the addresses of servers (--net-lan, --join): players know
+// servers by their names, and send in their logs.
+std::vector<std::string> args_for_log(std::vector<std::string> args);
+
 // The run's request, and main's taking of it (false: none asked).
 void restart_ask(const RestartTo& to);
 bool restart_asked(RestartTo* to);

@@ -563,8 +563,14 @@ if(NOT EMSCRIPTEN)
   target_include_directories(mw3server_core SYSTEM PRIVATE third_party/tomlplusplus)
   target_link_libraries(mw3server_core PUBLIC mw3net)
 
-  option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
-  if(MW3_DEDICATED_WORLD_DEV)
+  # The server starts its rounds' programs with the means of Windows or of Linux.
+  set(_mw3_can_run_rounds OFF)
+  if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_mw3_can_run_rounds ON)
+  endif()
+  option(MW3_DEDICATED_ROUNDS "Build mw3server with rounds, and their tests"
+         ${_mw3_can_run_rounds})
+  if(MW3_DEDICATED_ROUNDS)
     add_library(mw3world_core STATIC
       src/server/control_queue.cpp
       src/server/round_rules.cpp
@@ -586,6 +592,16 @@ if(NOT EMSCRIPTEN)
       target_sources(mw3world PRIVATE tools/windows/utf8.manifest)
     endif()
     target_link_libraries(mw3world PRIVATE mw3world_core)
+
+    # Measures how long a step of the world takes with many mechs on this computer.
+    add_executable(mw3world_trial EXCLUDE_FROM_ALL tests/world_trial.cpp)
+    target_link_libraries(mw3world_trial PRIVATE mw3world_core)
+    if(WIN32)
+      target_link_libraries(mw3world_trial PRIVATE psapi)
+    endif()
+    if(MSVC)
+      target_compile_options(mw3world_trial PRIVATE /EHsc)
+    endif()
     if(MSVC)
       target_compile_options(mw3world PRIVATE /EHsc)
     endif()
@@ -611,10 +627,10 @@ if(NOT EMSCRIPTEN)
     target_sources(mw3server PRIVATE tools/windows/utf8.manifest)
   endif()
   target_link_libraries(mw3server PRIVATE mw3net mw3server_core)
-  if(MW3_DEDICATED_WORLD_DEV)
-    target_sources(mw3server PRIVATE src/server/world_check.cpp)
+  if(MW3_DEDICATED_ROUNDS)
+    target_sources(mw3server PRIVATE src/server/round_supervisor.cpp)
     target_link_libraries(mw3server PRIVATE mw3world_supervisor)
-    target_compile_definitions(mw3server PRIVATE MW3_DEDICATED_WORLD_DEV=1)
+    target_compile_definitions(mw3server PRIVATE MW3_DEDICATED_ROUNDS=1)
     add_dependencies(mw3server mw3world)
     if(MSVC)
       target_compile_options(mw3server PRIVATE /EHsc)
@@ -1000,6 +1016,8 @@ add_executable(mw3tests
   tests/physics_firing_range.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
+  tests/test_shadow_plan.cpp
+  tests/test_texture_rgba.cpp
   tests/test_fixed_clock.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
@@ -1092,6 +1110,20 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
+# A test that ends the program early must not count as a pass. CTest ignores the exit code once it matches
+# output, so the exit code and the message are two tests of one program.
+add_executable(mw3early_exit_checks tests/main.cpp tests/test_early_exit.cpp)
+target_link_libraries(mw3early_exit_checks PRIVATE mw3core rekit_test_build)
+target_include_directories(mw3early_exit_checks PRIVATE tests extern/re-kit/tests)
+target_compile_definitions(mw3early_exit_checks PRIVATE MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}")
+add_test(NAME mw3early_exit_code COMMAND mw3early_exit_checks)
+set_tests_properties(mw3early_exit_code PROPERTIES WILL_FAIL TRUE)
+add_test(NAME mw3early_exit_message COMMAND mw3early_exit_checks)
+set_tests_properties(mw3early_exit_message PROPERTIES
+  PASS_REGULAR_EXPRESSION "FAILED early_exit_is_reported_as_a_failure ended the test program")
+# A test filter meant for mw3tests, inherited from the shell, would leave the aborting test out.
+set_tests_properties(mw3early_exit_code mw3early_exit_message PROPERTIES TIMEOUT 15
+  ENVIRONMENT "MW3_TEST=early_exit_is_reported_as_a_failure;MW3_SKIP=")
 if(NOT EMSCRIPTEN)
   target_sources(mw3tests PRIVATE
     tests/test_net_enet.cpp
@@ -1111,13 +1143,14 @@ if(NOT EMSCRIPTEN)
     tests/test_pose_correction.cpp
     tests/test_dedicated_round_game.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
-  if(MW3_DEDICATED_WORLD_DEV)
+  if(MW3_DEDICATED_ROUNDS)
     target_sources(mw3tests PRIVATE
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
       tests/test_dedicated_fight.cpp
       tests/test_dedicated_loadout.cpp
       tests/test_dedicated_mechs.cpp
+      tests/test_many_mechs.cpp
       tests/test_new_pilots.cpp
       tests/test_dedicated_scoring.cpp
       tests/stepped_world.cpp
@@ -1430,9 +1463,6 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3rmlui mw3text mw3sdl mw3core SDL3::SDL3)
-    if(MW3_DEDICATED_WORLD_DEV)  # only then does the client offer to load a server's rounds
-      target_compile_definitions(mw3 PRIVATE MW3_DEDICATED_WORLD_DEV=1)
-    endif()
     add_test(NAME mw3_lens_flare_cli
              COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")

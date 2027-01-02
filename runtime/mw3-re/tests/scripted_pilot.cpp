@@ -1,5 +1,7 @@
 #include "scripted_pilot.h"
 
+#include <set>
+
 #include "mech3/dedicated_damage.h"
 #include "mech3/dedicated_mech.h"
 #include "mech3/mech.h"
@@ -8,6 +10,7 @@
 #include "mech3/mech_net.h"
 #include "mech3/mech_parts.h"
 #include "mech3/mission_launch.h"
+#include "mech3/weapon.h"
 
 namespace {
 std::function<bool(int)> g_is_held;
@@ -96,6 +99,31 @@ bool ScriptedPilot::read_other_mech(uint32_t pilot_id, znet::DedicatedMechState*
   *out = mech3::read_dedicated_state(*mech);
   mech3::read_dedicated_damage(*mech, out);
   return mech3::net_calls().position(*mech, out->position.data());
+}
+
+int ScriptedPilot::count_shots_locked_on(uint32_t shooter_id, uint32_t target_id) const {
+  const mech3::Mech* shooter = mech3::net_mech(shooter_id);
+  const mech3::Mech* target = mech3::net_mech(target_id);
+  if (shooter == nullptr || target == nullptr) return 0;
+  const auto& weapons = *static_cast<const mech3::WeaponManager*>(shooter->ammo);
+  std::set<const zwep::Projectile*> locked;  // weapons of one kind share a list
+  for (uint32_t slot = 0; slot < weapons.count; ++slot) {
+    const zwep::Projectile* shot = weapons.weapons[slot]->def->active;
+    for (; shot != nullptr; shot = shot->next) {
+      const bool is_locked = shot->target_at != nullptr && shot->lock_entity == target;
+      if (is_locked && shot->owner == shooter->node) locked.insert(shot);
+    }
+  }
+  return static_cast<int>(locked.size());
+}
+
+int ScriptedPilot::count_shots() {
+  int count = 0;
+  for (const zwep::WeaponDef& def : zwep::state().defs) {
+    if (def.flags & zwep::kBeam) continue;
+    for (const zwep::Projectile* shot = def.active; shot != nullptr; shot = shot->next) ++count;
+  }
+  return count;
 }
 
 znet::DedicatedCockpitState ScriptedPilot::read_cockpit() const {

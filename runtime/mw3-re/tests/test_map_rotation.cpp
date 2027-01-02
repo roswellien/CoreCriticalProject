@@ -101,6 +101,67 @@ TEST(map_rotation_at_random_copes_with_one_map_in_most_places) {
   }
 }
 
+TEST(map_rotation_leaves_out_maps_that_are_too_small) {
+  // For 2, 8 and 16 players.
+  std::map<int, const DedicatedMap*> by_players;
+  for (const DedicatedMap& map : mech3::kDedicatedMaps) {
+    by_players[mech3::map_size_of(map.km2).recommended_players] = &map;
+  }
+  EXPECT(by_players.size() >= 2);
+  const DedicatedMap* const smallest = by_players.begin()->second;
+  const DedicatedMap* const largest = by_players.rbegin()->second;
+  const int most_players = by_players.rbegin()->first;
+
+  RotationSettings settings;
+  settings.maps = {smallest, largest, smallest};
+  MapRotation rotation(settings, 1);
+  rotation.fit_to(static_cast<size_t>(most_players));
+  for (int round = 0; round < 3; ++round) EXPECT(play(&rotation) == largest->map.id);
+  // The operator may choose any map.
+  rotation.choose_next(*smallest);
+  EXPECT(play(&rotation) == smallest->map.id && play(&rotation) == largest->map.id);
+  // More players than any map is meant for: the largest ones.
+  rotation.fit_to(1000);
+  EXPECT(play(&rotation) == largest->map.id && play(&rotation) == largest->map.id);
+  // Most have left again. Now all are played, each as often as it is in the list.
+  rotation.fit_to(2);
+  int times_smallest = 0;
+  for (int round = 0; round < 6; ++round) times_smallest += play(&rotation) == smallest->map.id;
+  EXPECT(times_smallest >= 3);
+
+  // The large one is broken: then the others are played, and only when they fail as well
+  // the server gives up. After a round that worked it tries the large one again.
+  MapRotation broken(settings, 1);
+  broken.fit_to(static_cast<size_t>(most_players));
+  broken.note_failure(*largest);
+  EXPECT(&broken.next() == smallest);
+  broken.note_failure(broken.next());
+  EXPECT(!broken.has_given_up());
+  broken.note_failure(broken.next());
+  EXPECT(broken.has_given_up());
+  broken.forget_failures();
+  broken.note_failure(*largest);
+  EXPECT(play(&broken) == smallest->map.id && play(&broken) == largest->map.id);
+
+  // With chance as well, and with every map there is.
+  MapRotation random(all_maps(true), 7);
+  random.fit_to(static_cast<size_t>(most_players));
+  for (int round = 0; round < 40; ++round) {
+    const DedicatedMap& map = random.next();
+    EXPECT(mech3::map_size_of(map.km2).recommended_players >= most_players);
+    random.note_played(map);
+  }
+}
+
+TEST(map_rotation_warns_of_maps_for_fewer_players) {
+  EXPECT(mw3server::crowded_maps_warning(all_maps(false), 2).empty());
+  const std::string warning =
+      mw3server::crowded_maps_warning(settings_of({"c1mp1", "c1mp1"}), 1000);
+  const size_t first = warning.find("c1mp1");
+  EXPECT(first != std::string::npos && warning.find("c1mp1", first + 1) == std::string::npos);
+  EXPECT(warning.find("1000") != std::string::npos);
+}
+
 TEST(map_rotation_gives_up_only_when_every_map_has_failed) {
   MapRotation rotation(settings_of({"c1mp1", "c1mp2", "c2mp1", "c2mp2"}), 1);
   for (int i = 0; i < 3; ++i) rotation.note_failure(rotation.next());

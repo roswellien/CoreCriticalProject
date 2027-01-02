@@ -208,6 +208,13 @@ class PrecompiledUpdateTests(unittest.TestCase):
                     self.root / 'private.pem', 'fixture',
                     minimum_launcher_version='1.0.73', stage_plan_tool=self.verifier)
 
+        missing_fsr_rt, _ = self._make_schema2_runtime(
+            're-no-fsr', capabilities={'fsr-upscaling': [1]})
+        with self.assertRaisesRegex(ValueError, 'FidelityFX files'):
+            package(missing_fsr_rt, self.preparer, self.game, self.root / 'out-nofsr', '1.2.3', 1,
+                    self.root / 'private.pem', 'fixture',
+                    minimum_launcher_version='1.0.73', stage_plan_tool=self.verifier)
+
         dup_json_rt, _ = self._make_schema2_runtime('re-dup-json')
         (dup_json_rt / 'runtime.json').write_text('{"schema_version":2,"schema_version":2}', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'Duplicate JSON'):

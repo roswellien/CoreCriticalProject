@@ -79,11 +79,13 @@ bool is_destroyed(const RoundWorld& world, size_t place) {
   return world.state().mechs[place].destroyed_by != znet::kNoPlace;
 }
 
+using Controls = std::array<znet::DedicatedControls, znet::kDedicatedPlaces>;
+
 // As the world's own process does it after each step.
 bool step_by_the_rules(RoundWorld* world, RoundRules* rules,
-                       const std::array<znet::DedicatedControls, 2>& controls = {}) {
+                       const Controls& controls = {}) {
   world->step(controls);
-  std::array<RoundRules::MechFate, 2> fates;
+  std::array<RoundRules::MechFate, znet::kDedicatedPlaces> fates;
   for (size_t i = 0; i < fates.size(); ++i) {
     fates[i] = {world->state().mechs[i].destroyed_by, world->is_wreck_at_rest(i)};
   }
@@ -115,7 +117,7 @@ TEST(new_pilot_mechs_are_the_chosen_ones_or_the_replacement) {
   // Two different mechs of the pilots' own, which walk, fire and can be destroyed.
   if (!load_world(&world, "new_pilots_choice", wishes)) return;
   EXPECT(has_mech_of(world, 0, kThor) && has_mech_of(world, 1, kBushwacker));
-  std::array<znet::DedicatedControls, 2> controls;
+  Controls controls;
   for (size_t i = 0; i < 2; ++i) {
     EXPECT(world.pilots()[i].is_own_choice);
     EXPECT(world.pilots()[i].loadout == *wishes.choices[i]);

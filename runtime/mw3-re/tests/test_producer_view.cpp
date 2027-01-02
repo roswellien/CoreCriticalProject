@@ -61,7 +61,8 @@ bool same_record(const ProducerView& a, const ProducerView& b) {
       a.mission_epoch == b.mission_epoch && a.mission.world_index == b.mission.world_index &&
       a.mission.number == b.mission.number &&
       std::memcmp(&a.projection, &b.projection, sizeof(a.projection)) == 0 &&
-      std::memcmp(a.camera, b.camera, sizeof(a.camera)) == 0 && bits(a.clip_near, b.clip_near) &&
+      std::memcmp(a.camera, b.camera, sizeof(a.camera)) == 0 &&
+      std::memcmp(a.wrap_offset, b.wrap_offset, sizeof(a.wrap_offset)) == 0 && bits(a.clip_near, b.clip_near) &&
       a.canvas_available == b.canvas_available && a.camera_rect_available == b.camera_rect_available &&
       a.canvas.x == b.canvas.x && a.canvas.y == b.canvas.y &&
       a.canvas.width == b.canvas.width && a.canvas.height == b.canvas.height &&
@@ -474,6 +475,8 @@ TEST(b5_view_canvas_camera) {
           "CANVAS_CAMERA_DISTINCT");
   c.check(std::memcmp(expected.camera, zmth::view().camera.m, sizeof(expected.camera)) == 0 &&
           (bits(expected.camera[9], 100) && bits(expected.camera[11], -200)), "ALREADY_ADJUSTED_CAMERA");
+  c.check(bits(expected.wrap_offset[0], 100) && bits(expected.wrap_offset[1], 0) &&
+          bits(expected.wrap_offset[2], -200), "WRAP_OFFSET");
   camera.update(); zvid::set_producer_camera_rect(0, 0, 4, 4);
   zvid::set_producer_canvas_rect(0, 0, 3, 3);
   zvid::set_render3d(&f.sink); zvid::flush_transparent();

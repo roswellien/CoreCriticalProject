@@ -868,6 +868,14 @@ Ours, `upgrades/mods/campaign_entries`: the model and its storage.
   (a copy over what it was saved from), what those `needs=`, then its ticks;
   the first part is locked. `entry_missing_mods`: a tick or a base that is
   gone or unusable; such an entry does not start.
+- **Which campaign a copy plays** (`played_mod`, `played_campaign`; issue
+  1365): a copy without a `campaign=` of its own plays the campaign it was
+  copied from, found along `base=` through any copies between. Its pilots and
+  saves stay in the copy's own folder. A copy of the game's own campaign
+  plays that. A copy whose campaign is gone or does not read is listed with
+  the reason and does not start. Pilots made in such a copy before this fix
+  flew the original missions; their saves do not fit the copied campaign, so
+  start a new pilot there.
 - **`--entry ID`**: the run mounts that entry's mods in place of mw3.cfg's
   and keeps its pilots and its saved loadouts in the entry from the start.
   One that is not there, cannot be played or misses a mod is said in the log

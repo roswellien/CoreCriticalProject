@@ -49,6 +49,7 @@ namespace MW3RemasterLauncher
         private bool _nativeSessionActive;
         private bool _assetInstallActive;
         private bool _launchPreparing;
+        private bool _originalGameActive; // started with D7VK
 
         private void SetLaunchPreparing(bool preparing)
         {
@@ -98,7 +99,11 @@ namespace MW3RemasterLauncher
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
             InitializePackFolderPrompts();
             PhotoGallery.Connect(_dataRoot, ReadPhotoKeys, _photoActions);
+            Servers.Connect(_dataRoot, JoinServer);
             BuildPackManagers();
+            // The game version is read in the background, and the summary names FSR only once it
+            // is known to have it.
+            DisplayGraphics.RuntimeSupportChanged += (_, _) => UpdateSummaryDisplay();
             CmbPackGame.ItemsSource = GameCatalog.Games;
             CmbPackGame.SelectedValue = GameCatalog.Mw3;
             Closed += (_, _) => _packMgr.SuspendContentReport("The launcher was closed.");
@@ -168,8 +173,7 @@ namespace MW3RemasterLauncher
                 TxtStatusReady.Text = "GAME STATUS: READY";
                 TxtStatusReady.Foreground = (System.Windows.Media.Brush)FindResource("BrushAmber");
                 BorderGameMissingAlert.Visibility = Visibility.Collapsed;
-                BtnLaunchGame.Content = _settingsMgr.Current.EngineMode == "d7vk"
-                    ? "\u25B6  LAUNCH ORIGINAL (D7VK)" : PlayCaption();
+                BtnLaunchGame.Content = LaunchCaption();
                 BtnLaunchGame.IsEnabled = true;
                 try
                 {
@@ -343,6 +347,18 @@ namespace MW3RemasterLauncher
             if (combo.Items.Count > defaultIndex) combo.SelectedIndex = defaultIndex;
         }
 
+        /// <summary>The home page's anti-aliasing and filtering line. FSR replaces the saved
+        /// anti-aliasing, but only on a game version that has it (#869).</summary>
+        public static string ImageQualitySummary(LauncherSettings settings, bool supportsFsr)
+        {
+            var upscaling = GraphicsPreferences.SavedUpscaling(settings);
+            var fsrActive = upscaling.Upscaler == "fsr" && supportsFsr;
+            var antiAliasing = fsrActive
+                ? GraphicsPreferences.FsrDisplayName(upscaling.Mode)
+                : settings.AntiAliasing.ToUpperInvariant() + " AA";
+            return $"{antiAliasing}, {settings.AnisotropicFiltering}x AF";
+        }
+
         private void UpdateSummaryDisplay()
         {
             var s = _settingsMgr.Current;
@@ -387,7 +403,7 @@ namespace MW3RemasterLauncher
                     _ => "Fullscreen Windowed"
                 };
                 TxtSummaryResolution.Text = $"{s.Width}x{s.Height} ({modeLabel})";
-                TxtSummaryAA.Text = $"{s.AntiAliasing.ToUpperInvariant()} AA, {s.AnisotropicFiltering}x AF";
+                TxtSummaryAA.Text = ImageQualitySummary(s, DisplayGraphics.SupportsFsrUpscaling);
                 TxtSummaryDrawDist.Text = $"{s.DrawDistance}m scenery distance";
 
                 var activeCount = _packMgr.Packs.Count(_packMgr.IsPackActive);
@@ -456,11 +472,12 @@ namespace MW3RemasterLauncher
 
         private void Tab_Checked(object sender, RoutedEventArgs e)
         {
-            if (ViewPlay == null || ViewMods == null || ViewPhotoReplay == null || ViewSettings == null) return;
+            if (ViewPlay == null || ViewMods == null || ViewPhotoReplay == null || ViewServers == null || ViewSettings == null) return;
 
             ViewPlay.Visibility = TabPlay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewMods.Visibility = TabMods.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewPhotoReplay.Visibility = TabPhotoReplay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewServers.Visibility = TabServers.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewSettings.Visibility = TabSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             if (TabMods.IsChecked == true && _packMgr != null) _ = _packMgr.RefreshContentReportAsync();
         }
@@ -1050,6 +1067,7 @@ namespace MW3RemasterLauncher
                         settingsSnapshot, packsSnapshot, _d7vkRunner.LastLogPath, runtimeVersion);
                     _lastReportSession = sessionContext;
                     process.EnableRaisingEvents = true;
+                    _originalGameActive = true;
                     _ = ObserveD7VkCompletionAsync(process, sessionContext);
                 }
                 catch (Exception error)
@@ -1069,14 +1087,38 @@ namespace MW3RemasterLauncher
                 BtnBrowseGamePath_Click(sender, e);
                 return;
             }
+            await LaunchNativeAsync(sender, e);
+        }
 
+        /// <summary>Starts the game for a server. Returns why not, or null if it does.</summary>
+        private string? JoinServer(System.Net.IPEndPoint server)
+        {
+            if (_nativeSessionActive || _launchPreparing || _originalGameActive) return "The game is already running. Close it first.";
+            if (_assetInstallActive) return "Packs are being installed. Try again when that is done.";
+            if (!string.IsNullOrWhiteSpace(_settingsMgr.Current.ModularContentProfile))
+                return "Servers need the standard game. Switch off the content profile first.";
+            if (!GameValidator.Validate(_settingsMgr.Current.GamePath).IsValid)
+                return "MechWarrior 3 was not found. Choose its folder first.";
+            // Such as if a part of the setup is missing.
+            if (!BtnLaunchGame.IsEnabled) return "The game cannot start at the moment. The dashboard says why.";
+            // The dashboard shows how far the start is.
+            TabPlay.IsChecked = true;
+            _ = LaunchNativeAsync(this, new RoutedEventArgs(), ServersPanel.JoinArguments(server));
+            return null;
+        }
+
+        private async Task LaunchNativeAsync(object sender, RoutedEventArgs e,
+            IReadOnlyList<string>? joinArguments = null)
+        {
             // NativeGameRunner.Launch refuses a launch while a game on these profiles is still
             // running (GameAlreadyRunningException, caught below), so PLAY needs no check of its own.
             try
             {
                 SettingControl_Changed(sender, e);
-                settings = System.Text.Json.JsonSerializer.Deserialize<LauncherSettings>(
+                var settings = System.Text.Json.JsonSerializer.Deserialize<LauncherSettings>(
                     System.Text.Json.JsonSerializer.Serialize(_settingsMgr.Current))!;
+                // A server needs the native game, whatever PLAY starts.
+                if (joinArguments != null) settings.EngineMode = "remaster";
                 var nativeSettingsSnapshot = SnapshotCrashReportSettings(settings);
                 var nativePacksSnapshot = SnapshotCrashReportPacks(_packMgr.Packs);
                 var activeDirectories = _packMgr.GetActivePackDirectories();
@@ -1112,9 +1154,11 @@ namespace MW3RemasterLauncher
                                 SetLaunchPreparing(false);
                                 BtnLaunchGame.Content = "\u25CF  GAME RUNNING...";
                                 TxtStatusReady.Text = "GAME STATUS: MW3-RE RUNNING";
-                                TxtStartupProgress.Text = "The game is on screen.";
+                                TxtStartupProgress.Text = joinArguments == null
+                                    ? "The game is on screen."
+                                    : "The game is on screen. Choose your pilot, then select the server and press JOIN.";
                             }));
-                    }));
+                    }, joinArguments));
                 var sessionContext = new CrashReportSessionContext(
                     nativeSettingsSnapshot, nativePacksSnapshot, _nativeGameRunner.LastLogPath,
                     _nativeGameRunner.LastRuntimeVersion ?? "unknown");
@@ -1174,6 +1218,9 @@ namespace MW3RemasterLauncher
             finally { process.Dispose(); }
         }
 
+        private string LaunchCaption() => _settingsMgr.Current.EngineMode == "d7vk"
+            ? "\u25B6  LAUNCH ORIGINAL (D7VK)" : PlayCaption();
+
         private void ResetNativeLaunchControls()
         {
             _nativeSessionActive = false;
@@ -1181,7 +1228,7 @@ namespace MW3RemasterLauncher
             BtnLaunchGame.IsEnabled = true;
             BtnInstallPack.IsEnabled = true;
             ListPacks.IsEnabled = true;
-            BtnLaunchGame.Content = PlayCaption();
+            BtnLaunchGame.Content = LaunchCaption();
         }
 
         private async Task ObserveD7VkCompletionAsync(Process process, CrashReportSessionContext context)
@@ -1189,6 +1236,7 @@ namespace MW3RemasterLauncher
             try
             {
                 var exit = await GameRunner.WaitForCompletionAsync(process);
+                _originalGameActive = false;
                 RecordSessionExit(context, exit);
                 BtnLaunchGame.IsEnabled = true;
                 BtnLaunchGame.Content = "▶  LAUNCH ORIGINAL (D7VK)";
@@ -1199,6 +1247,7 @@ namespace MW3RemasterLauncher
             }
             catch (Exception error)
             {
+                _originalGameActive = false;
                 BtnLaunchGame.IsEnabled = true;
                 BtnLaunchGame.Content = "▶  LAUNCH ORIGINAL (D7VK)";
                 TxtStatusReady.Text = "⚠ COULD NOT READ GAME EXIT STATUS";
@@ -1370,6 +1419,10 @@ namespace MW3RemasterLauncher
                 NightVisibility = settings.NightVisibility,
                 DynamicLighting = settings.DynamicLighting,
                 DaytimeLighting = settings.DaytimeLighting,
+                Upscaler = settings.Upscaler,
+                UpscaleMode = settings.UpscaleMode,
+                UpscaleSharpness = settings.UpscaleSharpness,
+                FsrVersion = settings.FsrVersion,
                 RenderThread = settings.RenderThread,
                 Vsync = settings.Vsync,
                 UpscaledCutscenes = settings.UpscaledCutscenes,

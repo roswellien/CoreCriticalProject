@@ -31,7 +31,7 @@ inline MissionIdentity make_mission_identity(int32_t game_type,
 // Layout version of ProducerView. A consumer that sees any other value must treat the
 // record as foreign provenance, not guess at its fields. Bump it whenever a field is
 // added, removed or reinterpreted.
-constexpr uint32_t kProducerViewRecordVersion = 1;
+constexpr uint32_t kProducerViewRecordVersion = 2;
 
 // Which producer call emitted a draw. Original is also the value for "no typed view":
 // untyped, nested and flush-time draws keep today's baseline behaviour.
@@ -118,6 +118,10 @@ struct ProducerView {
   // wrap-adjusted by the producer, so a consumer must not translate it again.
   ProducerProjection projection{};
   float camera[12] = {};
+  // How far that adjustment moved the camera, in world units (zero for the map itself).
+  // Beyond its edge the game repeats map blocks: it leaves a block where it is and moves the
+  // camera the other way. A block's real place is therefore its world position minus this.
+  float wrap_offset[3] = {};
   // The original near clip plane, kept apart from projection.near_z because the model
   // path consumes it separately (ModelDrawContext::clip_near).
   float clip_near = 0;
@@ -176,6 +180,7 @@ inline bool same_producer_view_bits(const ProducerView& a, const ProducerView& b
 #undef PRODUCER_PROJECTION_EQUAL
   if (a.fog.on != b.fog.on || a.fog.linear != b.fog.linear) return false;
   for (unsigned i = 0; i < 12; ++i) if (!bits(a.camera[i], b.camera[i])) return false;
+  for (unsigned i = 0; i < 3; ++i) if (!bits(a.wrap_offset[i], b.wrap_offset[i])) return false;
   for (unsigned i = 0; i < 3; ++i) if (!bits(a.fog.color[i], b.fog.color[i])) return false;
 #define PRODUCER_FOG_EQUAL(field) if (!bits(a.fog.field, b.fog.field)) return false
   PRODUCER_FOG_EQUAL(near_range); PRODUCER_FOG_EQUAL(near_sq);

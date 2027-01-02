@@ -168,13 +168,19 @@ bool update_ams(Mech& m) {
   // (World::arena_side_a_team). Projectiles carry one bit, hostile to side A
   // or not, which with two sides tells each AMS which shots are its enemy's.
   const bool arena_viewpoint = !p && g_world.arena_side_a_team != 0;
-  if (!p && !arena_viewpoint) return false;
+  const bool asks_shooters = g_world.is_enemy_shot != nullptr;
+  if (!p && !arena_viewpoint && !asks_shooters) return false;
   if (!(m.equipment[0] > 0) || !m.ams || !m.ams->on) return false;
   const uint32_t viewpoint_enemies = p ? p->enemies : g_world.arena_side_a_enemies;
   const Vec3 c = skis_calls().position ? *skis_calls().position(m)
                  : m.transform           ? Vec3{m.transform[9], m.transform[10], m.transform[11]}
                                          : Vec3{0, 0, 0};
   const zwep::Vec3f3 at{c.x, m.height + c.y, c.z};
+  if (asks_shooters) {
+    if (!m.ams->find_enemy_shot(m, at, g_world.is_enemy_shot)) return false;
+    m.ams->fire(m.equipment[0]);
+    return true;
+  }
   const int32_t side = (viewpoint_enemies & m.team) ? 0 : 1;  // vt+0x24's vt+0x28's +0xc0
   if (!m.ams->find(side, &at)) return false;
   m.ams->fire(m.equipment[0]);

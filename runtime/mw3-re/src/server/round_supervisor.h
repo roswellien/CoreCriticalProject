@@ -32,13 +32,16 @@ enum class CommandPollResult : uint8_t {
   kUnload,
   kShowMaps,
   kNextMap,  // with argument()
+  kShowPlayers,
+  kKick,  // with argument()
   kInvalid,
   kEof,
 };
 
 // Nonblocking line reader for a redirected stdin pipe. Accepts only exact
-// "load", "unload", "maps" and "map ID" lines (LF or CRLF), caps work per tick, discards oversized
-// lines without unbounded allocation, and reports EOF without stalling ENet.
+// "load", "unload", "maps", "map ID", "players" and "kick PILOT" lines (LF or CRLF), caps work per
+// tick, discards oversized lines without unbounded allocation, and reports EOF without stalling
+// ENet.
 class PipeCommandReader {
  public:
   static constexpr size_t kMaxLineBytes = 64;
@@ -50,7 +53,8 @@ class PipeCommandReader {
   PipeCommandReader(const PipeCommandReader&) = delete;
   PipeCommandReader& operator=(const PipeCommandReader&) = delete;
 
-  // Verifies that stdin is a redirected pipe and prepares nonblocking reads.
+  // Prepares nonblocking reads if stdin is a redirected pipe. Without one, as for a
+  // system service, no commands ever come, and that is no error.
   bool init(std::string* error);
 
   // Resets the per-tick byte budget before polling commands for this tick.
@@ -82,19 +86,17 @@ class PipeCommandReader {
   bool initialized_ = false;
 };
 
-// Coordinates one long-lived RoundHost and WorldProcess for dev-only
-// --world-check supervision inside mw3server's real ENet service loop.
-class WorldCheckSupervisor {
+// Coordinates one long-lived RoundHost and WorldProcess inside mw3server's ENet
+// service loop.
+class RoundSupervisor {
  public:
-  WorldCheckSupervisor(const WorldCheckSupervisor&) = delete;
-  WorldCheckSupervisor& operator=(const WorldCheckSupervisor&) = delete;
+  RoundSupervisor(const RoundSupervisor&) = delete;
+  RoundSupervisor& operator=(const RoundSupervisor&) = delete;
 
-  // Validates the private operator data root (via inspect_stock_content) and
-  // redirected pipe stdin before the server binds its UDP socket.
-  // The settings' rules, start and load limits hold for all its rounds.
-  static std::unique_ptr<WorldCheckSupervisor> create(const std::string& root_dir,
-                                                      const ServerSettings& settings,
-                                                      std::string* error);
+  // Validates the game's files (via inspect_stock_content) before the server binds
+  // its UDP socket. The settings' rules, start and load limits hold for all its rounds.
+  static std::unique_ptr<RoundSupervisor> create(const ServerSettings& settings,
+                                                 std::string* error);
 
   // Runs one nonblocking supervision tick after EnetTransport::service():
   // checks the session, follows pilots that go and come, polls the child, takes
@@ -110,7 +112,7 @@ class WorldCheckSupervisor {
   void shutdown(sdlfe::EnetTransport& transport);
 
  private:
-  explicit WorldCheckSupervisor(const ServerSettings& settings);
+  explicit RoundSupervisor(const ServerSettings& settings);
 
   // One tick's steps, in order.
   void take_load_progress(sdlfe::EnetTransport& transport);
@@ -124,6 +126,9 @@ class WorldCheckSupervisor {
   void pass_controls_to_world(sdlfe::EnetTransport& transport);
   void send_world_state(sdlfe::EnetTransport& transport);
   void finish_round_at_limit(sdlfe::EnetTransport& transport, std::ostream& out);
+  // A round that everybody has left goes on, because anybody may come. But those who wait
+  // for the next round, and could not come into this one, would wait for nothing.
+  void end_deserted_round(sdlfe::EnetTransport& transport, std::ostream& out);
   void run_lobby(sdlfe::EnetTransport& transport, std::ostream& out);
   bool handle_commands(sdlfe::EnetTransport& transport, std::ostream& out);
 
@@ -131,11 +136,12 @@ class WorldCheckSupervisor {
   bool is_world_stepping() const;
   // A place's pilot has gone or come back: its mech stops, and its controls are
   // counted anew.
-  void restart_place(uint32_t pilot_id);
-  void give_place_to(uint32_t previous_pilot_id, uint32_t pilot_id,
-                     const znet::DedicatedLoadoutChoice& choice);
-  // Tells a ready world of the places' new pilots that it does not know yet.
-  void pass_new_pilots_to_world();
+  void restart_place(uint8_t place, uint32_t pilot_id);
+  // The place belongs to this new pilot now, or to nobody with pilot id 0.
+  void set_place_pilot(uint8_t place, uint32_t pilot_id,
+                       const znet::DedicatedLoadoutChoice& choice);
+  // Tells a ready world of the places' changes that it does not know yet.
+  void pass_pilots_to_world();
   // Every end of a started round goes through here: cancels the round and the
   // child, tells the pilots and prints "World <event> <generation> <detail>".
   void end_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
@@ -151,6 +157,8 @@ class WorldCheckSupervisor {
   void handle_unload_command(sdlfe::EnetTransport& transport, std::ostream& out);
   void choose_next_map(std::ostream& out, const std::string& id);
   void show_maps(std::ostream& out) const;
+  void show_players(sdlfe::EnetTransport& transport, std::ostream& out) const;
+  void kick_pilot(sdlfe::EnetTransport& transport, std::ostream& out, const std::string& pilot);
   // Tells the operator when another map is next, and when none is left that can be loaded.
   void report_rotation(std::ostream& out);
   // The round's world could not be loaded, so another map gets its turn. Not for a world
@@ -173,7 +181,6 @@ class WorldCheckSupervisor {
   // Since when a load of a round that is over holds up the next one.
   std::optional<RoundHost::TimePoint> past_load_since_;
   // Since when somebody is in the lobby whose game cannot take part in rounds.
-  std::optional<LobbyStart::TimePoint> unsupported_since_;
   // What the operator and the pilots were last told of the lobby, and when.
   bool was_timer_running_ = false;
   bool was_shortened_ = false;
@@ -185,11 +192,11 @@ class WorldCheckSupervisor {
   RoundHost::TimePoint pilot_loads_sent_at_{};
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
-  std::array<uint32_t, 2> place_pilots_ = {};  // whose places, and mechs, they are now
+  znet::DedicatedPilotIds place_pilots_ = {};  // whose places, and mechs, they are now
   znet::DedicatedLoadoutChoices place_choices_;   // what they wanted when they got the places
-  std::array<uint32_t, 2> known_pilots_ = {};  // the places' pilots as the world was told
-  std::array<uint32_t, 2> reported_mechs_ = {};  // the pilots whose mechs the operator knows
-  std::array<ControlLimiter, 2> control_limiters_;  // of the places
+  znet::DedicatedPilotIds known_pilots_ = {};  // the places' pilots as the world was told
+  znet::DedicatedPilotIds reported_mechs_ = {};  // the pilots whose mechs the operator knows
+  std::array<ControlLimiter, znet::kDedicatedPlaces> control_limiters_;  // of the places
   uint64_t announced_generation_ = 0;  // the last round reported active
   znet::DedicatedScoreboard board_;    // of the running round's world
   bool awaiting_idle_ = false;

@@ -37,6 +37,9 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  uvec4 skin;
  // World rain (#997): wetness, porosity, unused, w = 1 when on for this draw.
  vec4 wet;
+ // Repeated map blocks (#1293): world position - wrapOffset.xyz is where the block really is.
+ // Only terrain repeats, never the lamps on it, so no light needs to move with a block.
+ vec4 wrapOffset;
 } sun;
 #ifdef MW34_EFFECT_LIGHTING
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
@@ -730,7 +733,7 @@ void shadeScene() {
 #ifdef MW34_EFFECT_LIGHTING
     // Original blended sprites retain their emission. Local lights use true
     // world positions, distinct from inverse-transpose normal coordinates.
-    vec3 localLight=sun.detailMotion.w<0.0?vec3(0):effectIllumination(shadowPosition,n);
+    vec3 localLight=sun.detailMotion.w<0.0?vec3(0):effectIllumination(shadowPosition-sun.wrapOffset.xyz,n);
     vec3 rgb = operation(colorOperation).rgb*(sun.extra.w>3.5?
         (sun.detailMotion.w<0.0?vec3(1):vec3(sun.detailMotion.w)+localLight):illumination+localLight);
     float fixtureEmissive = max(draw.fogColor.w - 1.0, 0.0);
@@ -941,7 +944,8 @@ void shadeScene() {
         sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
         float headroom = clamp(1.0 - max(rgb.r, max(rgb.g, rgb.b)), 0.0, 1.0);
         if (headroom > 0.0) {
-            rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition) * headroom;
+            rgb += headlightBeamScatter(sun.skyEye.xyz - sun.wrapOffset.xyz,
+                                        shadowPosition - sun.wrapOffset.xyz) * headroom;
         }
     }
 #endif

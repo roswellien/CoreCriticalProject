@@ -54,6 +54,11 @@ struct AssetStatistics {
 struct SceneBindingStatistics {
   bool supported{};
   std::uint64_t textures{}, commands{}, draws{}, recycled_scenes{};
+  // How often an empty producer Scene took over a pooled Scene's storage. The pool
+  // keeps its size when the producer Scene gives storage back in exchange, so the size
+  // alone cannot show an adoption.
+  std::uint64_t storage_adoptions{};
+  std::size_t draw_capacity{}, order_capacity{};
 };
 
 class VulkanFrameRenderer : public sdlfe::FrameRenderer {
@@ -103,6 +108,15 @@ struct StagingTestState {
 StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // Whether this renderer prepares scenes while the GPU draws earlier ones (#1150).
 bool scene_overlap(VulkanFrameRenderer &renderer);
+// What the renderer really runs with after trying the player's upscaler (#869).
+struct UpscalerTestState {
+  bool fsr{}, temporal_inputs{}, fxaa{};
+  unsigned samples_x{}, world_scale_percent{};
+  std::string fsr_version; // empty until FSR was created
+  bool failed{}, reduced_world_active{};
+  std::uint64_t upscaled_frames{};
+};
+UpscalerTestState upscaler_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
@@ -126,6 +140,16 @@ void emit_prepared_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDr
                             std::size_t batch_count = 1);
 // #598: exercise screen-2D buffer-full and unavailable-pipeline handling in
 // partial (counted CPU fallback) and strict gpu (visible failure) modes.
+struct NativeAlphaTestState {
+  std::array<unsigned, 4> pipelines{};
+  unsigned hypot_contract_checks{};
+  bool ready{};
+  unsigned scene_pipelines{};
+};
+NativeAlphaTestState native_alpha_state_for_test(VulkanFrameRenderer &renderer);
+void warm_scene_pipelines_for_test(VulkanFrameRenderer &renderer);
+void set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes);
+void set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified);
 void set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer, std::size_t max_records);
 void set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer, bool unavailable);
 // Remove RTE support or independent FP32 rounding from the queried device properties.
@@ -135,9 +159,9 @@ std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.
 std::array<float, 6> last_model_projection(VulkanFrameRenderer &renderer);
 
-// The geometry, lit-normal and raw-fog terms and the checked total of one packet's byte count.
+// Retained allocation terms and the checked total of one packet's byte count.
 struct PacketByteBreakdown {
-  std::size_t geometry{}, lit_normals{}, raw_fog{}, total{};
+  std::size_t geometry{}, lit_normals{}, raw_fog{}, total{}, native_alpha{};
 };
 PacketByteBreakdown packet_byte_breakdown(const mw34::vkscene::Scene &scene);
 
@@ -259,6 +283,11 @@ struct TemporalInputsTestReadback {
   std::vector<float> depth;
   std::vector<std::array<float, 2>> motion;
   std::vector<std::uint8_t> validity;
+  std::vector<std::uint8_t> reactive;
+  std::vector<std::array<float, 2>> fsr_motion;
+  std::vector<std::uint8_t> fsr_reactive;
+  std::vector<std::uint8_t> fallback_reason;
+  std::array<bool, 2> reset_required{};
 };
 TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer);
 } // namespace testing

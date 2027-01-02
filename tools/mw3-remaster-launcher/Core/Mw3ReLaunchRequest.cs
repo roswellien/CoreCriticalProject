@@ -77,6 +77,13 @@ public sealed record Mw3RePreviewOptions
     public bool SupportsNightVisibility { get; init; }
     public bool DaytimeLighting { get; init; }
     public bool SupportsDaytimeLighting { get; init; }
+    /// <summary>Which upscaler draws the world: "off" or "fsr" (#869).</summary>
+    public string Upscaler { get; init; } = "off";
+    public string UpscaleMode { get; init; } = "quality";
+    /// <summary>"auto", or a whole percent from 0 to 100 written as text.</summary>
+    public string UpscaleSharpness { get; init; } = "auto";
+    public string FsrVersion { get; init; } = "auto";
+    public bool SupportsFsrUpscaling { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -225,6 +232,18 @@ public static class Mw3ReLaunchRequest
         {
             previewNode["daytime_lighting"] = preview.DaytimeLighting;
             previewNode["supports_daytime_lighting"] = preview.SupportsDaytimeLighting;
+        }
+        if (preview.Upscaler != "off" || preview.SupportsFsrUpscaling)
+        {
+            previewNode["upscaler"] = preview.Upscaler;
+            previewNode["upscale_mode"] = preview.UpscaleMode;
+            // The planner takes the percent as a JSON number and only "auto" as text.
+            previewNode["upscale_sharpness"] =
+                int.TryParse(preview.UpscaleSharpness, out var percent)
+                ? JsonValue.Create(percent)
+                : JsonValue.Create(preview.UpscaleSharpness);
+            previewNode["fsr_version"] = preview.FsrVersion;
+            previewNode["supports_fsr_upscaling"] = preview.SupportsFsrUpscaling;
         }
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;

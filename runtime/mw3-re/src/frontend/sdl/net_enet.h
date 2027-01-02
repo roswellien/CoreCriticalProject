@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -48,6 +49,9 @@ struct NetOptions {
   // How long a dedicated host keeps a round's place for a pilot whose
   // connection was lost, before a new pilot may take it.
   uint32_t dedicated_place_hold_ms = 120000;
+  // Whether a dedicated host lets a new pilot into a round that is already running.
+  // Otherwise it waits in the lobby for the next one.
+  bool dedicated_late_join = true;
   // Dedicated host match availability refusal reason (safe lobby-only default).
   znet::MatchAvailabilityReason dedicated_match_reason =
       znet::MatchAvailabilityReason::kSimulationUnavailable;
@@ -91,12 +95,21 @@ class EnetTransport : public znet::Transport {
   // Dedicated rounds, the host's side. The host decides when a round starts,
   // is active and ends; these only carry it to the pilots and back.
   bool all_players_support_rounds() const;
+  // The ids of the pilots whose game cannot take part in rounds, or has not said yet.
+  std::vector<uint32_t> pilots_without_rounds() const;
+  // Disconnects those of them who have been here this long, and returns their ids.
+  std::vector<uint32_t> disconnect_pilots_without_rounds(std::chrono::milliseconds stay);
   // A connected pilot has not answered its last load yet, even if that round
   // is over: it may still be loading and cannot take another.
   bool load_result_owed() const;
   // Disconnects every pilot that still owes a load result, and returns their ids.
   // Nothing else ends that debt: such a client cannot take a new load yet.
   std::vector<uint32_t> disconnect_owing_pilots();
+  // The operator wants this pilot gone: it loses its place in the round, and its game does
+  // not come back by itself. The player can join again by hand. If the connection is lost at
+  // the moment, only the place is taken away: the game may then still join as a newcomer.
+  // False if there is no such pilot.
+  bool send_pilot_away(uint32_t pilot_id);
   // Sends the load to both named pilots, or to neither. From then until
   // send_round_ended, a pilot that returns or takes an open place is sent it
   // too, with its own return key.

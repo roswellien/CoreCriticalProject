@@ -461,3 +461,42 @@ TEST(campaign_entry_plays_the_games_own_campaign_or_not) {
   EXPECT(own("mw3") && own("rewrite") && own("mine"));
   EXPECT(!own("ia") && !own("camp~night") && !own("nightedit") && !own("orphan"));
 }
+
+// Which campaign file an entry plays (#1365): a copy without one of its own plays the one it was copied from,
+// also through another copy. A copy whose original cannot be played says why, and so does not start.
+TEST(campaign_entry_copy_plays_the_campaign_it_was_copied_from) {
+  const fs::path wd = tmp("entries_played");
+  mods(wd);
+  put(wd / "mods/mine/mod.txt", "name=Mine\nkind=campaign\nbase=camp~night\n");
+  put(wd / "mods/mine2/mod.txt", "name=Mine 2\nkind=campaign\nbase=mine\n");
+  put(wd / "mods/stockcopy/mod.txt", "name=MechWarrior 3, my edit\nkind=campaign\nbase=mw3\n");
+  put(wd / "mods/rewritecopy/mod.txt", "name=Rewrite, my edit\nkind=campaign\nbase=rewrite\n");
+  put(wd / "mods/orphan/mod.txt", "name=Orphan\nkind=campaign\nbase=gone~x\n");
+  put(wd / "mods/orphan2/mod.txt", "name=Orphan 2\nkind=campaign\nbase=orphan\n");
+  put(wd / "mods/broken/mod.txt", "name=Broken\nkind=campaign\nbase=camp~dawn\n");
+  put(wd / "mods/loop/mod.txt", "name=Loop\nkind=campaign\nbase=loop2\n");
+  put(wd / "mods/loop2/mod.txt", "name=Loop 2\nkind=campaign\nbase=loop\n");
+  std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(wd.string());
+  const auto plays = [&](const char* id) {
+    const mech3::CampaignEntry* e = mech3::find_entry(all, id);
+    EXPECT(e != nullptr);
+    if (!e) return std::string("not listed");
+    return e->error.empty() ? e->played_mod + ":" + e->played_campaign : "error: " + e->error;
+  };
+  EXPECT(plays("camp~night") == "camp:night" && plays("copy~night") == "copy:night");  // their own files
+  EXPECT(plays("mine") == "camp:night" && plays("mine2") == "camp:night");
+  for (const char* stock : {"mw3", "ia", "mp", "rewrite", "stockcopy", "rewritecopy"}) EXPECT(plays(stock) == ":");
+  EXPECT(plays("orphan") == "error: the campaign it was copied from (gone~x) is not there any more: import it again");
+  EXPECT(plays("orphan2") == plays("orphan"));
+  EXPECT(plays("broken").rfind("error: the campaign it was copied from (camp~dawn) cannot be played: ", 0) == 0);
+  EXPECT(plays("loop").rfind("error: the campaigns it was copied from are copies of each other", 0) == 0);
+
+  // The campaign taken out of a mod that is still there; then its leftover pilots' folder, which is listed.
+  const std::string gone = "error: the campaign it was copied from (camp~night) is not there any more: import it again";
+  put(wd / "mods/camp/mod.txt", "name=Camp\ncampaign=dawn.txt\n");
+  all = mech3::campaign_entries(wd.string());
+  EXPECT(plays("mine") == gone && plays("mine2") == gone);
+  put(wd / "campaigns/camp~night" / mech3::kCampaignMarker, "ours");
+  all = mech3::campaign_entries(wd.string());
+  EXPECT(plays("mine") == gone);
+}
