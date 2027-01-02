@@ -2707,10 +2707,8 @@ int main() try {
         const auto clean_ctx = zmod::current_model_context(cyc_node);
         require(clean_ctx.static_scenery,
                 "Clean rigid model was rejected from static_scenery");
-#ifndef MW3_PACKAGE_BUILD
         require(clean_ctx.temporal.valid,
                 "Clean rigid model was rejected from P3a moving temporal eligibility");
-#endif
         // Live cycle pointer without flags&4: GPU source still supported, but
         // temporal static and moving eligibility both reject conservatively.
         mat.cycle = &cycle;
@@ -2755,7 +2753,6 @@ int main() try {
         require(!zcls::fixture_motion_source_revision(life1).has_value(),
                 "fixture_motion_source_revision returned a value while camera history was off");
 
-#ifndef MW3_PACKAGE_BUILD
         zcls::interp::set_camera_history_enabled(true);
         const auto p0 = zcls::fixture_source_proof(life1);
         const auto m0 = zcls::fixture_motion_source_revision(life1);
@@ -2875,7 +2872,6 @@ int main() try {
                     ctx_new.temporal.valid && ctx_new.temporal.node_life == life2 &&
                     ctx_new.temporal.source_revision == 1,
                 "Same-address re-registered node reused stale motion_source_revision");
-#endif
         std::cout << "Temporal appearance vs motion-source revision check passed\n";
     }
     // #598: GPU screen-2D handoff checks for screen-2d-hud-panel (transparent queue
