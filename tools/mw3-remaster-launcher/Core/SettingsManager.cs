@@ -51,6 +51,14 @@ namespace MW3RemasterLauncher.Core
         public string NightVisibility { get; set; } = "off";
         /// <summary>#1287: lights every mission as daytime, indoors with near-daylight fill. Needs Dynamic Lighting.</summary>
         public bool DaytimeLighting { get; set; }
+        /// <summary>#869: which upscaler draws the 3D world, "off" or "fsr".</summary>
+        public string Upscaler { get; set; } = "off";
+        // "native", "quality", "balanced" or "performance".
+        public string UpscaleMode { get; set; } = "quality";
+        // "auto" or one of the launcher's percentages: "0", "25", "50", "80".
+        public string UpscaleSharpness { get; set; } = "auto";
+        // "auto" uses FSR 4 where the graphics card supports it; "3" keeps to FSR 3.1.
+        public string FsrVersion { get; set; } = "auto";
         // Opt-in cockpit canopy raindrops when world weather is enabled (#1039, #1049). Default off.
         public bool CanopyDrops { get; set; } = false;
         // Remembers full environment pack hashes under the profile's cache folder so the next

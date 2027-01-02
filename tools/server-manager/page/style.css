@@ -1,0 +1,490 @@
+/* The launcher's look: colours, fonts and shapes are those of
+   tools/mw3-remaster-launcher/Themes/CoreCritical.xaml. */
+@font-face {
+    font-family: Orbitron;
+    src: url("/assets/Orbitron.ttf");
+    font-weight: 400 900;
+}
+@font-face {
+    font-family: "Russo One";
+    src: url("/assets/RussoOne-Regular.ttf");
+}
+@font-face {
+    font-family: Barlow;
+    src: url("/assets/Barlow-Regular.ttf");
+    font-weight: 400;
+}
+@font-face {
+    font-family: Barlow;
+    src: url("/assets/Barlow-SemiBold.ttf");
+    font-weight: 600 700;
+}
+
+:root {
+    --ground: #141717;
+    --ground-dark: #0f1212;
+    --ground-light: #1b1f1f;
+    --card: #181d1d;
+    --amber: #efa348;
+    --amber-hover: #ffd094;
+    --amber-dark: #332716;
+    --rule: #373b3a;
+    --ink: #eee6dc;
+    --muted: #c4c4be;
+    --good: #8fc98a;
+    --bad: #ff9a7a;
+    color-scheme: dark;
+}
+
+* {
+    box-sizing: border-box;
+}
+[hidden] {
+    display: none !important;
+}
+body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--ground);
+    color: var(--ink);
+    font:
+        15px/1.4 Barlow,
+        sans-serif;
+}
+body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background: url("/assets/surface-texture.jpg") center / cover;
+    opacity: 0.12;
+}
+h1,
+h2,
+h3 {
+    margin: 0;
+    font-weight: 400;
+}
+h1 {
+    font:
+        700 24px/1.2 Orbitron,
+        sans-serif;
+    overflow-wrap: anywhere;
+}
+h2 {
+    font:
+        14px "Russo One",
+        sans-serif;
+    color: var(--amber);
+}
+h3 {
+    font:
+        13px Orbitron,
+        sans-serif;
+    color: var(--amber);
+}
+p {
+    margin: 0;
+}
+.muted {
+    color: var(--muted);
+}
+.error {
+    color: var(--bad);
+}
+.good {
+    color: var(--good);
+}
+.amber {
+    color: var(--amber);
+}
+
+.title-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 46px;
+    padding: 6px 16px;
+    background: #101414;
+    border-bottom: 1px solid var(--rule);
+}
+.brand {
+    font:
+        900 14px/1.2 Orbitron,
+        sans-serif;
+}
+.brand-sub {
+    font:
+        10px/1.2 "Russo One",
+        sans-serif;
+    color: var(--amber);
+}
+.title-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+}
+.tabs {
+    display: flex;
+    flex-wrap: wrap;
+    padding: 0 16px;
+    background: #161b1b;
+    border-bottom: 1px solid var(--rule);
+}
+.tabs a,
+.tabs button {
+    padding: 14px 18px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font:
+        600 13px Orbitron,
+        sans-serif;
+    text-decoration: none;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+.tabs a:hover,
+.tabs button:hover {
+    background: #ffffff10;
+    color: var(--amber-hover);
+}
+.tabs [aria-current="page"],
+.tabs [aria-pressed="true"] {
+    background: #efa34815;
+    border-bottom-color: var(--amber);
+    color: var(--amber);
+}
+
+main {
+    flex: 1;
+    padding: 20px 24px;
+}
+#control {
+    display: grid;
+    grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+    max-width: 1400px;
+    margin: 0 auto;
+}
+.card {
+    background: var(--card);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+}
+.server-list h2 {
+    margin: 4px 0 12px;
+}
+.server-entry {
+    display: block;
+    width: 100%;
+    margin-bottom: 10px;
+    padding: 14px;
+    text-align: left;
+    background: var(--card);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+}
+.server-entry:hover {
+    border-color: var(--amber);
+}
+.server-entry[aria-current="true"] {
+    background: #222c2a;
+    border-color: var(--amber);
+}
+.server-entry strong {
+    display: block;
+    font:
+        700 14px Orbitron,
+        sans-serif;
+    overflow-wrap: anywhere;
+}
+.server-entry span {
+    display: block;
+    margin-top: 4px;
+    font-size: 13px;
+}
+
+.sign-in {
+    max-width: 400px;
+    margin: 8vh auto;
+    padding: 28px;
+    display: grid;
+    gap: 12px;
+}
+.sign-in .error:empty {
+    display: none;
+}
+
+.hero {
+    padding: 24px;
+    background:
+        linear-gradient(90deg, #141717f0 30%, #14171799),
+        url("/assets/hero-art.jpg") right center / cover;
+    border-bottom: 1px solid var(--rule);
+}
+.hero h1 {
+    margin: 4px 0 8px;
+}
+.panel {
+    padding: 20px 24px;
+}
+.buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 16px;
+}
+.facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 16px;
+    margin: 0 0 20px;
+}
+.facts dt {
+    font-size: 13px;
+    color: var(--muted);
+}
+.facts dd {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+}
+.box {
+    margin-bottom: 16px;
+    padding: 14px;
+    background: #1c2220;
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+}
+.box h3 {
+    margin-bottom: 10px;
+}
+.row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+.player {
+    justify-content: space-between;
+    padding: 8px 0;
+    border-top: 1px solid var(--rule);
+    overflow-wrap: anywhere;
+}
+table {
+    border-collapse: collapse;
+    width: 100%;
+}
+th,
+td {
+    padding: 6px 12px 6px 0;
+    text-align: left;
+    border-top: 1px solid var(--rule);
+}
+th {
+    border-top: 0;
+    color: var(--muted);
+    font-weight: 400;
+    font-size: 13px;
+}
+.alert {
+    padding: 10px 24px;
+    background: #2c1b14;
+    border: 1px solid var(--amber);
+}
+.box.alert {
+    padding: 12px 14px;
+}
+.log {
+    height: min(60vh, 560px);
+    overflow: auto;
+    margin: 0;
+    padding: 12px;
+    background: var(--ground-dark);
+    border: 1px solid var(--rule);
+    font:
+        13px/1.5 Consolas,
+        "DejaVu Sans Mono",
+        monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+button,
+input,
+select {
+    font-family: inherit;
+}
+button.primary,
+button.secondary {
+    border: 1px solid;
+    border-radius: 2px;
+    cursor: pointer;
+}
+button.primary {
+    padding: 12px 24px;
+    background: var(--amber-dark);
+    border-color: var(--amber);
+    color: var(--amber);
+    font:
+        700 16px Orbitron,
+        sans-serif;
+}
+button.primary.small {
+    padding: 9px 16px;
+    font-size: 13px;
+}
+button.primary:hover {
+    background: var(--amber);
+    color: var(--ground-dark);
+}
+button.primary:active {
+    background: #c27a23;
+}
+button.secondary {
+    padding: 9px 14px;
+    background: #1a2020;
+    border-color: var(--rule);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 600;
+}
+button.secondary.small {
+    padding: 4px 10px;
+}
+button.secondary:hover {
+    border-color: var(--amber);
+    color: var(--amber-hover);
+}
+button.wide {
+    width: 100%;
+}
+button:disabled,
+button:disabled:hover {
+    opacity: 0.45;
+    cursor: default;
+}
+:focus-visible {
+    outline: 2px solid var(--amber-hover);
+    outline-offset: 2px;
+}
+input:not([type="checkbox"]),
+select {
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    background: var(--ground-light);
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    color: var(--ink);
+    font-size: 14px;
+}
+input[type="checkbox"] {
+    width: 17px;
+    height: 17px;
+    margin: 0;
+    accent-color: var(--amber);
+}
+input:hover,
+select:hover {
+    border-color: var(--amber);
+}
+
+.fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+}
+.field > label,
+.field > .label {
+    display: block;
+    margin-bottom: 4px;
+    font-size: 13px;
+    color: var(--muted);
+}
+.check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+}
+.choices {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 2px 16px;
+    margin-top: 10px;
+}
+.rotation {
+    margin: 10px 0;
+    padding: 0;
+    list-style: none;
+}
+.rotation li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 0;
+    border-top: 1px solid var(--rule);
+}
+.rotation li span {
+    flex: 1;
+}
+
+.action-rail {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 20px;
+    padding: 12px 24px;
+    background: #101414;
+    border-top: 1px solid var(--rule);
+}
+#summary {
+    font:
+        13px Orbitron,
+        sans-serif;
+    color: var(--amber);
+}
+dialog {
+    max-width: 440px;
+    padding: 24px;
+    background: var(--card);
+    border: 1px solid var(--amber);
+    border-radius: 4px;
+    color: var(--ink);
+}
+dialog::backdrop {
+    background: #000000a0;
+}
+dialog p {
+    margin-top: 10px;
+}
+
+@media (max-width: 760px) {
+    main {
+        padding: 14px;
+    }
+    #control {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .panel,
+    .hero {
+        padding: 16px;
+    }
+    .tabs a,
+    .tabs button {
+        padding: 12px;
+    }
+}
