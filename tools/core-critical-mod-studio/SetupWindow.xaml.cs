@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using CoreCriticalModStudio.Core;
 using Microsoft.Win32;
 
@@ -40,6 +41,8 @@ public partial class SetupWindow : Window
         PickSetupFolder = ShowFolderPicker;
         ShowSetupMessage = ShowMessageBox;
         SkipButton.Content = fromSettingsPage ? "Cancel" : "Skip";
+        AutomationProperties.SetName(SkipButton,
+            fromSettingsPage ? "Keep the work folder as it is" : "Go on without a work folder");
         Title = fromSettingsPage ? "Work folder" : "Set up your work folder";
         // Settings… shows the folder in use, so that accepting it doesn't move the work folder.
         Folder = settings.WorkFolder ?? WorkFolder.Suggest(contextFactory());

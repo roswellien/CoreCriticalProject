@@ -264,7 +264,7 @@ try
             _ => MapSectionChecks.CheckOpenExistingWindow(), TimeSpan.FromSeconds(30)));
     await CheckAsync("the work folder setup and the new-project windows",
         () => wpf.RunAsync("Work folder windows",
-            application => WorkFolderWindowChecks.Run(application, Folder("work-folder-windows")),
+            WorkFolderWindowChecks.Run,
             TimeSpan.FromSeconds(60)));
     await CheckAsync("map import with its cancels and failures",
         () => wpf.RunAsync("Map import",

@@ -638,6 +638,6 @@ internal static class MapViewChecks
         Require(saved.Blender == @"C:\Blender\blender.exe" && saved.Mech3Ax == @"D:\Mech3AX"
             && JsonNode.Parse(File.ReadAllText(file))!["new"]!.GetValue<int>() == 7,
             "Saving one section's setting lost another's, or an unknown one.");
-        Expect<ArgumentException>(() => map.Mech3Ax = "tools", "absolute");
+        Expect<ArgumentException>(() => map.Mech3Ax = "tools", "full path");
     }
 }

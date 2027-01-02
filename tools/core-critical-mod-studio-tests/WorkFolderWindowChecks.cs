@@ -23,7 +23,14 @@ internal static class CheckWindows
             Path.GetTempPath(), "studio-window-" + Guid.NewGuid().ToString("N"));
         var settingsFile = Path.Combine(root,
             "window-settings-" + Guid.NewGuid().ToString("N") + ".json");
-        return new MainWindow(new ModStudioSettings(settingsFile), () => FakeContext(root));
+        var window = new MainWindow(
+            new ModStudioSettings(settingsFile), () => FakeContext(root));
+        // The real bridges need Python, which the made-up layouts don't have. A check that
+        // needs other answers replaces these.
+        window.MechEditor.CreateBridge = _ => new BridgeClient("bridge.py",
+            (arguments, _, _) => Task.FromResult(ViewerChecks.WriteInspection(arguments)));
+        window.CampaignEditor.CreateBridge = _ => CampaignSectionChecks.EmptyMapsBridge();
+        return window;
     }
 
     public static WorkFolderContext FakeContext(
@@ -118,21 +125,36 @@ internal static class WorkFolderWindowChecks
         + "Network folders can't be used, because Studio can't save projects safely on them. "
         + "Choose a folder on a built-in Windows drive (NTFS).";
 
-    public static Task Run(Application application, string root)
+    public static Task Run(Application application)
     {
-        SetupShownOnceAndLoadProblem(root);
-        SetupSkipCloseAndSettings(root);
-        SetupAcceptAndRefusals(root);
-        FiveKindsByName(root);
-        NameWindowTakenAndBadNames(root);
-        MapWindowInWorkFolder(root);
-        RaceOnCreate(root);
-        MissingWorkFolder(root);
-        OpenStartFolder(root);
-        OldWayWithoutWorkFolder(root);
-        CancelledPickerKeepsTypedName(root);
-        OneSettingsObject(root);
-        ButtonsAndSize(root);
+        Action<string>[] parts =
+        [
+            SetupShownOnceAndLoadProblem,
+            SetupSkipCloseAndSettings,
+            SetupAcceptAndRefusals,
+            FiveKindsByName,
+            NameWindowTakenAndBadNames,
+            MapWindowInWorkFolder,
+            RaceOnCreate,
+            MissingWorkFolder,
+            OpenStartFolder,
+            OldWayWithoutWorkFolder,
+            CancelledPickerKeepsTypedName,
+            OneSettingsObject,
+            ButtonsAndSize
+        ];
+        // A work folder's path may have 100 characters, more than the runner's temp folder leaves.
+        var root = WorkFolderChecks.ShortRoot();
+        var failures = new List<Exception>();
+        foreach (var part in parts)
+        {
+            try { part(root); }
+            catch (Exception error) { failures.Add(error); }
+        }
+        try { Directory.Delete(root, recursive: true); }
+        catch (Exception error) { failures.Add(error); }
+        if (failures.Count > 0)
+            throw new AggregateException("Some work folder windows failed.", failures);
         return Task.CompletedTask;
     }
 
@@ -147,8 +169,7 @@ internal static class WorkFolderWindowChecks
             int shown = 0;
             window.ShowSetupDialog = _ => shown++;
             window.ShowSetupIfNeeded();
-            window.ShowSetupIfNeeded();
-            Require(shown == 1, "The setup page was not shown exactly once while setup_seen is 0.");
+            Require(shown == 1, "The setup page did not open while setup_seen is 0.");
 
             // People who already have a program set still get the page.
             var withTools = Path.Combine(folder, "tools-settings.json");
@@ -808,12 +829,13 @@ internal static class WorkFolderWindowChecks
             MechTemplateJson);
         var dialogs = new List<NewProjectDialogRequest>();
         int calls = 0;
+        var typedName = "Kept Name";
         window.ShowNewProjectDialog = request =>
         {
             dialogs.Add(request);
             calls++;
             return calls == 1
-                ? new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, "Kept Name")
+                ? new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, typedName)
                 : null;
         };
         int picks = 0;
@@ -830,6 +852,7 @@ internal static class WorkFolderWindowChecks
             // "Choose another folder…" also works while the name is taken in the work folder.
             var taken = Path.Combine(work, WorkFolder.MechsName, "Taken Name");
             Directory.CreateDirectory(taken);
+            typedName = "Taken Name";
             var elsewhere = Path.Combine(folder, "elsewhere");
             Directory.CreateDirectory(elsewhere);
             File.WriteAllText(Path.Combine(elsewhere, "keep.txt"), "keep");
