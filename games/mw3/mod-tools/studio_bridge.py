@@ -7,7 +7,7 @@ argparse exit (`-h`/`--help` included) prints the same shape with context `"argu
 
 Commands:
 - `version`: verify the mech sibling and its converter dependencies, then report
-  bridge, Python and Pillow versions.
+  bridge, Python, Pillow and NumPy versions.
 - `inspect-source`: extract one LOD's normalized scene JSON to `--geometry-out` and
   return object summaries (name, material, triangle count) on standard output.
 - `convert`: run the converter's convert() on a project into a fresh `--output`
@@ -15,6 +15,10 @@ Commands:
   field/object context instead of convert()'s wrapper text.
 - `build-pack`: build a complete source with native admission and return its archive.
 - `check-pack`: check an archive against the runtime and stock installation.
+  Both take `--local-mod-studio`, the explicit local Mod Studio development context
+  that alone accepts the reserved development `min_engine_version` 0.0.0.
+- `prepare-export`: generate and natively admit a donor source in a fresh project
+  build run. No archive is created; desktop staging verifies its report first.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -41,6 +45,8 @@ SITE_PACKAGES_DIR = REPO_ROOT / "site-packages"
 
 MECH_AREA_MODULE = "studio_bridge_mech"
 MECH_AREA_PATH = MOD_TOOLS_DIR / f"{MECH_AREA_MODULE}.py"
+DONOR_AREA_MODULE = "studio_bridge_donor"
+DONOR_AREA_PATH = MOD_TOOLS_DIR / f"{DONOR_AREA_MODULE}.py"
 
 
 def _configure_import_paths() -> None:
@@ -111,13 +117,25 @@ def _pillow_version() -> str | None:
     return version if isinstance(version, str) else None
 
 
+def _numpy_version() -> str | None:
+    """Return the installed NumPy version when it can be imported, else None."""
+    try:
+        import numpy
+    except ImportError:
+        return None
+    version = getattr(numpy, "__version__", None)
+    return version if isinstance(version, str) else None
+
+
 def command_version() -> dict[str, Any]:
-    """Return bridge, Python and Pillow versions."""
+    """Return bridge, Python, Pillow and NumPy versions (null when not importable)."""
     return {
         "ok": True,
         "bridge_version": BRIDGE_VERSION,
         "python": platform.python_version(),
         "pillow": _pillow_version(),
+        "numpy": _numpy_version(),
+        "capabilities": _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH).capabilities(),
     }
 
 
@@ -175,7 +193,7 @@ def build_parser() -> _BridgeParser:
     parser = _BridgeParser(prog="studio_bridge.py", description=__doc__.splitlines()[0])
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("version", help="report bridge, Python and Pillow versions")
+    subparsers.add_parser("version", help="report bridge, Python, Pillow and NumPy versions")
 
     inspect_parser = subparsers.add_parser(
         "inspect-source",
@@ -199,11 +217,23 @@ def build_parser() -> _BridgeParser:
     build_pack_parser.add_argument("--output", type=Path, required=True)
     build_pack_parser.add_argument("--runtime", type=Path, required=True)
     build_pack_parser.add_argument("--install", type=Path, required=True)
+    build_pack_parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="local Mod Studio development context: accept the reserved min_engine_version 0.0.0",
+    )
 
     check_pack_parser = subparsers.add_parser("check-pack", help="check a complete mech pack")
     check_pack_parser.add_argument("--pack", type=Path, required=True)
     check_pack_parser.add_argument("--runtime", type=Path, required=True)
     check_pack_parser.add_argument("--install", type=Path, required=True)
+    check_pack_parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="local Mod Studio development context: accept the reserved min_engine_version 0.0.0",
+    )
+    donor = _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH)
+    donor.register_commands(subparsers)
     return parser
 
 
@@ -231,12 +261,17 @@ def main(arguments: list[str] | None = None) -> int:
             payload = mech.convert_project(args.project, args.output, blender=args.blender)
         elif args.command == "build-pack":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
-            payload = mech.build_pack(args.source, args.output, args.runtime, args.install)
+            payload = mech.build_pack(args.source, args.output, args.runtime, args.install,
+                                      local_mod_studio=args.local_mod_studio)
         elif args.command == "check-pack":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
-            payload = mech.check_pack(args.pack, args.runtime, args.install)
+            payload = mech.check_pack(args.pack, args.runtime, args.install,
+                                      local_mod_studio=args.local_mod_studio)
         else:
-            raise _BridgeArgumentError(f"unknown command: {args.command}")
+            donor = _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH)
+            if args.command not in donor.OPERATIONS:
+                raise _BridgeArgumentError(f"unknown command: {args.command}")
+            payload = donor.dispatch(args)
     except _BridgeArgumentError as error:
         _emit({"ok": False, "context": "arguments", "message": str(error)})
         return 1
@@ -249,7 +284,7 @@ def main(arguments: list[str] | None = None) -> int:
         return 1
 
     _emit(payload)
-    return 0
+    return 0 if payload.get("ok") is True else 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,8 @@
+{
+  "version":1,
+  "objects":[{"name":"authored_shell","material":"white","vertices":[
+    {"position":[0,0,0],"normal":[0,0,1],"uv":[0,0],"weights":[]},
+    {"position":[1,0,0],"normal":[0,0,1],"uv":[1,0],"weights":[]},
+    {"position":[0,1,0],"normal":[0,0,1],"uv":[0,1],"weights":[]}
+  ]}]
+}

@@ -16,7 +16,8 @@ public sealed class ContentToolClient
     }
 
     public async Task<JsonObject> RunAsync(IEnumerable<string> arguments,
-        CancellationToken cancellation = default, TimeSpan? timeout = null)
+        CancellationToken cancellation = default, TimeSpan? timeout = null,
+        IReadOnlyDictionary<string, string?>? environment = null)
     {
         var start = new ProcessStartInfo(Executable)
         {
@@ -25,6 +26,14 @@ public sealed class ContentToolClient
             WorkingDirectory = Path.GetDirectoryName(Executable)!
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        if (environment is not null)
+        {
+            foreach (var (name, value) in environment)
+            {
+                if (value is null) start.Environment.Remove(name);
+                else start.Environment[name] = value;
+            }
+        }
         using var process = Process.Start(start) ?? throw new IOException("Content tool did not start.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(timeout ?? TimeSpan.FromMinutes(2));

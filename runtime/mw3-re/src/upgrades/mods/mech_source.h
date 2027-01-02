@@ -5,7 +5,8 @@
 
 namespace mech3 {
 // Isolated authoring-tool entry, before SDL/profile initialization. No writes,
-// inferred install, donor export, or runtime relaxation of ordinary readers.
+// inferred install or runtime relaxation of ordinary readers. Donor authoring
+// entry points live in mech_donor_export.h and reuse this checker's collector.
 std::string check_mech_source(const std::filesystem::path &source,
                               const std::vector<std::string> &stock_roots,
                               std::vector<std::string> *notes);

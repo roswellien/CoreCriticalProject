@@ -28,11 +28,15 @@ Run the asset-free package and request-boundary tests with:
 
 ```powershell
 python -B -m unittest discover -s tests -p test_release_tools.py -v
+python -B -m unittest discover -s tests -p test_mod_tools_wheels.py -v
 ```
 
-CMake also registers them as `release_and_mod_tools`. Local game integration
-scripts under the editor's tests require an installation and converter tools;
-do not put proprietary data in CI to satisfy them.
+CMake also registers them as `release_and_mod_tools` and `mod_tools_wheels`.
+`test_mod_tools_wheels.py` drives the installer's multi-wheel staging helpers
+(Pillow plus NumPy) with small authored wheels; it needs PowerShell and skips
+when none is installed. Local game integration scripts under the editor's
+tests require an installation and converter tools; do not put proprietary
+data in CI to satisfy them.
 
 ## Game / Launcher package
 

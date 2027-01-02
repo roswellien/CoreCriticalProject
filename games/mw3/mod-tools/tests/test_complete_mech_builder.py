@@ -399,6 +399,110 @@ class CompleteMechBuilderTests(unittest.TestCase):
             self.builder().build_complete_mech(source, self.root / "output")
         self.assertEqual(list(self.root.rglob("*.mw3pack")), [])
 
+    def development_source(self, payload_extra: dict | None = None) -> Path:
+        """A complete-mech source whose payload pack.json carries the extra fields."""
+        source = self.root / f"dev-source-{len(list(self.root.iterdir()))}"
+        payload = source / "payload"
+        (payload / "mod").mkdir(parents=True)
+        (source / "mech-source.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "roster": "devmech",
+                    "model": "devmech",
+                    "stock_services": [],
+                    "soils": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        manifest = {
+            "schema_version": 3,
+            "game_id": "mw3",
+            "id": "dev-pack",
+            "name": "Dev pack",
+            "version": "0.1.0",
+            "gameplay": {"root": "mod"},
+        }
+        manifest.update(payload_extra or {})
+        (payload / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (payload / "mod" / "mod.txt").write_text(
+            "name=Dev pack\nmech=devmech tech=clan mass=70 class=heavy model=devmech\n",
+            encoding="utf-8",
+        )
+        return source
+
+    def fake_native_admission(self) -> subprocess.CompletedProcess:
+        # The only subprocess the builder starts in these tests is the native
+        # --check-mech-source admission, faked as a success.
+        return subprocess.CompletedProcess([], 0, stdout="mech-source-v1: valid\n", stderr="")
+
+    def test_reserved_development_version_refused_by_default_and_built_locally(self):
+        builder = self.builder()
+        source = self.development_source({"min_engine_version": "0.0.0"})
+        runtime = self.root / "runtime.exe"
+        runtime.write_bytes(b"authored fixture")
+        stock = self.root / "stock"
+        (stock / "zbd").mkdir(parents=True)
+        with patch.object(subprocess, "run", return_value=self.fake_native_admission()):
+            with self.assertRaises(pack_builder.PackBuildError) as refused:
+                builder.build_complete_mech(
+                    source, self.root / "out", native_runtime=runtime, stock_root=stock
+                )
+            self.assertIn("min-engine-version-reserved", str(refused.exception))
+            self.assertEqual(list((self.root / "out").glob("*.mw3pack")), [])
+            archive = builder.build_complete_mech(
+                source, self.root / "out-local", native_runtime=runtime, stock_root=stock,
+                local_mod_studio=True,
+            )
+        self.assertTrue(archive.is_file())
+
+    def test_local_context_is_forwarded_to_the_generic_builder(self):
+        builder = self.builder()
+        source = self.development_source({"min_engine_version": "0.0.0"})
+        runtime = self.root / "runtime.exe"
+        runtime.write_bytes(b"authored fixture")
+        stock = self.root / "stock"
+        (stock / "zbd").mkdir(parents=True)
+        seen: list[bool] = []
+
+        def fake_build_pack(*_args, **kwargs):
+            seen.append(bool(kwargs.get("local_mod_studio", False)))
+            return self.root / "candidate.mw3pack"
+
+        with (
+            patch.object(subprocess, "run", return_value=self.fake_native_admission()),
+            patch.object(builder.pack_builder, "build_pack", fake_build_pack),
+        ):
+            builder.build_complete_mech(
+                source, self.root / "o1", native_runtime=runtime, stock_root=stock
+            )
+            builder.build_complete_mech(
+                source, self.root / "o2", native_runtime=runtime, stock_root=stock,
+                local_mod_studio=True,
+            )
+        self.assertEqual(seen, [False, True])
+
+    def test_forged_flag_in_the_payload_manifest_is_refused(self):
+        builder = self.builder()
+        source = self.development_source(
+            {"min_engine_version": "0.0.0", "local_mod_studio": True}
+        )
+        runtime = self.root / "runtime.exe"
+        runtime.write_bytes(b"authored fixture")
+        stock = self.root / "stock"
+        (stock / "zbd").mkdir(parents=True)
+        with patch.object(subprocess, "run", return_value=self.fake_native_admission()):
+            with self.assertRaises(pack_builder.PackBuildError) as refused:
+                builder.build_complete_mech(
+                    source, self.root / "out", native_runtime=runtime, stock_root=stock,
+                    local_mod_studio=True,
+                )
+        # The local flag relaxes no other check: the closed manifest schema still
+        # refuses the forged field.
+        self.assertIn("manifest-unknown-field", str(refused.exception))
+        self.assertEqual(list((self.root / "out").glob("*.mw3pack")), [])
+
     @unittest.skipUnless(os.environ.get("MW3_COMPLETE_RUNTIME"), "requires built native runtime")
     def test_native_checker_requires_explicit_stock_input(self):
         result = subprocess.run(
@@ -422,6 +526,9 @@ class CompleteMechBuilderTests(unittest.TestCase):
     def test_authored_fixture_and_resource_mutations(self):
         source = self.root / "source"
         shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        (source / "donor-provenance.json").write_text(
+            '{"version":1,"note":"authored build-only provenance fixture"}', encoding="utf-8"
+        )
         runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
         stock = Path(os.environ["MW3_COMPLETE_STOCK"])
         builder = self.builder()
@@ -446,6 +553,7 @@ class CompleteMechBuilderTests(unittest.TestCase):
         self.assertEqual(snapshot(stock), stock_before)
         with zipfile.ZipFile(archive) as packed:
             self.assertNotIn("mech-source.json", packed.namelist())
+            self.assertNotIn("donor-provenance.json", packed.namelist())
             self.assertTrue(all(not n.endswith((".zbd", ".zip")) for n in packed.namelist()))
             for name in packed.namelist():
                 if name != "pack.json":

@@ -8,7 +8,7 @@ historical input contracts. Generic archive acceptance does not establish mech
 resource closure.
 
 ```powershell
-python games/mw3/mod-tools/complete_mech_builder.py <source> <output> --native-runtime <mw3.exe> --stock-root <read-only-stock>
+python games/mw3/mod-tools/complete_mech_builder.py <source> <output> --native-runtime <mw3.exe> --stock-root <read-only-stock> [--local-mod-studio]
 ```
 
 The source holds a build-only `mech-source.json` and `payload/pack.json`. The
@@ -20,6 +20,47 @@ Links, reparse points, case collisions, output inside the source, unsafe paths,
 unknown recipe versions/fields and existing output names refuse the build.
 Refusal leaves no archive. Exact source bytes and declarations determine the
 archive; no stock input is copied into staging or into the archive.
+
+## Donor preparation
+
+With the donor feature explicitly enabled for the Studio process, `studio_bridge.py
+prepare-export --request <request.json> --runtime <machine-runtime> --install
+<read-only-stock>` prepares a fresh project build run. A new donor project may use
+`source: null`; an optional authored source remains read only. Preparation verifies
+the accepted fit, registered HD conversion, saved loadout, marker state and input
+digests. Missing native-base or gait components refuse by their module name.
+
+The final edited definition and own effects enter the native inventory collector
+before the recipe is written. Collection alone does not establish admission:
+preparation then requires stock-share and complete-source checks against the same
+runtime and stock. The source has six own motions, both native bases, both HD
+LODs, explicit shares, all soil outcomes and licence text. Normal maps are optional.
+An unselected own cockpit uses the exclusive stock HUD share and decoded eye/cage.
+Selected own cockpit outputs append materials, merge the visual binding and update
+the definition eye/cage; their intermediate reports remain outside payload.
+
+`donor-provenance.json` stays beside `mech-source.json`. The artifact report records
+roles and byte digests; a separate development preparation report supplies the
+verified desktop intake contract. Neither report nor provenance asserts rights
+acknowledgement or installation authority. Preparation creates no archive.
+
+Studio verifies the complete artifact report, snapshots its independently selected
+inputs, then stages the source into a fresh pack run with pinned file access and
+atomic file writes. The existing build/check path receives that staged source and
+the same explicit runtime/stock selection. A donor project cannot use ordinary
+authored-source staging. Production donor archive creation requires an installed
+rights acknowledgement provider; the feature opt-in alone cannot grant it.
+Checked development archives retain the process-owned preparation evidence used
+by the launcher's installation transaction. Copying reports or reopening an
+archive does not recreate that evidence.
+
+Project-root `markers.json` version 1 binds `fit_sha256` to the accepted fit report,
+`loadout_sha256` to saved edits, and two ordered `lods` records to each converted
+`mesh_sha256`. Each record has `lod` and `marks`, keyed by definition firepoint ID.
+Each mark contains `confirmed`, `mount`, fitted donor-space `position` and nullable
+source `socket` identity. Export requires every mark confirmed with matching mounts
+and current digests. Only staged translations change; rotations and scale remain.
+Headlights remain external to the pack.
 
 The [recipe schema](schemas/mech-source-v1.schema.json) is closed. Required fields:
 
@@ -203,3 +244,78 @@ The archive/runtime contracts remain schema 3, BWMESH4/BWTEX1, named overlays v1
 and stock sharing v1. The recipe is build-only. Assign the first supporting
 release's `min_engine_version` before shipping; this development fixture is not a
 release or merge approval.
+
+`min_engine_version` follows the version policy in
+[contracts.md](contracts.md#1-pack-manifest): `0.0.0` is the reserved development
+value, accepted only by an explicit local Mod Studio context — `--local-mod-studio`
+on `complete_mech_builder.py` and on the bridge's `build-pack`/`check-pack`, forwarded
+to `tools/packs/check_pack.py` as `local_mod_studio=True` — and refused by the Python
+pack tools by default for shared, imported and published archives, including a bare
+manifest. The launcher's C# side enforces the same policy: `PackCheck`/`PackStorage`/
+`PackManager` refuse `min-engine-version-reserved` on folders, archives and bare
+manifests in ordinary validation (comparing version numbers, so `00.0.0` is reserved
+too), ordinary installs, imports, downloads and updates refuse `0.0.0` with plain
+guidance, and only `PackManager.InstallLocalModStudioDevelopmentAsync` installs a
+reserved pack, bound to a strict launcher-owned receipt under
+`<pack library>/.studio-development/` that the existing pack transaction keeps matching
+the installed bytes (see the contracts.md rule). No field or file inside the source can
+grant that context, and the context
+relaxes no other check: native admission, stock-share resolution and every contract 1
+rule still apply. `complete_mech_builder.py` does not read the engine-gates file:
+release builds assign `min_engine_version` themselves. The per-feature first supporting
+releases for the coming donor export are assigned by the release maintainer in
+[tools/release/donor-import-engine-gates.json](../../tools/release/donor-import-engine-gates.json)
+(schema
+[donor-import-engine-gates-v1.schema.json](schemas/donor-import-engine-gates-v1.schema.json)),
+compared by integer component; while a required gate such as `stock_shares_v1` or
+`cockpit_visual_v1` is still null, that export's release mode is refused and only the
+explicit local development path remains. `0.0.0` is never an assigned release.
+
+
+The Studio preparation intake is available ahead of the donor preparation command.
+It does not generate closure data or qualify a donor. A preparation adapter calls
+`DevelopmentPreparation.ReadVerified` with the open, saved project, the report's
+absolute path and SHA-256, the independently resolved launcher inputs, and the
+complete input list that the adapter actually used. The donor feature guard must
+be enabled in this Studio process. The report must live inside this project's
+`build/` directory, beside the prepared `source/` tree, and have this closed v1
+field set:
+
+- `version`: `1`; `engine_mode`: `development`.
+- `project_root`, `runtime_path`, `stock_root`: absolute identities matching the
+  caller's project and launcher inputs. They never choose command-line paths.
+- `source_files`: the exact prepared source inventory, including directories,
+  keyed by safe relative paths with `/` separators.
+- `input_files`: absolute file identities matching the adapter's independent input
+  list plus the runtime, selected stock executable, and all present project
+  documents (`project.json`, `studio.json`, `fit.json`, `loadout.json`, and
+  `normal-maps.json`). The adapter must include every other file its preparation
+  consumed, including stock resources and selected model/configuration inputs.
+
+Each inventory entry has exactly `directory` (boolean), `bytes` (nonnegative
+integer), and `sha256` (64 hexadecimal digits for files, empty for directories).
+Directory entries have zero bytes and cannot appear in `input_files`. Source keys
+use portable `/` separators; native separators are used only for filesystem access.
+Hexadecimal digest casing is accepted either way and normalized for comparisons.
+The report
+is capped at 2 MiB, each table at 10,000 entries, and each inventory at the pack
+size limit. Links, case collisions, unlisted source entries, stale bytes, changed
+project documents and unsaved project edits refuse the preparation. These tables
+are build-only evidence and never enter the pack payload.
+
+`PackExports` copies that exact source into a fresh owned pack run, builds into
+previously absent output, then checks the returned archive with its SHA-256 and
+preparation revalidated. Only that successful call creates process-owned checked
+export evidence. It binds the archive path and digest, staged source, report path
+and digest, current input hashes and owning export instance. A bare development
+boolean, a copied archive, a report assertion, or a cloned/reopened export cannot
+supply it. Public bridge calls carrying only the development boolean refuse.
+
+Install & Test revalidates this evidence immediately before its development check
+and immediately before the real installer call, with the archive held against
+writes. A report/source/input/runtime change requires preparing and exporting
+again. `ExportRun.PreparationReportPath` and `PreparationReportSha256` expose the
+bound report identity for diagnostics; the launcher receipt retains the matching
+preparation directory. The ordinary authored-source export and ordinary archive
+install APIs keep their existing behavior. Donor preparation and UI orchestration
+remain separate integration work.

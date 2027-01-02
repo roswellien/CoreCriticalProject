@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "provenance": "Authored geometry. Leg expectations are the law of cosines: c=(d^2-a^2-b^2)/(2ab), knee=atan2(sqrt(1-c^2),c), thigh=-atan2(b*sin(knee),a+b*c). Events for symmetric feet at constant height select the first sample; other events are T/2 and T/4. No Python solver output was used as an oracle.",
+  "legs": [
+    {"name":"right_angle_normal","a":3,"b":4,"t":[0,0,0],"hip_x":0,"p":[0,-5,0],"chicken":false,"admitted":true,"cosine":0,"knee":-1.5707963267948966,"thigh":0.9272952180016122,"roll":0},
+    {"name":"right_angle_chicken","a":3,"b":4,"t":[0,0,0],"hip_x":0,"p":[0,-5,0],"chicken":true,"admitted":true,"cosine":0,"knee":1.5707963267948966,"thigh":-0.9272952180016122,"roll":0},
+    {"name":"translated_rolled","a":3,"b":4,"t":[0,1,2],"hip_x":0.5,"p":[3.5,-4,2],"chicken":false,"admitted":true,"cosine":0,"knee":-1.5707963267948966,"thigh":0.9272952180016122,"roll":0.5404195002705842},
+    {"name":"outside_reach_native_clamps","a":3,"b":4,"t":[0,0,0],"hip_x":0,"p":[0,-8,0],"chicken":false,"admitted":false,"cosine":1.625},
+    {"name":"inside_fold_native_clamps","a":3,"b":4,"t":[0,0,0],"hip_x":0,"p":[0,-0.5,0],"chicken":false,"admitted":false,"cosine":-1.03125},
+    {"name":"folded_singularity","a":3,"b":3,"t":[0,0,0],"hip_x":0,"p":[0,0,0],"chicken":true,"admitted":false,"cosine":-1}
+  ],
+  "motion": {
+    "frame_count":4,"loop_time":1,
+    "parts":[
+      {"name":"hip","frames":[
+        {"translation":{"x":0,"y":5,"z":0},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":0,"y":5,"z":-1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":0,"y":5,"z":-2},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":0,"y":5,"z":-3},"rotation":{"x":1,"y":0,"z":0,"w":0}}]},
+      {"name":"torso","frames":[
+        {"translation":{"x":0,"y":1,"z":0},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":0,"y":1,"z":0},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":0,"y":1,"z":0},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":0,"y":1,"z":0},"rotation":{"x":1,"y":0,"z":0,"w":0}}]},
+      {"name":"lfoot","frames":[
+        {"translation":{"x":-1,"y":-5,"z":-1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":-1,"y":-5,"z":1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":-1,"y":-5,"z":-1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":-1,"y":-5,"z":1},"rotation":{"x":1,"y":0,"z":0,"w":0}}]},
+      {"name":"rfoot","frames":[
+        {"translation":{"x":1,"y":-5,"z":1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":1,"y":-5,"z":-1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":1,"y":-5,"z":1},"rotation":{"x":1,"y":0,"z":0,"w":0}},
+        {"translation":{"x":1,"y":-5,"z":-1},"rotation":{"x":1,"y":0,"z":0,"w":0}}]}
+    ]
+  },
+  "native": {"duration":0.13333333333333333,"stride":3,"mult":0.4444444444444444,"best":0,"events":[0,0.06666666666666667,0.03333333333333333],"velocity":-30,"event_feet":[[-1,-5,-1],[1,-5,1]]},
+  "wrapped": {"time_fraction":0.875,"hip_z":-1.5,"left_z":0},
+  "rotation": {"first":[1,0,0,0],"second":[0,0,1,0],"fraction":0.5,"expected":[0.7071067811865476,0,0.7071067811865476,0]},
+  "visual": {
+    "bones":[
+      {"name":"Pelvis","control":"hip","parent":-1,"point":[0,0,5]},
+      {"name":"Torso_Twist","control":"torso","parent":0,"point":[0,0,6]},
+      {"name":"Upperarm_Left","control":"larm","parent":1,"point":[0,1,6]},
+      {"name":"Forearm_Left","control":"lhand","parent":2,"point":[0,2,6]},
+      {"name":"Upperarm_Right","control":"rarm","parent":1,"point":[0,-1,6]},
+      {"name":"Forearm_Right","control":"rhand","parent":4,"point":[0,-2,6]},
+      {"name":"Thigh_Left","control":"lthigh","parent":0,"point":[0,0.5,5]},
+      {"name":"Calf_Left","control":"lcalf","parent":6,"point":[1,0.5,3]},
+      {"name":"Foot0_Left","control":"lfoot","parent":7,"point":[0,0.5,1]},
+      {"name":"Thigh_Right","control":"rthigh","parent":0,"point":[0,-0.5,5]},
+      {"name":"Calf_Right","control":"rcalf","parent":9,"point":[1,-0.5,3]},
+      {"name":"Foot0_Right","control":"rfoot","parent":10,"point":[0,-0.5,1]}
+    ],
+    "segments":[[6,7],[7,8],[9,10],[10,11],[2,3],[4,5]],
+    "left_knee":[1.340168050416806,0.5,3.2100420126042013]
+  }
+}

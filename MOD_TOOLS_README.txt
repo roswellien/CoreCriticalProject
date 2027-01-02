@@ -17,6 +17,9 @@ Project source: https://github.com/roswellien/MW3Recomp
 Project-authored code: MIT (LICENSE). Three.js r128: MIT; its notice and exact
 upstream file identities are in editor/web/static/js under the Mod Tools folder.
 Pillow 12.3.0: MIT-CMU, installed separately from PyPI with pinned wheel hashes.
+NumPy 2.3.5: BSD-3-Clause, installed separately from PyPI with pinned wheel
+hashes; its wheel bundles OpenBLAS, LAPACK and GCC runtime parts whose own
+licence texts ship inside the wheel's LICENSE files.
 Mech3AX: EUPL-1.2, obtained separately, never bundled by this package.
 
 PACKAGE-CONTENTS.json lists every included source file and its SHA-256.

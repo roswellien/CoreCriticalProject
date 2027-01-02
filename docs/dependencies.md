@@ -131,15 +131,21 @@ These dependencies apply to the editor setup, not the asset-free C++ bootstrap.
 
 | Component | Pin and license | Use and distribution |
 | --- | --- | --- |
-| Pillow | 12.3.0; MIT-CMU | Desktop map images; installed into `.venv-mod-tools` from hash-pinned Windows x64 wheels in `tools/release/mod-tools-requirements.txt` |
+| Pillow | 12.3.0; MIT-CMU | Desktop map images; installed into `.venv-mod-tools` from hash-pinned Windows x64 wheels in `tools/release/mod-tools-requirements.txt`, and bundled in the installer's `Tools/ModTools/site-packages` |
+| NumPy | 2.3.5; BSD-3-Clause | Array math for the Mod Tools Python environment; installed the same way from `tools/release/mod-tools-requirements.txt`. Its wheel bundles OpenBLAS, LAPACK and GCC runtime parts whose own licence texts ship inside the wheel's dist-info LICENSE files |
 | Mech3AX | v0.7.0-rc3 Windows x64; EUPL-1.2 | Archive extraction/reconstruction; user installs separately; observed `unzbd.exe`/`rezbd.exe` SHA-256 pins are enforced by setup |
 | Three.js | r128 / 0.128.0; MIT | Browser scene preview; included source hashes, official upstream URLs and license are recorded in `games/mw3/mod-tools/editor/web/static/js/third-party.json` |
 | Tkinter | Supplied with the user's CPython distribution | Desktop UI; setup checks its availability without fetching another GUI framework |
 
 The Pillow pin matches the existing local editor environment, rather than tracking
-the latest release. Exact wheel hashes were read from
-[PyPI's version metadata](https://pypi.org/pypi/Pillow/12.3.0/json). The wheels keep
-their embedded dependency notices; the source-preview ZIP does not redistribute
-Python, Pillow wheels or Mech3AX binaries. The observed converter binary pins are
-local identities, not independent verification of an upstream release signature.
+the latest release. NumPy 2.3.5 requires Python >= 3.11 and is not withdrawn.
+Exact wheel hashes were read from
+[PyPI's version metadata](https://pypi.org/pypi/Pillow/12.3.0/json) and
+[PyPI's NumPy metadata](https://pypi.org/pypi/numpy/2.3.5/json). The wheels keep
+their embedded dependency notices, including NumPy's bundled OpenBLAS, LAPACK and
+GCC runtime licence files inside the wheel; the source-preview ZIP does not
+redistribute Python, Pillow/NumPy wheels or Mech3AX binaries. The observed
+converter binary pins are local identities, not independent verification of an
+upstream release signature. The installer bundles only the `cp314` `win_amd64`
+wheel of each package, matching the bundled Python 3.14 interpreter.
 See [Mod Tools setup](setup-mod-tools.md) for requirements and remaining limits.

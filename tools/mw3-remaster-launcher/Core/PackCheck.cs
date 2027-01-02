@@ -40,6 +40,51 @@ namespace MW3RemasterLauncher.Core
 
         public const int MaxPathLength = 240;
 
+        // The reserved development min_engine_version. The manifest schema accepts it as a
+        // numeric triple, but it is never a real first supporting release, so ordinary
+        // validation — shared, imported, release and published packs alike — refuses it
+        // everywhere, and only the explicit LocalModStudioDevelopment context accepts it.
+        // Nothing inside a pack, project or archive can grant that context.
+        public const string DevelopmentEngineVersion = "0.0.0";
+        public const string ReservedEngineVersionCode = "min-engine-version-reserved";
+
+        /// <summary>
+        /// Whether a version triple is the reserved development value, compared numerically:
+        /// the schema also admits spellings such as 00.0.0, so 00.0.0 is reserved too. A
+        /// malformed value is not reserved; the schema reports it as manifest-invalid.
+        /// </summary>
+        public static bool IsReservedEngineVersion(string? version)
+        {
+            if (version is null) return false;
+            var parts = version.Split('.');
+            foreach (var part in parts)
+            {
+                // NumberStyles.Integer matches Python's int(): surrounding whitespace and a
+                // sign are accepted. Where this runs after CheckManifest, the schema has
+                // already restricted the spelling, so this only decides "reserved or not".
+                if (!long.TryParse(part, System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out var component) || component != 0)
+                    return false;
+            }
+            return true;
+        }
+
+        internal static List<PackProblem> ReservedEngineVersionProblems(
+            JsonElement manifest, LocalModStudioDevelopment context)
+        {
+            var problems = new List<PackProblem>();
+            if (context.Enabled) return problems;
+            if (manifest.ValueKind != JsonValueKind.Object) return problems;
+            if (!manifest.TryGetProperty("min_engine_version", out var version)
+                || version.ValueKind != JsonValueKind.String) return problems;
+            if (!IsReservedEngineVersion(version.GetString())) return problems;
+            problems.Add(new PackProblem(ReservedEngineVersionCode,
+                $"min_engine_version {DevelopmentEngineVersion} is reserved for a local Mod Studio development pack " +
+                "and is refused by ordinary validation; only an explicit LocalModStudioDevelopment context accepts it"));
+            return problems;
+        }
+
+
         // Contract 4: what a visual may dress, and how each kind of target is named.
         private static readonly Regex[] TargetPatterns =
         {
@@ -146,9 +191,17 @@ namespace MW3RemasterLauncher.Core
         public static List<PackProblem> CheckPack(string packFolder) =>
             CheckPack(packFolder, MaxHudRegistryBytes, MaxHudDecodedBytes);
 
+        /// <summary>CheckPack with the explicit local Mod Studio development context.</summary>
+        public static List<PackProblem> CheckPack(string packFolder, LocalModStudioDevelopment context) =>
+            CheckPack(packFolder, MaxHudRegistryBytes, MaxHudDecodedBytes, context);
+
         // Per-call limits let tests exercise the real accounting without changing shared state.
         internal static List<PackProblem> CheckPack(string packFolder, long registryLimit,
-            long decodedLimit)
+            long decodedLimit) =>
+            CheckPack(packFolder, registryLimit, decodedLimit, LocalModStudioDevelopment.Ordinary);
+
+        internal static List<PackProblem> CheckPack(string packFolder, long registryLimit,
+            long decodedLimit, LocalModStudioDevelopment context)
         {
             var manifestPath = Path.Combine(packFolder, ManifestName);
             if (!File.Exists(manifestPath))
@@ -185,9 +238,9 @@ namespace MW3RemasterLauncher.Core
 
             using var documentLifetime = parsedDocument;
 
-            var schemaProblems = CheckManifest(parsedDocument.RootElement);
+            var schemaProblems = CheckManifest(parsedDocument.RootElement, context);
 
-            // If schema validation failed, stop here!
+            // If schema validation or the version policy failed, stop here!
             // Later checks read fields the schema has just said are wrong or missing.
             if (schemaProblems.Count > 0)
             {
@@ -450,7 +503,8 @@ namespace MW3RemasterLauncher.Core
             return problems;
         }
 
-        internal static List<PackProblem> CheckManifest(JsonElement manifest)
+        internal static List<PackProblem> CheckManifest(JsonElement manifest,
+            LocalModStudioDevelopment context = default)
         {
             using var schema = LoadSchemaDocument();
             var typedPaths = new List<string>();
@@ -469,13 +523,17 @@ namespace MW3RemasterLauncher.Core
             }
             // Both folder checks and pre-extraction install checks use this filter. Paths
             // do not escape slashes in field names, hence the top-level guard above.
-            return JsonSchemaSubset.FindViolations(manifest, schema.RootElement)
+            var problems = JsonSchemaSubset.FindViolations(manifest, schema.RootElement)
                 .Where(violation => !typedPaths.Any(path => violation.Path == path ||
                     violation.Path.StartsWith(path + "/", StringComparison.Ordinal)))
                 .Select(violation => new PackProblem(
                     violation.Keyword == "additionalProperties" ? "manifest-unknown-field" : "manifest-invalid",
                     $"{(violation.Path.Length == 0 ? "/" : violation.Path)}: {violation.Message}"))
                 .ToList();
+            if (problems.Count > 0) return problems;
+            // The closed schema runs first, so a malformed version is manifest-invalid and
+            // never the reserved-value code; the reserved development value follows.
+            return ReservedEngineVersionProblems(manifest, context);
         }
 
         private static HashSet<string> GetFilesOnDisk(string packFolder)

@@ -1,0 +1,14 @@
+[
+  [
+    "chicken", ["false"],
+    "clan", ["false"],
+    "max_mass", [50],
+    "weight_class", ["medium"],
+    "skins", ["Copied skin fixture", ["old_image"]],
+    "damage", ["old_damage"],
+    "camera", ["attach", ["desired_pos", [0, 1, -0.5]]],
+    "hud", ["cage", ["authored_cage"]],
+    "animations", ["canned", [], "motion", ["walk", ["trans", [0.1, 0.9]]]],
+    "configurations", ["primary", ["equipment", null, "weapons", null]]
+  ]
+]

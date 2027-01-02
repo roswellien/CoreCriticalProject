@@ -1,0 +1,101 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "Core Critical authored P03 fixture"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "name": "RigidMech",
+      "nodes": [0, 1, 2]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Torso",
+      "mesh": 0
+    },
+    {
+      "name": "LeftArm",
+      "mesh": 1
+    },
+    {
+      "name": "socket_weapon_left",
+      "translation": [2.5, 1.0, 2.0]
+    }
+  ],
+  "materials": [
+    {
+      "name": "armor_main",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [0.4, 0.5, 0.6, 1.0],
+        "metallicFactor": 0.2,
+        "roughnessFactor": 0.7
+      }
+    },
+    {
+      "name": "armor_trim",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [0.8, 0.6, 0.2, 1.0],
+        "metallicFactor": 0.4,
+        "roughnessFactor": 0.5
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "TorsoMesh",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        }
+      ]
+    },
+    {
+      "name": "LeftArmMesh",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 7,
+          "material": 1
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "rigid.bin",
+      "byteLength": 208
+    }
+  ],
+  "bufferViews": [
+    {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 72, "byteLength": 24},
+    {"buffer": 0, "byteOffset": 96, "byteLength": 6},
+    {"buffer": 0, "byteOffset": 104, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 140, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 176, "byteLength": 24},
+    {"buffer": 0, "byteOffset": 200, "byteLength": 6}
+  ],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 2.0], "max": [2.0, 2.0, 2.0]},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+    {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"},
+    {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3", "min": [2.0, 0.5, 2.0], "max": [3.0, 2.0, 2.0]},
+    {"bufferView": 5, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 6, "componentType": 5126, "count": 3, "type": "VEC2"},
+    {"bufferView": 7, "componentType": 5123, "count": 3, "type": "SCALAR"}
+  ]
+}

@@ -213,6 +213,9 @@ class MechBaseTests(unittest.TestCase):
         self.assertTrue(all(c == {"r": 20, "g": 100, "b": 220} for _, c in result))
         with self.assertRaisesRegex(ValueError, "Cannot reach triangle budget"):
             simplify(corners, 5, minimum=5)
+        closest = simplify(corners, 5, minimum=5, accept_closest=True)
+        self.assertGreater(len(closest) // 3, 5)
+        self.assertLess(len(closest), len(corners))
         self.assertEqual(allocate_triangles([100, 100], [1, 3], 40, 8), [14, 26])
         self.assertEqual(allocate_triangles([2, 100], [1, 3], 40, 8), [2, 38])
         with self.assertRaises(ValueError):
@@ -285,6 +288,67 @@ class MechBaseTests(unittest.TestCase):
             controller, mesh, textures, target_triangles=16, authored_base=True
         )
         self.assertEqual([len(m["polygons"]) for m in authored["models"]], [8, 8])
+
+    def test_builder_loads_from_the_fixed_layout_without_the_marker_studio(self):
+        # P11: the packaged builder must import under python -I -B from the installed
+        # bundle, so it resolves helpers from its own directory and the shared
+        # mech_controller_io module, never from muzzle-marker-studio or the editor.
+        source = Path(base.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("muzzle-marker-studio", source)
+        self.assertNotIn("extract_assets_3d", source)
+        self.assertIn("MOD_TOOLS_DIR = Path(__file__).resolve().parent", source)
+        self.assertIn("from mech_controller_io import", source)
+        import mech_controller_io as shared
+
+        # The shared reader still exposes the names the firepoint studio re-exports.
+        for name in ("read_json", "reference_frames", "controller_frame", "local_frame",
+                     "parent_index", "normalize_node_name"):
+            self.assertTrue(callable(getattr(shared, name)))
+
+    def test_shared_rotate_translate_scale_matches_the_editor_matrix(self):
+        # mech_controller_io mirrors editor.core.extract_assets_3d.make_transform_matrix
+        # so the installed bundle needs no editor import; pin the two equal here in the
+        # checkout, where both are importable.
+        import math as _math
+        from editor.core.extract_assets_3d import make_transform_matrix
+        from mech_controller_io import rotate_translate_scale
+
+        cases = [
+            ({"x": 0, "y": 0, "z": 0}, {"x": 0, "y": 0, "z": 0}, {"x": 1, "y": 1, "z": 1}),
+            ({"x": 1, "y": -2, "z": 3}, {"x": _math.pi / 2, "y": 0, "z": _math.pi / 2},
+             {"x": 2, "y": 3, "z": 4}),
+            ({"x": -0.5, "y": 2, "z": 0.25}, {"x": 0.3, "y": -1.2, "z": 2.9},
+             {"x": 0.5, "y": 1.5, "z": 2.5}),
+        ]
+        for translate, rotate, scale in cases:
+            with self.subTest(translate=translate, rotate=rotate, scale=scale):
+                expected = make_transform_matrix(translate, rotate, scale)
+                actual = rotate_translate_scale(translate, rotate, scale)
+                for expected_row, actual_row in zip(expected, actual, strict=True):
+                    for expected_value, actual_value in zip(expected_row, actual_row, strict=True):
+                        self.assertAlmostEqual(expected_value, actual_value, places=12)
+
+    def test_firepoint_reader_reexports_the_shared_helpers(self):
+        # P11 factored the reader/frame helpers into mech_controller_io; the marker
+        # studio module keeps every name for its callers and P17.
+        studio_dir = Path(base.__file__).resolve().parent / "muzzle-marker-studio"
+        studio = studio_dir / "build_firepoint_pack.py"
+        sys.path.insert(0, str(studio.parent))
+        import build_firepoint_pack as firepoint
+
+        for name in ("read_json", "reference_frames", "controller_frame", "local_frame",
+                     "parent_index", "normalize_node_name", "object_transform", "xyz"):
+            self.assertTrue(callable(getattr(firepoint, name)), name)
+        # A RotateTranslateScale transform without a preserved matrix still resolves
+        # through the shared Euler path.
+        import numpy as np
+        node = {"data": {"Object3d": {"transform": {"RotateTranslateScale": {
+            "translate": {"x": 1, "y": 2, "z": 3},
+            "rotate": {"x": 0.0, "y": 0.0, "z": 1.5707963267948966},
+            "scale": {"x": 1, "y": 1, "z": 1}, "original": None}}}}}
+        frame = firepoint.local_frame(node)
+        expected = np.array([[0, -1, 0, 1], [1, 0, 0, 2], [0, 0, 1, 3], [0, 0, 0, 1]], float)
+        np.testing.assert_allclose(frame, expected, atol=1e-12)
 
 
 if __name__ == "__main__":

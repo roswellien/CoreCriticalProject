@@ -18,10 +18,18 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from mech_base_simplify import allocate_triangles, simplify
 
-sys.path.insert(0, str(Path(__file__).with_name("muzzle-marker-studio")))
-from build_firepoint_pack import (
+# Fixed shipped-layout imports: under `python -I -B` the script's directory is not on
+# sys.path, so add this file's own directory explicitly. This works identically in
+# the checkout and in the installed mod-tools bundle, without PYTHONPATH or the
+# current directory. The frame helpers come from the shared mech_controller_io
+# module, not from the muzzle-marker studio reader, so importing this builder never
+# loads the studio's editor/pack dependencies.
+MOD_TOOLS_DIR = Path(__file__).resolve().parent
+if str(MOD_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(MOD_TOOLS_DIR))
+from mech_base_simplify import allocate_triangles, simplify
+from mech_controller_io import (
     controller_frame,
     local_frame,
     normalize_node_name,
@@ -41,6 +49,9 @@ NATIVE_CHUNK_CORNERS = 1023
 # Annihilator 580/304 (19/13). 600/300 stays near these CPU/shadow costs.
 LOD_TRIANGLES = (600, 300)
 MIN_PART_TRIANGLES = 8
+# A mech is measured in metres. This also leaves room for finite float32 bounds
+# and squared lengths after transforms, well beyond any supported mech size.
+MAX_MODEL_COORDINATE = 1_000_000.0
 
 
 class Reader:
@@ -89,6 +100,8 @@ def texture_data(data):
 
 
 def xyz(values):
+    if any(not math.isfinite(value) or abs(value) > MAX_MODEL_COORDINATE for value in values):
+        raise ValueError("Base coordinate exceeds the finite model size limit")
     return dict(zip("xyz", map(float, values), strict=True))
 
 
@@ -193,7 +206,11 @@ def build_base(
     min_part_triangles=8,
     authored_base=False,
     materials=None,
+    accept_closest=False,
+    warnings=None,
 ):
+    if warnings is None:
+        warnings = []
     refs = reference_frames(mesh)
     images = texture_data(textures)
     reader = Reader(mesh, b"BWMESH4\0")
@@ -214,6 +231,10 @@ def build_base(
     names = [normalize_node_name(node["name"]) for node in nodes]
     if len(set(names)) != len(names):
         raise ValueError("Controller node names must be unique")
+    # A schema-valid child_indices: null means no children everywhere below.
+    for node in nodes:
+        if node.get("child_indices") is None:
+            node["child_indices"] = []
     geometry = defaultdict(list)
     total = 0
     for batch in range(batches):
@@ -225,13 +246,14 @@ def build_base(
         vertices = reader.take(count * 32)
         indices = reader.unpack(f"<{count}I") if bone == 0xFFFFFFFF else [bone] * count
         mount = names.index(visibility)
-        _, frame = controller_frame(nodes, mount, refs)
-        ancestors, cursor = set(), mount
-        while cursor is not None and cursor not in ancestors:
-            ancestors.add(cursor)
-            cursor = parent_index(nodes, cursor)
-        if owner not in {names[i] for i in ancestors}:
-            raise ValueError("Visibility does not belong to the prepared owner")
+        control, frame = controller_frame(nodes, mount, refs)
+        # The batch owner must be the visibility node's own nearest reference control,
+        # not just any ancestor: the frame below is that control's.
+        if normalize_node_name(control) != owner:
+            raise ValueError(
+                f"The prepared owner {owner!r} is not the owning reference control "
+                f"{control!r} of visibility {visibility!r}"
+            )
         to_local = np.linalg.inv(frame)
         batch_corners, uvs = [], []
         for i, index in enumerate(indices):
@@ -241,8 +263,8 @@ def build_base(
             if not all(math.isfinite(value) for value in values):
                 raise ValueError("Nonfinite prepared vertex")
             position = (to_local @ bones[index] @ [*values[:3], 1])[:3]
-            if not np.isfinite(position).all():
-                raise ValueError("Invalid base vertex")
+            if not np.isfinite(position).all() or np.max(np.abs(position)) > MAX_MODEL_COORDINATE:
+                raise ValueError("Invalid base vertex coordinate or excessive model size")
             batch_corners.append(position)
             uvs.append(np.array(values[6:8]))
         for start in range(0, count, 3):
@@ -277,21 +299,42 @@ def build_base(
                 ).sum()
             )
         )
-    budgets = allocate_triangles(counts, areas, target_triangles, min_part_triangles)
+    budgets = allocate_triangles(counts, areas, target_triangles, min_part_triangles,
+                                 relax_minimum=True)
     if authored_base and sum(counts) > target_triangles:
         raise ValueError(
             "Authored base exceeds triangle budget; raise --target-triangles explicitly"
         )
     mounted = defaultdict(list)
+    vanished = []
     for key, budget in zip(parts, budgets):
         corners = (
             geometry[key]
             if authored_base
             else simplify(
-                geometry[key], budget, minimum=min(len(geometry[key]) // 3, min_part_triangles)
+                geometry[key],
+                budget,
+                minimum=min(len(geometry[key]) // 3, min_part_triangles, budget),
+                accept_closest=accept_closest,
             )
         )
-        mounted[key[0]].extend(corners)
+        if geometry[key] and not corners:
+            vanished.append(key)
+        else:
+            mounted[key[0]].extend(corners)
+    for mount, owner, _batch in vanished:
+        # A part whose triangles all vanished in the 0.1 mm weld is left out, unless
+        # it was the only geometry of its control: then the control would silently
+        # lose its whole model, which is refused with the part's name.
+        if not any(key[1] == owner and key not in vanished for key in parts):
+            raise ValueError(
+                f"The part of control {owner!r} on {names[mount]!r} lost every triangle "
+                "in the 0.1 mm weld; regenerate the conversion or author a base mesh."
+            )
+        warnings.append(
+            f"The part of control {owner!r} on {names[mount]!r} lost every triangle in "
+            "the 0.1 mm weld and was left out."
+        )
     geometry = mounted
     if materials is None:
         materials = palette_materials()
@@ -325,44 +368,53 @@ def build_base(
             }
     # Bounds must describe the new geometry, including nested controls. Leaving
     # the placeholder boxes here would change hit/culling behaviour with HD off.
-    active = set()
+    # The traversal is iterative: a schema-valid 4096-node chain must not hit
+    # Python's recursion limit.
     completed = {}
-
-    def bounds(index):
-        if index in active:
-            raise ValueError("Controller cycle")
-        if index in completed:
-            return completed[index]
-        active.add(index)
-        points = [p for p, _ in geometry[index]]
-        for child in nodes[index]["child_indices"]:
-            if parent_index(nodes, child) != index:
-                raise ValueError("Invalid controller hierarchy")
-            child_points = bounds(child)
-            transform = local_frame(nodes[child])
-            points.extend((transform @ [*p, 1])[:3] for p in child_points)
-        if points:
-            low, high = np.min(points, axis=0), np.max(points, axis=0)
-        else:
-            low = high = np.zeros(3)
-        box = {"a": xyz(low), "b": xyz(high)}
-        nodes[index]["node_bbox"] = box
-        nodes[index]["child_bbox"] = copy.deepcopy(box)
-        active.remove(index)
-        completed[index] = (
-            [
-                np.array([x, y, z])
-                for x in (low[0], high[0])
-                for y in (low[1], high[1])
-                for z in (low[2], high[2])
-            ]
-            if points
-            else []
-        )
-        return completed[index]
-
-    for index in range(len(nodes)):
-        bounds(index)
+    for root in range(len(nodes)):
+        if root in completed:
+            continue
+        active = set()
+        stack = [(root, False)]
+        while stack:
+            index, expanded = stack.pop()
+            if expanded:
+                active.discard(index)
+                points = [p for p, _ in geometry[index]]
+                for child in nodes[index]["child_indices"]:
+                    if type(child) is not int or not 0 <= child < len(nodes):
+                        raise ValueError("Invalid controller child index")
+                    if parent_index(nodes, child) != index:
+                        raise ValueError("Invalid controller hierarchy")
+                    transform = local_frame(nodes[child])
+                    points.extend((transform @ [*p, 1])[:3] for p in completed[child])
+                if points:
+                    low, high = np.min(points, axis=0), np.max(points, axis=0)
+                else:
+                    low = high = np.zeros(3)
+                box = {"a": xyz(low), "b": xyz(high)}
+                nodes[index]["node_bbox"] = box
+                nodes[index]["child_bbox"] = copy.deepcopy(box)
+                completed[index] = (
+                    [
+                        np.array([x, y, z])
+                        for x in (low[0], high[0])
+                        for y in (low[1], high[1])
+                        for z in (low[2], high[2])
+                    ]
+                    if points
+                    else []
+                )
+            elif index not in completed:
+                if index in active:
+                    raise ValueError("Controller cycle")
+                active.add(index)
+                stack.append((index, True))
+                for child in nodes[index]["child_indices"]:
+                    if type(child) is not int or not 0 <= child < len(nodes):
+                        raise ValueError("Invalid controller child index")
+                    if child not in completed:
+                        stack.append((child, False))
     result.pop("model_sha256", None)
     result.pop("material_usage", None)
     return result

@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-import-engine-gates-v1.schema.json",
+  "title": "Donor import engine gates, version 1",
+  "description": "The first supporting release per donor-import feature, each with its supporting commit evidence, or null while unassigned. The reserved development value 0.0.0 is never an assigned release. The checker in tools/packs reads only the keywords listed in tools/packs/json_schema_subset.py; adding another keyword here fails that checker until it is taught the keyword.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "first_release",
+    "evidence"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "first_release": {
+      "description": "The assigned first supporting release per feature, or null while unassigned.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stock_shares_v1",
+        "cockpit_visual_v1"
+      ],
+      "properties": {
+        "stock_shares_v1": {
+          "$ref": "#/$defs/engine_assigned_release"
+        },
+        "cockpit_visual_v1": {
+          "$ref": "#/$defs/engine_assigned_release"
+        }
+      }
+    },
+    "evidence": {
+      "description": "The supporting commit evidence matching each first_release entry.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stock_shares_v1",
+        "cockpit_visual_v1"
+      ],
+      "properties": {
+        "stock_shares_v1": {
+          "$ref": "#/$defs/engine_commit_evidence"
+        },
+        "cockpit_visual_v1": {
+          "$ref": "#/$defs/engine_commit_evidence"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "engine_assigned_release": {
+      "description": "The first release that supports the feature, or null while unassigned.",
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/engine_release"
+        }
+      ]
+    },
+    "engine_release": {
+      "description": "A numeric release triple. The reserved development value 0.0.0 is not a real release and is forbidden here, in every spelling of zero (00.0.0 and the like), not only the text 0.0.0.",
+      "type": "string",
+      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}(?![\\s\\S])",
+      "not": {
+        "pattern": "^0+\\.0+\\.0+(?![\\s\\S])"
+      }
+    },
+    "engine_commit_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "notes"
+      ],
+      "properties": {
+        "commit": {
+          "description": "The supporting commit, or null while the release is unassigned.",
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+            }
+          ]
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      }
+    }
+  }
+}

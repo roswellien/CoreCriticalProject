@@ -24,15 +24,41 @@ MAX_DEPTH = 128
 MAX_PRIMITIVES = 4096
 
 
+class AccessorRows:
+    """Read a validated binary attribute without retaining scene-sized row arrays."""
+
+    def __init__(self, data, offset, stride, count, fmt, maximum):
+        self.data, self.offset, self.stride = data, offset, stride
+        self.count, self.fmt, self.maximum = count, fmt, maximum
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self.count))]
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        row = list(struct.unpack_from(self.fmt, self.data, self.offset + index*self.stride))
+        require(all(math.isfinite(value) for value in row), "accessor", "nonfinite attribute")
+        if self.maximum is not None:
+            row = [value/self.maximum for value in row]
+        return row
+
+
 class Glb:
     def item(self, key, index):
         values = self.doc.get(key, [])
         require(type(index) is int and 0 <= index < len(values), key, "invalid index")
         return values[index]
 
-    def __init__(self, path, budget=None):
+    def __init__(self, path, budget=None, *, lazy_accessors=False):
         self.budget = budget if budget is not None else Budget()
+        self.lazy_accessors = lazy_accessors
         require(path.stat().st_size <= 512 * 1024 * 1024, path, "GLB exceeds 512 MiB")
+        self.budget.allocate(path.stat().st_size * (1 if lazy_accessors else 3), path)
         data = path.read_bytes()
         require(len(data) >= 20, path, "truncated GLB")
         magic, version, size = struct.unpack_from("<4sII", data)
@@ -44,13 +70,17 @@ class Glb:
             size, kind = struct.unpack_from("<II", data, offset)
             offset += 8
             require(size % 4 == 0 and offset + size <= len(data), path, "invalid chunk length")
-            chunks.append((kind, data[offset : offset + size]))
+            # Donor reads keep a view into one immutable file buffer. The
+            # converter's existing eager path and reservations remain unchanged.
+            chunk = memoryview(data)[offset : offset + size] if lazy_accessors else data[offset : offset + size]
+            chunks.append((kind, chunk))
             offset += size
         require(
             [k for k, _ in chunks] == [0x4E4F534A, 0x004E4942], path, "expected JSON and BIN chunks"
         )
+        self.budget.allocate(len(chunks[0][1]) * 32, "GLB JSON")
         self.doc = json.loads(
-            chunks[0][1],
+            bytes(chunks[0][1]) if lazy_accessors else chunks[0][1],
             object_pairs_hook=unique_pairs,
             parse_constant=lambda value: number(float(value), str(path)),
         )
@@ -125,6 +155,12 @@ class Glb:
             f"accessor {index}",
             "out of bounds",
         )
+        if self.lazy_accessors:
+            # A binary view and its current row coexist with expanded corners;
+            # whole-accessor row/scalar arrays never exist on this path.
+            self.budget.allocate(2048, f"accessor {index} view")
+            maximum = (255 if component == 5121 else 65535) if accessor.get("normalized") else None
+            return AccessorRows(data, offset, stride, count, fmt, maximum)
         # Includes Python row/scalar overhead and normalized conversion copies.
         self.budget.allocate(count * (128 + width * 64), f"accessor {index}")
         values = [list(struct.unpack_from(fmt, data, offset + i * stride)) for i in range(count)]
@@ -179,7 +215,13 @@ class Glb:
             rotation[row * 4 + 3] = translation[row]
         return matrix(rotation, "node TRS")
 
-    def scene(self, selected=None):
+    def scene(self, selected=None, *, allow_missing_attributes=False):
+        """Read validated triangles; donor previews may display absent UVs/normals.
+
+        The converter keeps its strict default. Preview placeholders never change the
+        source GLB, and the donor report separately records missing source attributes.
+        All graph, topology, skin and budget checks apply in either mode.
+        """
         nodes = self.doc.get("nodes", [])
         require(len(nodes) <= MAX_NODES, "nodes", "node work budget exceeded")
         material_names = self.material_names()
@@ -243,7 +285,8 @@ class Glb:
                     "unsupported vertex inputs (including extra skin weights)",
                 )
                 require(
-                    {"POSITION", "NORMAL", "TEXCOORD_0"} <= attributes.keys(),
+                    {"POSITION", "NORMAL", "TEXCOORD_0"} <= attributes.keys()
+                    or (allow_missing_attributes and "POSITION" in attributes),
                     context,
                     "position, normal and UV required",
                 )
@@ -256,8 +299,11 @@ class Glb:
                 )
                 self.budget.corners(corner_count, context)
                 positions = self.accessor(attributes["POSITION"], "VEC3")
-                normals = self.accessor(attributes["NORMAL"], "VEC3")
-                uvs = self.accessor(attributes["TEXCOORD_0"], "VEC2", (5121, 5123, 5126), True)
+                normals = self.accessor(attributes["NORMAL"], "VEC3") if "NORMAL" in attributes else None
+                uvs = (
+                    self.accessor(attributes["TEXCOORD_0"], "VEC2", (5121, 5123, 5126), True)
+                    if "TEXCOORD_0" in attributes else None
+                )
                 weights = [[] for _ in positions]
                 if "skin" in node:
                     require(
@@ -342,7 +388,8 @@ class Glb:
                         "weights without skin",
                     )
                 require(
-                    len(positions) == len(normals) == len(uvs), context, "attribute count mismatch"
+                    (normals is None or len(positions) == len(normals))
+                    and (uvs is None or len(positions) == len(uvs)), context, "attribute count mismatch"
                 )
                 indices = (
                     [
@@ -358,8 +405,12 @@ class Glb:
                     context,
                     "invalid triangle indices",
                 )
-                self.item("materials", primitive["material"])
-                material_name = material_names[primitive["material"]]
+                if "material" in primitive:
+                    self.item("materials", primitive["material"])
+                    material_name = material_names[primitive["material"]]
+                else:
+                    require(allow_missing_attributes, context, "material required")
+                    material_name = "unassigned"
                 vertices = []
                 determinant = (
                     transform[0] * (transform[5] * transform[10] - transform[6] * transform[9])
@@ -372,15 +423,29 @@ class Glb:
                         for offset in range(0, len(indices), 3)
                         for i in (indices[offset], indices[offset + 2], indices[offset + 1])
                     ]
-                for vertex in indices:
-                    uv = vector(uvs[vertex], 2, context)
+                for corner_index, vertex in enumerate(indices):
+                    uv = vector(uvs[vertex], 2, context) if uvs is not None else [0.0, 0.0]
+                    if normals is not None:
+                        vertex_normal = vector(normals[vertex], 3, context)
+                    else:
+                        first = corner_index - corner_index % 3
+                        a, b, c = [vector(positions[i], 3, context) for i in indices[first:first + 3]]
+                        ab = [b[i] - a[i] for i in range(3)]
+                        ac = [c[i] - a[i] for i in range(3)]
+                        vertex_normal = [ab[1]*ac[2] - ab[2]*ac[1],
+                                         ab[2]*ac[0] - ab[0]*ac[2],
+                                         ab[0]*ac[1] - ab[1]*ac[0]]
+                        if determinant < 0:
+                            # Indices were flipped for negative-determinant mirroring, and
+                            # normal() applies the inverse-transpose (which already reflects).
+                            vertex_normal = [-c for c in vertex_normal]
                     # glTF images start at the top; native/Blender UVs start below.
                     uv[1] = 1 - uv[1]
                     vertices.append(
                         {
                             "position": point(transform, vector(positions[vertex], 3, context)),
                             "normal": normal(
-                                transform, vector(normals[vertex], 3, context), context
+                                transform, vertex_normal, context
                             ),
                             "uv": uv,
                             "weights": weights[vertex],

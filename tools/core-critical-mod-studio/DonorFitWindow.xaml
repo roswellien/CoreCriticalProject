@@ -1,0 +1,123 @@
+<Window x:Class="CoreCriticalModStudio.DonorFitWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:viewer="clr-namespace:CoreCriticalModStudio.Viewer"
+        Title="Fit to an MW3 mech" Width="1280" Height="800" MinWidth="1000" MinHeight="640"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource BrushGround}" Foreground="{StaticResource BrushInk}"
+        FontFamily="{StaticResource FontBody}" FontSize="13">
+    <!-- The panel has its own background so that a picture of the content alone is complete. -->
+    <DockPanel Background="{StaticResource BrushGround}"
+               TextElement.Foreground="{StaticResource BrushInk}">
+        <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource BrushRule}"
+                BorderThickness="0,1,0,0" Padding="16,10">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="CancelButton" Content="Cancel" Click="CancelFit" IsEnabled="False"
+                            MinWidth="84" Padding="12,5" Margin="0,0,8,0"
+                            Style="{StaticResource StudioButton}" />
+                    <Button x:Name="CloseButton" Content="Close" Click="CloseWindow" MinWidth="84"
+                            Padding="12,5" Margin="0,0,8,0" Style="{StaticResource StudioButton}" />
+                    <Button x:Name="ConfirmButton" Content="Confirm this fit" Click="ConfirmFit"
+                            IsEnabled="False" Padding="12,5"
+                            ToolTip="Makes this the mech of your project. You can convert it afterwards."
+                            Style="{StaticResource StudioPrimaryButton}" />
+                </StackPanel>
+                <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                    <TextBlock x:Name="StatusText" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite" />
+                    <ProgressBar x:Name="FitProgress" Height="6" Margin="0,6,0,0" Visibility="Collapsed"
+                                 AutomationProperties.Name="Fit progress"
+                                 Style="{StaticResource StudioProgressBar}" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <DockPanel DockPanel.Dock="Left" Width="300" Margin="16,14,0,14">
+            <StackPanel x:Name="ChoicesPanel" DockPanel.Dock="Top">
+                <TextBlock Text="Fit to an MW3 mech" FontFamily="{StaticResource FontDisplay}"
+                           FontSize="20" Margin="0,0,0,10" />
+                <Label Content="_Moves like this MW3 mech" Target="{Binding ElementName=MechPicker}"
+                       Style="{StaticResource StudioLabel}" />
+                <ComboBox x:Name="MechPicker" DisplayMemberPath="Label" SelectionChanged="ChoicesChanged"
+                          Style="{StaticResource StudioComboBox}" Margin="0,0,0,8" />
+                <Label Content="_Height (empty: same as the MW3 mech)" Target="{Binding ElementName=HeightBox}"
+                       Style="{StaticResource StudioLabel}" />
+                <TextBox x:Name="HeightBox" TextChanged="ChoicesChanged" Margin="0,0,0,8"
+                         Style="{StaticResource StudioTextBox}" />
+                <Label Content="_Far-away model triangles (empty: automatic)"
+                       Target="{Binding ElementName=TrianglesBox}" Style="{StaticResource StudioLabel}" />
+                <TextBox x:Name="TrianglesBox" TextChanged="ChoicesChanged" Margin="0,0,0,8"
+                         Style="{StaticResource StudioTextBox}" />
+                <Label Content="Model _faces" Target="{Binding ElementName=FacingPicker}"
+                       Style="{StaticResource StudioLabel}" />
+                <ComboBox x:Name="FacingPicker" SelectedIndex="0" SelectionChanged="ChoicesChanged"
+                          Style="{StaticResource StudioComboBox}" Margin="0,0,0,10">
+                    <ComboBoxItem Content="The direction in the file" />
+                    <ComboBoxItem Tag="+X" Content="+X" />
+                    <ComboBoxItem Tag="-Z" Content="−Z (glTF and Blender exports)" />
+                </ComboBox>
+                <Button x:Name="FitButton" Content="Fit" Click="StartFit" IsEnabled="False"
+                        Padding="12,6" Margin="0,0,0,14" Style="{StaticResource StudioPrimaryButton}" />
+                <TextBlock x:Name="PartsHeading" Text="Parts" FontWeight="SemiBold" Margin="0,0,0,6" />
+            </StackPanel>
+            <ListBox x:Name="PartList" SelectionChanged="PartSelected"
+                     AutomationProperties.Name="Fitted parts" Style="{StaticResource StudioListBox}">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Orientation="Horizontal" Margin="2">
+                            <Rectangle Width="12" Height="26" Margin="0,0,8,0" Fill="{Binding Swatch}" />
+                            <StackPanel>
+                                <TextBlock Text="{Binding Part.Name}" />
+                                <TextBlock Text="{Binding Description}" FontSize="11"
+                                           Foreground="{StaticResource BrushMuted}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </DockPanel>
+
+        <DockPanel DockPanel.Dock="Right" Width="330" Margin="0,14,16,14">
+            <TextBlock DockPanel.Dock="Top" Text="Fit report" FontWeight="SemiBold" Margin="0,0,0,8" />
+            <TextBlock x:Name="ErrorText" DockPanel.Dock="Top" Margin="0,0,0,10" TextWrapping="Wrap"
+                       Visibility="Collapsed" Style="{StaticResource StudioErrorText}"
+                       AutomationProperties.LiveSetting="Assertive" />
+            <TextBox x:Name="ReportText" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+                     VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" Padding="10"
+                     AutomationProperties.Name="Fit report" Style="{StaticResource StudioTextBox}" />
+        </DockPanel>
+
+        <DockPanel Margin="14">
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8" LastChildFill="False">
+                <TabControl x:Name="LodTabs" DockPanel.Dock="Left" Width="260" SelectionChanged="LodChanged"
+                            Style="{StaticResource StudioTabControl}">
+                    <TabItem Header="Close (LOD 0)" Style="{StaticResource StudioTabItem}" />
+                    <TabItem Header="Far (LOD 1)" Style="{StaticResource StudioTabItem}" />
+                </TabControl>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="FrontButton" Content="Front" Click="ShowFront" Padding="10,4"
+                            Margin="4,0,0,0" Style="{StaticResource StudioButton}" />
+                    <Button x:Name="SideButton" Content="Side" Click="ShowSide" Padding="10,4"
+                            Margin="4,0,0,0" Style="{StaticResource StudioButton}" />
+                    <Button x:Name="AngleButton" Content="Angle" Click="ShowAngle" Padding="10,4"
+                            Margin="4,0,0,0" Style="{StaticResource StudioButton}" />
+                </StackPanel>
+            </DockPanel>
+            <TextBlock x:Name="LegendText" DockPanel.Dock="Bottom" Margin="0,8,0,0" TextWrapping="Wrap"
+                       Foreground="{StaticResource BrushMuted}" />
+            <WrapPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                <CheckBox x:Name="BoneColoursBox" Content="Bone colours" IsChecked="True"
+                          Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center"
+                          Foreground="{StaticResource BrushInk}" />
+                <CheckBox x:Name="JointsBox" Content="Joints" IsChecked="True"
+                          Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center"
+                          Foreground="{StaticResource BrushInk}" />
+                <CheckBox x:Name="MotionDonorBox" Content="MW3 mech" IsChecked="True"
+                          Click="DisplayChanged" VerticalContentAlignment="Center"
+                          Foreground="{StaticResource BrushInk}" />
+            </WrapPanel>
+            <viewer:StudioViewport x:Name="SceneView" />
+        </DockPanel>
+    </DockPanel>
+</Window>

@@ -2,6 +2,7 @@
 
 Usage, from the repository root:
     python tools/packs/check_pack.py <pack folder> [--native-runtime MW3 --stock-root STOCK]
+        [--local-mod-studio]
 
 Prints one line per problem, each starting with its problem code, and exits 1 when
 there is any. Stock shares require the native validator and a read-only stock root; other checks
@@ -39,6 +40,14 @@ COCKPIT_MARKS_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/cockpit-marks-v1.sch
 # so a few KiB is plenty; the bound only stops the check from reading a huge file into
 # memory.
 MAX_COCKPIT_MARKS_BYTES = 65_536
+
+# The reserved development min_engine_version. The manifest schema accepts it as a
+# numeric triple, but it is never a real first supporting release, so ordinary
+# validation — shared, imported, release and published packs alike — refuses it
+# everywhere, and only an explicit local Mod Studio development context (the
+# local_mod_studio keyword here, or --local-mod-studio on the command line) accepts
+# it. Nothing inside a pack, project or archive can grant that context.
+DEVELOPMENT_ENGINE_VERSION = "0.0.0"
 
 # Contract 1, "Data only": a pack never carries anything that can run.
 EXECUTABLE_SUFFIXES = {
@@ -128,7 +137,7 @@ class DuplicateKeyError(ValueError):
     pass
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     # json.loads keeps the last of two equal keys silently. Two readers could then
     # disagree about what the manifest says, so a repeated key is an error.
     result: dict[str, Any] = {}
@@ -139,7 +148,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _reject_non_json_constant(name: str) -> Any:
+def reject_non_json_constant(name: str) -> Any:
     # json.loads accepts NaN, Infinity and -Infinity unless told not to, but they
     # are not JSON: a reader in another language refuses the same file, so the pack
     # check refuses it too (contract 1, manifest rules).
@@ -202,6 +211,67 @@ def _schema_problems(manifest: Any) -> list[Problem]:
         code = "manifest-unknown-field" if is_unknown_field else "manifest-invalid"
         problems.append(Problem(code, f"{where}: {violation.message}"))
     return problems
+
+
+def _engine_version_problems(
+    manifest: dict[str, Any], *, local_mod_studio: bool = False
+) -> list[Problem]:
+    """The reserved development min_engine_version, refused outside local Studio validation."""
+    version = manifest.get("min_engine_version")
+    if not isinstance(version, str):
+        # The schema reports a non-string version where it runs; nothing to compare here.
+        return []
+    # The schema also admits spellings such as 00.0.0, so compare numbers, not text.
+    try:
+        is_reserved = all(int(component) == 0 for component in version.split("."))
+    except ValueError:
+        # Not a numeric triple; the schema check reports that where it runs.
+        return []
+    if not is_reserved:
+        return []
+    if local_mod_studio:
+        return []
+    message = (
+        f"min_engine_version {DEVELOPMENT_ENGINE_VERSION} is reserved for a local Mod Studio "
+        "development pack and is refused by ordinary validation; only an explicit "
+        "--local-mod-studio (local_mod_studio=True) context accepts it"
+    )
+    return [Problem("min-engine-version-reserved", message)]
+
+
+def reserved_engine_version_problems(
+    manifest: Any, *, local_mod_studio: bool = False
+) -> list[Problem]:
+    """The reserved development min_engine_version check on its own.
+
+    check_manifest runs this after the closed schema. A caller that reads a manifest
+    the full check cannot run on — an authoring folder that omits the builder-owned
+    files table, for example — still refuses the reserved value through this helper.
+    """
+    if not isinstance(manifest, dict):
+        return []
+    return _engine_version_problems(manifest, local_mod_studio=local_mod_studio)
+
+
+def check_manifest(manifest: Any, *, local_mod_studio: bool = False) -> list[Problem]:
+    """Every problem of a parsed pack.json on its own: the closed schema, then the
+    reserved development engine version.
+
+    Bare-manifest checking — a manifest read before its archive is unpacked — uses
+    this. check_pack runs the same two checks on the manifest it reads from a pack
+    folder, so a directory, an unpacked archive and a bare manifest all refuse the
+    reserved value 0.0.0 by default and accept it only with local_mod_studio=True.
+    """
+    try:
+        problems = _schema_problems(manifest)
+    except RecursionError as error:
+        # A manifest can be shallow enough to parse and still too deep for the schema
+        # walk, which uses a few more stack frames per level than the parser does.
+        return [Problem("manifest-invalid", str(error))]
+    if problems:
+        # The later checks read fields the schema has just said are wrong or missing.
+        return problems
+    return reserved_engine_version_problems(manifest, local_mod_studio=local_mod_studio)
 
 
 def _files_on_disk(pack_folder: Path) -> set[str]:
@@ -474,8 +544,8 @@ def _hud_registry_problems(
             return [Problem("hud-limit-exceeded", limit_message)]
         registry = json.loads(
             raw.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_json_constant,
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("hud-registry-invalid", f"{where}: supply valid UTF-8 JSON ({error})")]
@@ -584,8 +654,8 @@ def _cockpit_marks_problems(
             raise ValueError(f"reduce the marks file to at most {MAX_COCKPIT_MARKS_BYTES} bytes")
         marks = json.loads(
             raw.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_json_constant,
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("cockpit-marks-invalid", f"{where}: supply valid marks JSON ({error})")]
@@ -656,8 +726,8 @@ def _named_overlay_problems(
             raw = stream.read(1_048_577)
         if len(raw) > 1_048_576:
             raise ValueError("registry exceeds 1 MiB")
-        registry = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys,
-                              parse_constant=_reject_non_json_constant)
+        registry = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys,
+                              parse_constant=reject_non_json_constant)
         schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text(encoding="utf-8"))
         violations = json_schema_subset.find_violations(registry, schema)
         if violations:
@@ -747,8 +817,13 @@ def _stock_share_problems(pack_folder: Path, manifest: dict[str, Any], file_tabl
 
 
 def check_pack(pack_folder: Path, *, native_runtime: Path | None = None,
-               stock_root: Path | None = None) -> list[Problem]:
-    """Every contract 1 and contract 4 problem in a pack; an empty list means valid."""
+               stock_root: Path | None = None, local_mod_studio: bool = False) -> list[Problem]:
+    """Every contract 1 and contract 4 problem in a pack; an empty list means valid.
+
+    local_mod_studio is the explicit local Mod Studio development context. It is the
+    only thing that accepts the reserved development min_engine_version 0.0.0, and it
+    relaxes no other check.
+    """
     manifest_path = pack_folder / MANIFEST_NAME
     if not manifest_path.is_file():
         return [Problem("manifest-invalid", f"no {MANIFEST_NAME}")]
@@ -756,22 +831,18 @@ def check_pack(pack_folder: Path, *, native_runtime: Path | None = None,
         text = manifest_path.read_text(encoding="utf-8")
         manifest = json.loads(
             text,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_json_constant,
         )
     except (OSError, ValueError, RecursionError) as error:
         # json.loads raises RecursionError, which is not a ValueError, on a manifest
         # nested too deeply to parse. An unreadable file is an OSError.
         return [Problem("manifest-invalid", str(error))]
 
-    try:
-        problems = _schema_problems(manifest)
-    except RecursionError as error:
-        # A manifest can be shallow enough to parse and still too deep for the schema
-        # walk, which uses a few more stack frames per level than the parser does.
-        return [Problem("manifest-invalid", str(error))]
+    problems = check_manifest(manifest, local_mod_studio=local_mod_studio)
     if problems:
-        # The later checks read fields the schema has just said are wrong or missing.
+        # The later checks read fields the schema or the version policy has just said
+        # are wrong or missing.
         return problems
     file_table = manifest["files"]
     problems += _file_table_problems(pack_folder, file_table)
@@ -787,9 +858,16 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("pack_folder", type=Path)
     parser.add_argument("--native-runtime", type=Path)
     parser.add_argument("--stock-root", type=Path)
+    parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="accept the reserved development min_engine_version 0.0.0; only for a local "
+        "Mod Studio development pack, never for a shared or published one",
+    )
     options = parser.parse_args(arguments)
     problems = check_pack(options.pack_folder, native_runtime=options.native_runtime,
-                          stock_root=options.stock_root)
+                          stock_root=options.stock_root,
+                          local_mod_studio=options.local_mod_studio)
     for problem in problems:
         print(problem.line())
     if not problems:

@@ -143,18 +143,25 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    SHA-256 before and after so no launcher file changes) and adds a Start-menu
    shortcut to `ModStudio\Core Critical Mod Studio.exe`. When
    `Tools\PlannerPython\` is staged, it also copies the file list from
-   `tools/release/mod-tools-files.json` into `Tools\ModTools\`, verifies the
-   pinned Pillow `12.3.0` (`cp314` `win_amd64`) wheel against
-   `tools/release/mod-tools-requirements.txt` (downloading from PyPI or taking a
-   local `-PillowWheel` path) and extracts it into
+   `tools/release/mod-tools-files.json` into `Tools\ModTools\`, verifies every
+   pinned wheel in `tools/release/mod-tools-requirements.txt` — Pillow `12.3.0`
+   and NumPy `2.3.5`, each only as its `cp314` `win_amd64` wheel — against its
+   pinned SHA-256 (downloading from PyPI or taking a local `-PillowWheel` /
+   `-NumPyWheel` path), refuses any member that collides with another wheel or
+   the shipped Mod Tools files, requires each wheel's own LICENSE files in
+   its `dist-info` directory, and extracts all wheels into
    `Tools\ModTools\site-packages\`, writes `Tools\ModTools\tools-version.json`
-   with per-file SHA-256 hashes, and runs
+   with per-file SHA-256 hashes plus the per-wheel version and wheel digest
+   fields, and runs
    `Tools\PlannerPython\python.exe -I -B Tools\ModTools\games\mw3\mod-tools\studio_bridge.py version`
-   to require Pillow `12.3.0`. `Tools\ModTools\site-packages\` is excluded from
-   re-signing. Unlike the Python embeddable package, Pillow's upstream `.pyd`
-   files are not Authenticode-signed, so a signed build with `-IncludeModStudio`
-   currently fails the all-binaries-signed check; #824 PR 3 must settle that
-   before it turns the switch on.
+   to require Pillow `12.3.0` and NumPy `2.3.5`, followed by a synthetic
+   array/image smoke test against the installed bundle alone. Every wheel
+   member is listed in the generated Inno include, so the uninstaller removes
+   exactly that accounted inventory. `Tools\ModTools\site-packages\` is excluded from
+   re-signing. Unlike the Python embeddable package, Pillow's and NumPy's
+   upstream `.pyd`/`.dll` files are not Authenticode-signed, so a signed build
+   with `-IncludeModStudio` currently fails the all-binaries-signed check;
+   #824 PR 3 must settle that before it turns the switch on.
 
 5. **Review and test before upload.** Verify the source SHA and artifact hashes
    in the receipts; verify every Windows signature and timestamp across the

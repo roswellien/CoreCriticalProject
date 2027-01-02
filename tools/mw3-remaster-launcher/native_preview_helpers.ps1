@@ -207,6 +207,20 @@ function Get-WheelInventory {
                     $paths[$part] = $identity
                 }
                 if ($isDirectory) { continue }
+                # Name-based PE rule: a normal wheel ships extension modules (.pyd)
+                # inside its package folders and bundled DLLs in a top-level *.libs
+                # directory (auditwheel layout), plus scripts metadata under
+                # *.dist-info. Anything else is refused by name: no .exe anywhere,
+                # and no PE at the archive root or inside dist-info metadata.
+                $extension = [IO.Path]::GetExtension($relative).ToLowerInvariant()
+                if ($extension -eq '.exe') {
+                    throw "Wheel must not contain an executable by name: $name"
+                }
+                if (($extension -eq '.dll' -or $extension -eq '.pyd') -and
+                    ($segments.Length -lt 2 -or
+                     $segments[0].EndsWith('.dist-info', [StringComparison]::OrdinalIgnoreCase))) {
+                    throw "Unexpected PE file location (only package folders and *.libs directories may hold binaries): $name"
+                }
                 $stream = $entry.Open()
                 try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
                 finally { $stream.Dispose() }
@@ -226,16 +240,85 @@ function Assert-WheelInventory {
         [Parameter(Mandatory = $true)][string]$Root,
         [Parameter(Mandatory = $true)]$Inventory
     )
+    # $Inventory may be one inventory or an array of them; several pinned wheels
+    # extract into the same site-packages root, so the disk must equal their union.
+    # The outer @() matters: Windows PowerShell 5.1 gives a lone object no Count.
+    $inventories = @(@($Inventory) | Where-Object { $null -ne $_ })
+    if ($inventories.Count -eq 0) { throw 'Assert-WheelInventory requires at least one wheel inventory' }
+    $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($single in $inventories) {
+        foreach ($member in @($single.Files.Keys)) {
+            if ($expected.ContainsKey($member)) {
+                throw "Colliding wheel member across inventories: $member"
+            }
+            $expected[$member] = $single.Files[$member]
+        }
+    }
     $actual = @(Get-UnlinkedFiles -Root $Root)
-    if ($actual.Count -ne $Inventory.Files.Count) { throw 'Extracted wheel inventory count differs' }
+    if ($actual.Count -ne $expected.Count) { throw 'Extracted wheel inventory count differs' }
     foreach ($entry in $actual) {
-        if (-not $Inventory.Files.ContainsKey($entry.RelativePath)) {
+        if (-not $expected.ContainsKey($entry.RelativePath)) {
             throw "Unexpected extracted wheel file: $($entry.RelativePath)"
         }
         $hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($hash -cne $Inventory.Files[$entry.RelativePath]) {
+        if ($hash -cne $expected[$entry.RelativePath]) {
             throw "Extracted wheel file changed: $($entry.RelativePath)"
         }
+    }
+}
+
+function Assert-WheelLicenseFiles {
+    param(
+        [Parameter(Mandatory = $true)]$Inventory,
+        [Parameter(Mandatory = $true)][string]$PackageName,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+    # Every pinned wheel must ship its own licence files inside the bundle. Newer
+    # wheels (Pillow) keep them in <distribution>-<version>.dist-info/licenses/,
+    # older ones (NumPy 2.3) directly in dist-info. For NumPy the file also lists
+    # the licences of the OpenBLAS, LAPACK and GCC runtime parts bundled in
+    # numpy.libs/, so the notices can truthfully say they ship inside the bundle.
+    $prefix = "$($PackageName.ToLowerInvariant())-$Version.dist-info/".ToLowerInvariant()
+    $licenseFiles = @($Inventory.Files.Keys | Where-Object {
+            $member = $_.ToLowerInvariant()
+            $member.StartsWith($prefix + 'license', [StringComparison]::Ordinal) -or
+            ($member.StartsWith($prefix + 'licenses/', [StringComparison]::Ordinal) -and
+             [IO.Path]::GetFileName($member).StartsWith('license', [StringComparison]::Ordinal))
+        })
+    if ($licenseFiles.Count -eq 0) {
+        throw "Wheel for $PackageName $Version ships no LICENSE file under $prefix"
+    }
+    return $licenseFiles
+}
+
+function Invoke-BundledPython {
+    param(
+        [Parameter(Mandatory = $true)][string]$Python,
+        [Parameter(Mandatory = $true)][string]$SitePackagesRoot,
+        [Parameter(Mandatory = $true)][string]$Code
+    )
+    # -I ignores PYTHONPATH, the user's packages and the current folder, so the
+    # bundled folder has to be added by hand, as studio_bridge.py does.
+    # The path travels as an argument, because quoting it inside the code is fragile.
+    & $Python -I -B -c ('import sys; sys.path.insert(0, sys.argv[1]); ' + $Code) $SitePackagesRoot
+    if ($LASTEXITCODE) { throw "Bundled Python package check failed (exit $LASTEXITCODE)" }
+}
+
+function Test-BundledPythonPackages {
+    param(
+        [Parameter(Mandatory = $true)][string]$Python,
+        [Parameter(Mandatory = $true)][string]$SitePackagesRoot,
+        [Parameter(Mandatory = $true)][object[]]$Wheels
+    )
+    foreach ($wheel in $Wheels) {
+        $module = $wheel.Pin.ModuleName
+        # Checking where the module came from stops a copy elsewhere on the build PC from passing.
+        Invoke-BundledPython -Python $Python -SitePackagesRoot $SitePackagesRoot -Code (@(
+                'import os'
+                "import $module"
+                "assert $module.__version__ == '$($wheel.Pin.Version)', $module.__version__"
+                "assert os.path.samefile(os.path.dirname(os.path.dirname($module.__file__)), sys.argv[1]), $module.__file__"
+            ) -join '; ')
     }
 }
 
@@ -264,10 +347,26 @@ function Write-WheelInnoInclude {
         [Parameter(Mandatory = $true)]$Inventory,
         [Parameter(Mandatory = $true)][string]$IncludePath
     )
+    # $Inventory may be one inventory or an array; every member of every pinned
+    # wheel gets one explicit Source line, so the installer installs each file and
+    # the uninstaller removes exactly that accounted inventory.
+    # The outer @() matters: Windows PowerShell 5.1 gives a lone object no Count.
+    $inventories = @(@($Inventory) | Where-Object { $null -ne $_ })
+    if ($inventories.Count -eq 0) { throw 'Write-WheelInnoInclude requires at least one wheel inventory' }
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($single in $inventories) {
+        foreach ($member in @($single.Files.Keys)) {
+            if (-not $seen.Add($member)) {
+                throw "Colliding wheel member across inventories: $member"
+            }
+            $names.Add($member)
+        }
+    }
+    $sorted = [string[]]$names
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
     $lines = [Collections.Generic.List[string]]::new()
-    $names = [string[]]$Inventory.Files.Keys
-    [Array]::Sort($names, [StringComparer]::Ordinal)
-    foreach ($name in $names) {
+    foreach ($name in $sorted) {
         $relative = 'Tools\ModTools\site-packages\' + $name.Replace('/', '\')
         $source = (Join-Path $PublishDirectory $relative).Replace('"', '""').Replace('{', '{{')
         $destination = '{app}\' + [IO.Path]::GetDirectoryName($relative)
@@ -289,7 +388,11 @@ function Invoke-ApplicationSigning {
         [Parameter(Mandatory = $true)][string]$ReceiptPath
     )
     $expectedSitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools/site-packages')).TrimEnd('\', '/')
-    $hasWheelInventory = ($null -ne $WheelInventory)
+    # Several pinned wheels share one site-packages root; $WheelInventory may be
+    # one inventory or an array of them, all verified against that single root.
+    # The outer @() matters: Windows PowerShell 5.1 gives a lone object no Count.
+    $wheelInventories = @(@($WheelInventory) | Where-Object { $null -ne $_ })
+    $hasWheelInventory = $wheelInventories.Count -gt 0
     $hasSitePackagesRoot = -not [string]::IsNullOrEmpty($SitePackagesRoot)
     if ($hasWheelInventory) {
         if ([string]::IsNullOrWhiteSpace($SitePackagesRoot)) {
@@ -304,7 +407,7 @@ function Invoke-ApplicationSigning {
     }
     $assertStagedSitePackages = {
         if ($hasWheelInventory) {
-            Assert-WheelInventory -Root $expectedSitePackagesRoot -Inventory $WheelInventory
+            Assert-WheelInventory -Root $expectedSitePackagesRoot -Inventory $wheelInventories
         } else {
             Assert-UnlinkedPath -Path $expectedSitePackagesRoot -IncludeParents
             if ([IO.Directory]::Exists($expectedSitePackagesRoot) -or [IO.File]::Exists($expectedSitePackagesRoot)) {

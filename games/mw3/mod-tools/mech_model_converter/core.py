@@ -249,6 +249,11 @@ def _project(project):
     return bones, references, lookup
 
 
+def validate_project(project):
+    """Validate candidate input with the same contract used by conversion."""
+    return _project(project)
+
+
 def _selection(config, source, context, check):
     """The Blender collection/armature and exact object selectors shared by LODs and cockpits.
 
