@@ -333,34 +333,23 @@ public static class PackStorage
         LocalStudioDevelopment.Transaction.Recover(root);
         foreach (var previous in Directory.GetDirectories(root, ".rollback-*"))
         {
-            string id;
-            try { id = ValidateId(Path.GetFileName(previous)[10..]); }
-            catch (InvalidDataException)
+            LocalStudioDevelopment.TryCleanup(() =>
             {
-                // A badly named rollback folder cannot belong to any pack; set it aside
-                // so one bad name cannot break recovery for every pack.
-                LocalStudioDevelopment.SetAsideBadFile(previous);
-                continue;
-            }
-            var target = Resolve(root, id);
-            EnsureNoLinks(previous);
-            if (!Directory.Exists(target))
-            {
-                Directory.Move(previous, target);
-                // Recovery chooses bytes and receipt that match; when neither receipt fits,
-                // discovery refuses the pack.
-                var manifestFile = Path.Combine(target, PackCheck.ManifestName);
-                if (File.Exists(manifestFile))
+                string id;
+                try { id = ValidateId(Path.GetFileName(previous)[10..]); }
+                catch (InvalidDataException)
                 {
-                    try
-                    {
-                        var restored = ReadManifest(manifestFile, LocalModStudioDevelopment.Development);
-                        if (PackCheck.IsReservedEngineVersion(restored.MinEngineVersion))
-                            LocalStudioDevelopment.MatchReceiptToRecoveredPack(root, id);
-                    }
-                    catch (InvalidDataException) { }
+                    LocalStudioDevelopment.SetAsideBadFile(previous);
+                    return;
                 }
-            }
+                var target = Resolve(root, id);
+                EnsureNoLinks(previous);
+                if (Directory.Exists(target)) return;
+                Directory.Move(previous, target);
+                TransactionBoundary("recovery-legacy-restored");
+                if (LocalStudioDevelopment.IsDevelopmentDirectory(target))
+                    LocalStudioDevelopment.MatchReceiptToRecoveredPack(root, id);
+            });
         }
         LocalStudioDevelopment.RecoverPendingAndOrphans(root);
     }
@@ -688,25 +677,26 @@ public static class PackStorage
                 LocalStudioDevelopment.BuildReceipt(manifest, stage, archiveSha256!, development);
             var transaction = LocalStudioDevelopment.Transaction.Begin(root, "install", manifest.Id,
                 stage, incomingReceipt);
-            // Retain a recoverable previous version until the next successful replacement.
-            if (Directory.Exists(previous)) DeleteOwnedTree(previous);
-            if (transaction is not null) TransactionBoundary("install-previous-cleared");
-            if (replacing)
-            {
-                // Retain the prior receipt while rollback remains possible, so rolling back
-                // to a local development build can restore the receipt that matches its bytes.
-                FaultStep("receipt-rollback-copy");
-                LocalStudioDevelopment.CopyReceiptForRollback(root, manifest.Id);
-            }
             string? pendingReceipt = null;
-            if (development != null)
-            {
-                FaultStep("receipt-pending");
-                pendingReceipt = LocalStudioDevelopment.WritePending(root, incomingReceipt!);
-                TransactionBoundary("receipt-pending-written");
-            }
             try
             {
+                // Retain a recoverable previous version until the next successful replacement.
+                if (transaction is not null) transaction.HoldPrevious(root, previous);
+                else if (Directory.Exists(previous)) DeleteOwnedTree(previous);
+                if (transaction is not null) TransactionBoundary("install-previous-cleared");
+                if (replacing)
+                {
+                    // Retain the prior receipt while rollback remains possible, so rolling back
+                    // to a local development build can restore the receipt that matches its bytes.
+                    FaultStep("receipt-rollback-copy");
+                    LocalStudioDevelopment.CopyReceiptForRollback(root, manifest.Id);
+                }
+                if (development != null)
+                {
+                    FaultStep("receipt-pending");
+                    pendingReceipt = LocalStudioDevelopment.WritePending(root, incomingReceipt!);
+                    TransactionBoundary("receipt-pending-written");
+                }
                 if (Directory.Exists(target))
                 {
                     FaultStep("move-previous");
@@ -731,7 +721,7 @@ public static class PackStorage
                     // A normal release replacement clears the active development receipt in the
                     // same transaction; the rollback copy stays so rollback can restore it.
                     FaultStep("receipt-clear");
-                    LocalStudioDevelopment.DeleteActive(root, manifest.Id);
+                    LocalStudioDevelopment.TryCleanup(() => LocalStudioDevelopment.DeleteActive(root, manifest.Id));
                 }
                 FaultStep("activated");
                 activated?.Invoke(manifest, replacing);
@@ -744,16 +734,26 @@ public static class PackStorage
                 {
                     // A committed transaction whose journal could not be cleared stays on
                     // disk: the next Recover finishes it instead of undoing the install.
-                    if (!transaction.Committed) transaction.Abort(root);
-                    if (pendingReceipt != null) LocalStudioDevelopment.DiscardPending(root, pendingReceipt);
+                    try
+                    {
+                        if (!transaction.Committed) transaction.Abort(root);
+                    }
+                    finally
+                    {
+                        if (pendingReceipt != null)
+                            LocalStudioDevelopment.TryCleanup(() => LocalStudioDevelopment.DiscardPending(root, pendingReceipt));
+                    }
                     throw;
                 }
                 if (!Directory.Exists(stage) && Directory.Exists(target)) DeleteOwnedTree(target);
                 if (!Directory.Exists(target) && Directory.Exists(previous)) Directory.Move(previous, target);
                 if (pendingReceipt != null) LocalStudioDevelopment.DiscardPending(root, pendingReceipt);
                 // The receipt may already have been replaced or removed; the old bytes need the old one.
-                if (replacing) LocalStudioDevelopment.RestoreReceiptAfterFailedReplace(root, manifest.Id);
-                else LocalStudioDevelopment.DeleteActive(root, manifest.Id);
+                LocalStudioDevelopment.TryCleanup(() =>
+                {
+                    if (replacing) LocalStudioDevelopment.RestoreReceiptAfterFailedReplace(root, manifest.Id);
+                    else LocalStudioDevelopment.DeleteActive(root, manifest.Id);
+                });
                 throw;
             }
             manifest.DirectoryPath = target;

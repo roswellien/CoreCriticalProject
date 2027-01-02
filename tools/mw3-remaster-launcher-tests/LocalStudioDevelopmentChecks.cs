@@ -296,6 +296,10 @@ namespace MW3RemasterLauncherTests
                     RemovingStage = false
                 }));
 
+                var besideDamage = BuildArchive(Path.Combine(root, "beside.mw3pack"), "beside-pack",
+                    "1.0.0", "1.0.0", "beside damaged helpers");
+                var beside = manager.InstallPack(besideDamage);
+                Require(manager.UninstallPack(beside), "An operation failed before damage cleanup.");
                 manager.RefreshPacks(); // Must not throw: one bad file must not switch off every pack.
                 Require(manager.Packs.Any(pack => pack.Id == "ordinary-pack"),
                     "The ordinary pack was switched off by bad helper files.");
@@ -303,12 +307,10 @@ namespace MW3RemasterLauncherTests
                     "The receipted development pack was switched off by bad helper files.");
                 Require(manager.DiscoveryErrors.All(error => !error.StartsWith("ordinary-pack:", StringComparison.Ordinal)),
                     "The ordinary pack gained a discovery error from unrelated damage.");
-                Require(!File.Exists(badRollback) && File.Exists(badRollback + ".bad"),
-                    "The zero-byte rollback receipt was not set aside by renaming.");
+                Require(!File.Exists(badRollback), "The orphan rollback receipt was not cleaned.");
                 Require(!File.Exists(badName) && File.Exists(badName + ".bad"),
                     "The invalidly named receipt file was not set aside by renaming.");
-                Require(!File.Exists(journal) && File.Exists(journal + ".bad"),
-                    "The unusable journal was not set aside by renaming.");
+                Require(!File.Exists(journal), "The obsolete journal was not resolved.");
 
                 // The same badly named rollback folder twice: both are set aside, neither is lost.
                 for (var round = 0; round < 2; round++)
@@ -417,7 +419,7 @@ namespace MW3RemasterLauncherTests
                     [Path.Combine(manager.ModsRoot, "dev-pack")], runtime);
                 Require(selected.LibraryArguments.SequenceEqual(new[] { "--pack-library", manager.ModsRoot }),
                     "The released pack was not selected at launch.");
-                Require(!File.Exists(active), "The stale active receipt survived launch admission.");
+                Require(File.Exists(active), "Launch admission mutated a stale receipt.");
                 manager.RefreshPacks();
                 Require(manager.Packs.Count == 1 && !manager.Packs.Single().IsLocalStudioDevelopment
                     && manager.Packs.Single().Version == "2.0.0", "Discovery did not list the released pack.");
@@ -526,7 +528,7 @@ namespace MW3RemasterLauncherTests
                 Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot,
                     Path.Combine(manager.ModsRoot, "dev-pack"), out _, out var admitError),
                     "The committed install lost its receipt: " + admitError);
-                var journal = Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction.json");
+                var journal = Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction-dev-pack.json");
                 Require(File.Exists(journal), "The journal was not left for the next Recover.");
                 // The next refresh finishes the transaction instead of undoing it.
                 manager.RefreshPacks();
@@ -1028,7 +1030,9 @@ namespace MW3RemasterLauncherTests
                         Directory.Move(aside, previous);
                     }
 
-                    // The new launcher starts again. No receipt may pass for another version.
+                    // PLAY must work before refresh gets a chance to clean stale helpers.
+                    if (did == "installed a release")
+                        NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false, [active], runtime);
                     AssertConsistent(manager);
                     Require(manager.Packs.Any(pack => pack.Id == "ordinary-pack"),
                         "After an older launcher " + did + ", another pack was switched off.");
@@ -1037,7 +1041,14 @@ namespace MW3RemasterLauncherTests
                         Require(listed is { Version: "2.0.0", IsLocalStudioDevelopment: false },
                             "The release that an older launcher installed was not listed.");
                     if (did == "uninstalled")
+                    {
                         Require(listed is null, "A pack that an older launcher removed is still listed.");
+                        Require(!File.Exists(LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack"))
+                            && !File.Exists(Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".rollback-dev-pack.json")),
+                            "Older uninstall left orphan authorization.");
+                    }
+                    if (did == "rolled back")
+                        Require(listed is null, "Mismatched older-launcher receipts admitted a development pack.");
 
                     // Mod Studio can always put its build back, and the launcher can remove it.
                     await manager.InstallLocalModStudioDevelopmentAsync(second, RequestFor(second, preparation, runtime));
@@ -1132,6 +1143,10 @@ namespace MW3RemasterLauncherTests
                             "Wrong fault message: " + error.Message);
                     }
                     finally { ClearFault(); }
+                    if (step != "rollback-finish" && !uninstallSteps.Contains(step))
+                        Require(!Directory.Exists(LocalStudioDevelopment.Folder(manager.ModsRoot))
+                            || !Directory.GetFiles(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction*.json").Any(),
+                            "Fault left an un-aborted journal before refresh: " + step);
                     AssertConsistent(manager);
                     Require(manager.Packs.Count == 0, "Crashed fresh install at " + step + " left a listed pack.");
                 }
@@ -1163,6 +1178,10 @@ namespace MW3RemasterLauncherTests
                             "Wrong fault message: " + error.Message);
                     }
                     finally { ClearFault(); }
+                    if (step != "rollback-finish" && !uninstallSteps.Contains(step))
+                        Require(!Directory.Exists(LocalStudioDevelopment.Folder(manager.ModsRoot))
+                            || !Directory.GetFiles(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction*.json").Any(),
+                            "Fault left an un-aborted journal before refresh: " + step);
                     AssertConsistent(manager);
                     // A failed replacement must leave the working pack working, not merely refused.
                     Require(ModPayload(manager, "dev-pack").Contains("first build"),
@@ -1200,6 +1219,10 @@ namespace MW3RemasterLauncherTests
                             "Wrong fault message: " + error.Message);
                     }
                     finally { ClearFault(); }
+                    if (step != "rollback-finish" && !uninstallSteps.Contains(step))
+                        Require(!Directory.Exists(LocalStudioDevelopment.Folder(manager.ModsRoot))
+                            || !Directory.GetFiles(LocalStudioDevelopment.Folder(manager.ModsRoot), ".transaction*.json").Any(),
+                            "Fault left an un-aborted journal before refresh: " + step);
                     AssertConsistent(manager);
                     // Only the last step comes after the older build has been activated.
                     var expected = step == "rollback-finish" ? "first build" : "second build";
@@ -1237,6 +1260,11 @@ namespace MW3RemasterLauncherTests
                     }
                     finally { ClearFault(); }
                     AssertConsistent(manager);
+                    var shouldRemain = step is "uninstall-ticks" or "uninstall-delete-rollback" or "uninstall-delete-target";
+                    Require(manager.Packs.Any(pack => pack.Id == "dev-pack") == shouldRemain,
+                        "Uninstall fault kept the wrong activation at " + step);
+                    AssertPackFiles(root, "dev-pack", shouldRemain ? "dev.mw3pack" : null, "uninstall fault " + step);
+                    AssertPackFiles(root, ".rollback-dev-pack", null, "uninstall fault " + step);
                 }
                 finally { ClearFault(); Directory.Delete(root, true); }
             }

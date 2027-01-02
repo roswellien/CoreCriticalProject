@@ -242,11 +242,6 @@ namespace MW3RemasterLauncher.Core
                         GameCatalog.RequirePackTarget(manifest.GameId, GameId);
                         if (!string.Equals(Path.GetFileName(dir), manifest.Id, StringComparison.Ordinal))
                             throw new InvalidDataException("Installed directory and pack ID disagree.");
-                        if (!PackCheck.IsReservedEngineVersion(manifest.MinEngineVersion))
-                            // A released pack never keeps an active development receipt; remove a
-                            // stale one left by an interrupted replacement. A rollback copy of a
-                            // replaced development pack stays, so rollback can restore it.
-                            LocalStudioDevelopment.DeleteActive(_modsRoot, manifest.Id);
                         if (manifest != null && !string.IsNullOrWhiteSpace(manifest.Id))
                         {
                             manifest.DirectoryPath = dir;
@@ -619,14 +614,16 @@ namespace MW3RemasterLauncher.Core
                     PackStorage.TransactionBoundary("uninstall-authorization-revoked");
                 }
                 PackStorage.FaultStep("uninstall-delete-rollback");
-                if (Directory.Exists(previous)) PackStorage.DeleteOwnedTree(previous);
+                if (transaction is not null) transaction.DetachForDeletion(_modsRoot, previous, "rollback");
+                else if (Directory.Exists(previous)) PackStorage.DeleteOwnedTree(previous);
                 if (transaction is not null) PackStorage.TransactionBoundary("uninstall-rollback-deleted");
                 PackStorage.FaultStep("uninstall-delete-target");
-                if (Directory.Exists(target)) PackStorage.DeleteOwnedTree(target);
+                if (transaction is not null) transaction.DetachForDeletion(_modsRoot, target, "active");
+                else if (Directory.Exists(target)) PackStorage.DeleteOwnedTree(target);
                 if (transaction is not null) PackStorage.TransactionBoundary("uninstall-target-deleted");
                 // The receipt leaves with the pack, in the same transaction.
                 PackStorage.FaultStep("uninstall-receipt");
-                LocalStudioDevelopment.DeleteAll(_modsRoot, pack.Id);
+                LocalStudioDevelopment.TryCleanup(() => LocalStudioDevelopment.DeleteAll(_modsRoot, pack.Id));
                 _packs.Remove(pack);
                 for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
                 // Skipped tick cleanup retains the prior selection. A stale visual line is a
@@ -671,17 +668,21 @@ namespace MW3RemasterLauncher.Core
             // Keep the previous directory until it has been activated; a failed move restores it.
             var swap = PackStorage.Resolve(_modsRoot, ".staging-" + Guid.NewGuid().ToString("N"));
             var transaction = LocalStudioDevelopment.Transaction.Begin(_modsRoot, "rollback", pack.Id, swap);
-            PackStorage.FaultStep("rollback-swap-out");
-            Directory.Move(target, swap);
-            PackStorage.TransactionBoundary("rollback-active-held");
             bool receiptsSwapped = false;
             try
             {
+                PackStorage.FaultStep("rollback-swap-out");
+                Directory.Move(target, swap);
+                PackStorage.TransactionBoundary("rollback-active-held");
                 // Both versions stay on disk after a rollback, so each keeps its own receipt.
                 // A release has none, and the exchange leaves its slot empty.
                 PackStorage.FaultStep("rollback-receipt-swap");
-                LocalStudioDevelopment.SwapReceiptsForRollback(_modsRoot, pack.Id);
-                receiptsSwapped = true;
+                if (transaction is not null)
+                {
+                    LocalStudioDevelopment.SwapReceiptsForRollback(_modsRoot, pack.Id);
+                    receiptsSwapped = true;
+                }
+                else LocalStudioDevelopment.TryCleanup(() => LocalStudioDevelopment.DeleteAll(_modsRoot, pack.Id));
                 PackStorage.FaultStep("rollback-swap-in");
                 Directory.Move(previous, target);
                 PackStorage.TransactionBoundary("rollback-previous-activated");
@@ -697,20 +698,20 @@ namespace MW3RemasterLauncher.Core
                     Directory.Move(target, previous);
                     throw;
                 }
+                if (transaction is not null) transaction.Commit(_modsRoot);
             }
             catch
             {
                 if (transaction is not null)
                 {
-                    transaction.Abort(_modsRoot);
+                    if (!transaction.Committed) transaction.Abort(_modsRoot);
                     throw;
                 }
-                Directory.Move(swap, target);
+                if (Directory.Exists(swap)) Directory.Move(swap, target);
                 if (receiptsSwapped)
                     LocalStudioDevelopment.SwapReceiptsForRollback(_modsRoot, pack.Id);
                 throw;
             }
-            if (transaction is not null) transaction.Commit(_modsRoot);
             PackStorage.FaultStep("rollback-finish");
             Directory.Move(swap, previous);
             PackStorage.TransactionBoundary("rollback-held-retained");

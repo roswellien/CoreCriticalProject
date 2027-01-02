@@ -408,12 +408,13 @@ public sealed class NativeGameRunner
         bool packsOffForSession, IEnumerable<string> activeModDirs, string runtimeExecutable,
         Action<string>? log = null)
     {
+        if (packsOffForSession) return new([], [], [], [], [], [], []);
         // One manifest snapshot serves every legacy selector and the library preflight.
         // Only development packs pay for payload admission and a tested-runtime digest.
         var library = PackLibrary.Resolve(settings, dataRoot);
         var libraryModsRoot = library.IsAvailable ? PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3) : null;
-        // The selection snapshot runs under the pack storage lock: admission may clear a
-        // stale development receipt beside a released pack, just like pack mutations do.
+        // Hold the existing selection lock for a stable manifest snapshot. Admission
+        // is read-only; helper cleanup runs separately during storage recovery.
         using var storageLock = libraryModsRoot is not null && Directory.Exists(libraryModsRoot)
             ? PackStorage.Lock(libraryModsRoot) : null;
         var manifests = new Dictionary<string, PackManifest?>(StringComparer.OrdinalIgnoreCase);
