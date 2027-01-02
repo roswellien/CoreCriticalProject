@@ -12,11 +12,20 @@ import math
 import numpy as np
 
 
-def allocate_triangles(counts, areas, target, minimum):
-    """Reserve each part's minimum, then distribute remaining triangles by area."""
+def allocate_triangles(counts, areas, target, minimum, *, relax_minimum=False):
+    """Reserve each part's minimum, then distribute remaining triangles by area.
+
+    The native builder relaxes its preferred reserve when needed. Other callers can
+    keep an explicit minimum strict by leaving relax_minimum disabled.
+    """
     if type(target) is not int or target <= 0 or type(minimum) is not int or minimum <= 0:
         raise ValueError("Triangle budget and part minimum must be positive integers")
     budgets = [min(count, minimum) for count in counts]
+    if relax_minimum:
+        # Keep every nonempty part, but do not let the preferred reserve consume the LOD.
+        while sum(budgets) > target and minimum > 1:
+            minimum -= 1
+            budgets = [min(count, minimum) for count in counts]
     if sum(budgets) > target:
         raise ValueError("Triangle budget cannot cover the per-part minimum")
     remaining = min(target, sum(counts)) - sum(budgets)
@@ -122,6 +131,7 @@ def simplify(corners, target, *, minimum=1, accept_closest=False):
     for a, b in sorted(edges):
         offer(a, b)
     count = int(alive.sum())
+    minimum = min(minimum, count)
     while count > target and heap:
         _, a, b, va, vb, point = heapq.heappop(heap)
         if va != versions[a] or vb != versions[b] or not (neighbours[a] & neighbours[b]):

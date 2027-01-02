@@ -1016,6 +1016,7 @@ def run_donor_fit(request_path, *, blender=None):
                       preview=previews,sockets=sockets,faces=face_ids,budgets=[budget0,budget1],reductions=[reduction0,reduction1],
                       source_to_fit=source_to_fit.reshape(-1).tolist(),segment_lengths_preserved=True,
                       source_assignments=source_assignments)
+        report["controllers"] = [_file(stage/f"controller-{lod}.json",stage) for lod in (0,1)]
         if cockpit_record:
             report["cockpit_to_fit"] = cockpit_transform.reshape(-1).tolist()
         _schema(report,"donor-fit-report")

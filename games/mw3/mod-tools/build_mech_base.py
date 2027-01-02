@@ -49,6 +49,9 @@ NATIVE_CHUNK_CORNERS = 1023
 # Annihilator 580/304 (19/13). 600/300 stays near these CPU/shadow costs.
 LOD_TRIANGLES = (600, 300)
 MIN_PART_TRIANGLES = 8
+# A mech is measured in metres. This also leaves room for finite float32 bounds
+# and squared lengths after transforms, well beyond any supported mech size.
+MAX_MODEL_COORDINATE = 1_000_000.0
 
 
 class Reader:
@@ -97,6 +100,8 @@ def texture_data(data):
 
 
 def xyz(values):
+    if any(not math.isfinite(value) or abs(value) > MAX_MODEL_COORDINATE for value in values):
+        raise ValueError("Base coordinate exceeds the finite model size limit")
     return dict(zip("xyz", map(float, values), strict=True))
 
 
@@ -250,8 +255,8 @@ def build_base(
             if not all(math.isfinite(value) for value in values):
                 raise ValueError("Nonfinite prepared vertex")
             position = (to_local @ bones[index] @ [*values[:3], 1])[:3]
-            if not np.isfinite(position).all():
-                raise ValueError("Invalid base vertex")
+            if not np.isfinite(position).all() or np.max(np.abs(position)) > MAX_MODEL_COORDINATE:
+                raise ValueError("Invalid base vertex coordinate or excessive model size")
             batch_corners.append(position)
             uvs.append(np.array(values[6:8]))
         for start in range(0, count, 3):
@@ -286,7 +291,8 @@ def build_base(
                 ).sum()
             )
         )
-    budgets = allocate_triangles(counts, areas, target_triangles, min_part_triangles)
+    budgets = allocate_triangles(counts, areas, target_triangles, min_part_triangles,
+                                 relax_minimum=True)
     if authored_base and sum(counts) > target_triangles:
         raise ValueError(
             "Authored base exceeds triangle budget; raise --target-triangles explicitly"
@@ -299,7 +305,7 @@ def build_base(
             else simplify(
                 geometry[key],
                 budget,
-                minimum=min(len(geometry[key]) // 3, min_part_triangles),
+                minimum=min(len(geometry[key]) // 3, min_part_triangles, budget),
                 accept_closest=accept_closest,
             )
         )

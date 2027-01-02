@@ -32,11 +32,13 @@ for _path in (MOD_TOOLS_DIR, REPO_ROOT / "tools" / "packs"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from donor_bases import BasesError, _check, _hash, _verified_file, _verified_record  # noqa: E402
+from donor_bases import (  # noqa: E402
+    BasesError, InputSnapshot, _check, _hash, _verified_file, _verified_record,
+)
 from mech_model_converter import core as converter_core  # noqa: E402
 from mech_model_converter import cockpit as cockpit_module  # noqa: E402
 from mech_model_converter.data import Budget, CockpitError, ConversionError  # noqa: E402
-from mw3_donor import decode, local_path  # noqa: E402
+from mw3_donor import MAX_JSON, decode, local_path  # noqa: E402
 
 MODEL_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,14}")
 # cockpit-visual.json, cockpit-report.json and this module's own prepare report are
@@ -45,6 +47,8 @@ MODEL_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,14}")
 # payload candidate.
 BUILD_ONLY_FILES = {"cockpit-visual.json", "cockpit-report.json", "cockpit-prepare-report.json"}
 MAX_SECTION_BYTES = 1024 * 1024
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
+CAGE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 
 
 def _dump_json(document):
@@ -71,44 +75,62 @@ def _definition_row(definition, key):
     return None
 
 
-def _load_candidate(run):
+def _load_candidate(run, inputs):
     candidate_path = _verified_file(run, "project.candidate.json", "run")
-    candidate = decode(candidate_path.read_bytes())
+    candidate = decode(inputs.read(candidate_path, "candidate", MAX_JSON))
     _check(isinstance(candidate, dict) and candidate.get("version") == 1, "candidate",
            "The accepted candidate must be converter project v1.")
     model = candidate.get("model")
     _check(isinstance(model, str) and MODEL_PATTERN.fullmatch(model), "model",
            "Model must match ^[a-z][a-z0-9_]{0,14}$.")
     _check(model not in ("soil", "icon"), "model", f"{model} is a reserved model name.")
-    _check(isinstance(candidate.get("lods"), list) and len(candidate["lods"]) == 2,
-           "candidate.lods", "Exactly two LODs required.")
+    _check(isinstance(candidate.get("lods"), list) and len(candidate["lods"]) == 2
+           and all(isinstance(lod, dict) for lod in candidate["lods"]),
+           "candidate.lods", "Exactly two LOD objects required.")
     return candidate_path, candidate
 
 
-def _load_fit_report(run):
+def _load_fit_report(run, inputs):
     report_path = _verified_file(run, "fit-report.json", "run")
-    report = decode(report_path.read_bytes())
-    _check(report.get("run") == run.name, "fit-report.run",
+    report = decode(inputs.read(report_path, "fit-report", MAX_JSON))
+    _check(isinstance(report, dict) and report.get("run") == run.name, "fit-report.run",
            "The fit report belongs to a different run directory.")
-    _verified_record(run, report["candidate"], "candidate")
+    _verified_record(run, report.get("candidate"), "candidate", inputs=inputs, limit=MAX_JSON)
     return report_path, report
 
 
-def _verify_bases(bases, model):
+def _verify_bases(bases, model, run, inputs):
     """The P11 output must be the current one: its report's role hashes are rechecked
     against the files on disk before the cockpit appends to its materials."""
     report_path = _verified_file(bases, "bases-report.json", "bases")
-    report = decode(report_path.read_bytes())
-    _check(report.get("model") == model, "bases-report",
+    report = decode(inputs.read(report_path, "bases-report", MAX_JSON))
+    _check(isinstance(report, dict) and report.get("model") == model, "bases-report",
            "The native bases were built for a different model.")
+    recorded_inputs = report.get("inputs")
+    _check(isinstance(recorded_inputs, dict), "bases-report", "Missing accepted run records.")
+    for name in ("project.candidate.json", "fit-report.json"):
+        record = recorded_inputs.get(f"run/{name}")
+        _check(isinstance(record, dict) and record.get("path") == name,
+               f"bases-report {name}", "Missing or mismatched accepted run record.")
+        _verified_record(run, record, f"bases-report {name}",
+                         inputs=inputs, limit=MAX_JSON)
     files = {}
+    _check(isinstance(report.get("roles"), dict), "bases-report", "Expected role records.")
     for role, record in report["roles"].items():
-        path = _verified_record(bases, record, f"bases {role}")
+        path = _verified_record(bases, record, f"bases {role}", inputs=inputs)
         files[role] = path
-    materials = decode(files["materials"].read_bytes())
+    materials = decode(inputs.read(files["materials"], "bases materials", MAX_JSON))
     _check(isinstance(materials, list) and materials, "bases materials",
            "The bases material table must be a non-empty list.")
     return report_path, report, files, materials
+
+
+def _project_input(root, relative, label, limit, inputs):
+    _check(root is not None, label,
+           "Supply the real project folder in request.project to read this cockpit input.")
+    path = _verified_file(root, relative, label)
+    _check(path.stat().st_nlink == 1, label, "Linked cockpit inputs are forbidden.")
+    return inputs.read(path, label, limit)
 
 
 def _convert_own_cockpit(request, run, report, candidate, bases_files, bases_materials, raw_output):
@@ -118,14 +140,17 @@ def _convert_own_cockpit(request, run, report, candidate, bases_files, bases_mat
            "section", "The cockpit section file is missing or exceeds 1 MiB.")
     section = decode(section_path.read_bytes(), MAX_SECTION_BYTES)
     _check(isinstance(section, dict), "section", "Expected a cockpit section object.")
+    inputs = InputSnapshot()
     cockpit_scene_record = report.get("cockpit")
     _check(isinstance(cockpit_scene_record, dict), "fit-report.cockpit",
            "This run has no accepted source interior.")
-    scene_path = _verified_record(run, cockpit_scene_record, "cockpit")
+    scene_path = _verified_record(run, cockpit_scene_record, "cockpit",
+                                  inputs=inputs, limit=MAX_JSON)
 
     # Assemble the conversion project: the accepted candidate plus the project's
     # cockpit section, with the source bound to the run's immutable cockpit scene.
     section = dict(section)
+    original_source = section.get("source")
     section["source"] = "cockpit.json"
     project = dict(candidate)
     project["cockpit"] = section
@@ -134,6 +159,11 @@ def _convert_own_cockpit(request, run, report, candidate, bases_files, bases_mat
     _check(base.get("mode") in ("generate", "authored"), "cockpit.base",
            "An own interior is converted (generate/authored); the stock share is the "
            "no-interior path and is never combined with an own cockpit.")
+    project_root = None
+    if "project" in request:
+        _check(isinstance(request["project"], str), "project", "Expected a project folder path.")
+        project_root = local_path(Path(request["project"]))
+        _check(project_root.is_dir(), "project", "The real project folder must exist.")
 
     overlays = None
     if request.get("overlays"):
@@ -146,13 +176,47 @@ def _convert_own_cockpit(request, run, report, candidate, bases_files, bases_mat
     try:
         folder = stage / "project"
         folder.mkdir()
+        (folder / "cockpit.json").write_bytes(inputs.files[scene_path])
+        project_records = {}
+        for index, (name, material) in enumerate(section["materials"].items()):
+            if "image" not in material:
+                continue
+            relative = material["image"]
+            data = _project_input(project_root, relative, f"cockpit image {name}",
+                                  MAX_IMAGE_BYTES, inputs)
+            private_name = f"assets/image-{index}{Path(relative).suffix}"
+            destination = folder / private_name
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(data)
+            section["materials"][name] = {**material, "image": private_name}
+            project_records[f"project/{relative}"] = {
+                "path": relative, **inputs.record(project_root / relative),
+            }
+        if base["mode"] == "authored" and "source" in base:
+            relative = base["source"]
+            if relative == original_source:
+                section["base"] = {**base, "source": "cockpit.json"}
+            else:
+                data = _project_input(project_root, relative, "cockpit base source",
+                                      MAX_JSON, inputs)
+                private_name = f"base{Path(relative).suffix}"
+                (folder / private_name).write_bytes(data)
+                section["base"] = {**base, "source": private_name}
+                project_records[f"project/{relative}"] = {
+                    "path": relative, **inputs.record(project_root / relative),
+                }
         _write_json(folder / "project.json", project)
-        shutil.copyfile(scene_path, folder / "cockpit.json")
         budget = Budget()
-        scene, _glb = cockpit_module.load_scene(
+        scene, glb = cockpit_module.load_scene(
             folder / "project.json", "cockpit.json", section, "cockpit", None, stage, budget)
+        base_scene = base_glb = None
+        if base["mode"] == "authored":
+            base_config = section["base"]
+            base_scene, base_glb = cockpit_module.load_scene(
+                folder / "project.json", base_config.get("source", "cockpit.json"),
+                base_config, "cockpit-base", None, stage, budget)
         outputs = cockpit_module.build_cockpit(
-            project, scene, None, folder,
+            project, scene, base_scene, folder, glb=glb, base_glb=base_glb,
             materials=list(bases_materials), overlays=overlays, budget=budget,
         )
         # The cockpit conversion appends after the native bases' materials: every
@@ -191,8 +255,8 @@ def _convert_own_cockpit(request, run, report, candidate, bases_files, bases_mat
             "files": files,
             "warnings": outputs.report["warnings"],
             "inputs": {
-                "run/cockpit.json": {"path": "cockpit.json", "sha256": _hash(scene_path),
-                                      "bytes": scene_path.stat().st_size},
+                **project_records,
+                "run/cockpit.json": {"path": "cockpit.json", **inputs.record(scene_path)},
                 "section": {"path": section_path.name, "sha256": _hash(section_path),
                             "bytes": section_path.stat().st_size},
                 "bases/materials.json": {"path": "materials.json",
@@ -212,6 +276,7 @@ def _convert_own_cockpit(request, run, report, candidate, bases_files, bases_mat
         local_path(raw_output)
         _check(not raw_output.exists() and not raw_output.is_symlink(), "output",
                "Output appeared during the cockpit conversion.")
+        shutil.rmtree(folder)
         stage.rename(raw_output)
     finally:
         if stage.exists():
@@ -233,15 +298,25 @@ def _stock_share(request, run, candidate, raw_output):
     _check(definition_path.is_file(), "definition", "The decoded definition is missing.")
     definition = decode(definition_path.read_bytes())
     desired = _definition_row(definition, "desired_pos")
-    _check(isinstance(desired, list) and len(desired) == 3
-           and all(isinstance(value, str) and math.isfinite(float(value)) for value in desired),
+    valid_eye = isinstance(desired, list) and len(desired) == 3
+    values = []
+    if valid_eye:
+        try:
+            values = [float(value) for value in desired if isinstance(value, str)]
+            valid_eye = len(values) == 3 and all(
+                math.isfinite(value) and abs(value) <= cockpit_module.FLOAT32_MAX
+                for value in values)
+        except (ValueError, OverflowError):
+            valid_eye = False
+    _check(valid_eye,
            "definition", "The decoded donor eye (camera attach desired_pos) is missing or invalid.")
     cage = _definition_row(definition, "cage")
-    _check(isinstance(cage, list) and cage and isinstance(cage[0], str) and cage[0],
+    _check(isinstance(cage, list) and cage and isinstance(cage[0], str)
+           and CAGE_NAME.fullmatch(cage[0]),
            "definition", "The decoded donor hud cage is missing or invalid.")
-    texts, _values = cockpit_module.format_eye([float(value) for value in desired])
+    texts, _values = cockpit_module.format_eye(values)
     eye = {
-        "source": [float(value) for value in desired],
+        "source": values,
         "torso": texts,
         "definition_line": cockpit_module.definition_line(texts),
         "cage_line": f'"hud" ("cage" ("{cage[0]}"))',
@@ -291,7 +366,11 @@ def _stock_share(request, run, candidate, raw_output):
 
 
 def prepare_cockpit(request):
-    """Convert the accepted run's cockpit, or return the exclusive stock share."""
+    """Convert the accepted run's cockpit, or return the exclusive stock share.
+
+    Optional request.project is the real project directory for material images and
+    a separately authored base source. Checked bytes are copied into private staging.
+    """
     _check(isinstance(request, dict), "request", "Expected a request object.")
     _check(request.get("version") == 1, "request.version", "Unsupported request version.")
     for key in ("run", "bases", "conversion", "output"):
@@ -305,13 +384,16 @@ def prepare_cockpit(request):
     _check(not raw_output.exists() and not raw_output.is_symlink(), "output",
            "Output already exists; choose a fresh build directory.")
 
-    candidate_path, candidate = _load_candidate(run)
-    _report_path, fit_report = _load_fit_report(run)
+    inputs = InputSnapshot()
+    _candidate_path, candidate = _load_candidate(run, inputs)
+    _report_path, fit_report = _load_fit_report(run, inputs)
     model = candidate["model"]
-    _bases_report_path, _bases_report, bases_files, bases_materials = _verify_bases(bases, model)
+    _bases_report_path, _bases_report, bases_files, bases_materials = _verify_bases(
+        bases, model, run, inputs)
     # The conversion directory only binds the model identity for this preparation.
     conversion_report = decode(_verified_file(conversion, "report.json", "conversion").read_bytes())
-    _check(conversion_report.get("model") == model, "conversion report",
+    _check(isinstance(conversion_report, dict) and conversion_report.get("model") == model,
+           "conversion report",
            "The HD conversion was made for a different model.")
 
     if isinstance(fit_report.get("cockpit"), dict):

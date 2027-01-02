@@ -44,8 +44,8 @@ from build_mech_base import (  # noqa: E402
     build_base,
     palette_materials,
 )
-from mech_controller_io import normalize_node_name  # noqa: E402
-from mw3_donor import _schema, decode, local_path  # noqa: E402
+from mech_controller_io import normalize_node_name, reference_frames  # noqa: E402
+from mw3_donor import MAX_JSON, _schema, decode, local_path  # noqa: E402
 
 # mech-model-project-v1 limits the model name; mech_source.cpp additionally reserves
 # these two names, which the regex alone would allow.
@@ -64,6 +64,7 @@ STANDING_ROTATION_TOLERANCE = 1e-4
 # own, not the game's: it stops a model whose many loose pieces hardly got simpler.
 BASE_OVERRUN = 1.5
 MAX_BASE_JSON_BYTES = 16 * 1024 * 1024
+MAX_INPUT_BYTES = 512 * 1024 * 1024
 FIREPOINT_NAME = re.compile(r"firepoint(?:0[1-9]|[1-9][0-9])")
 
 
@@ -105,15 +106,62 @@ def _verified_file(root, relative, label):
     return path
 
 
-def _verified_record(root, record, label):
+class InputSnapshot:
+    """Keep validation, consumers and provenance bound to one bounded file read."""
+
+    def __init__(self):
+        self.files = {}
+
+    def read(self, path, label, limit=MAX_INPUT_BYTES):
+        path = local_path(Path(path))
+        if path not in self.files:
+            _check(path.is_file(), label, "Missing input file.")
+            size = path.stat().st_size
+            _check(size <= limit, label,
+                   f"Missing input or file exceeds {limit} bytes.")
+            with path.open("rb") as stream:
+                data = stream.read(size + 1)
+            _check(len(data) == size, label, "Input size changed while reading; regenerate.")
+            self.files[path] = data
+        data = self.files[path]
+        _check(len(data) <= limit, label, f"Input exceeds {limit} bytes.")
+        return data
+
+    def record(self, path):
+        return _record_bytes(self.files[Path(path)])
+
+
+def _verified_record(root, record, label, *, inputs=None, limit=MAX_INPUT_BYTES):
     """A {path, sha256, bytes} record from a fit/conversion report, checked on disk."""
     _check(isinstance(record, dict) and set(record) == {"path", "sha256", "bytes"}, label,
            "Malformed input record.")
+    _check(type(record["bytes"]) is int and 0 <= record["bytes"] <= limit
+           and isinstance(record["sha256"], str)
+           and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]), label,
+           "Malformed input size or sha256, or input exceeds the byte limit.")
     path = _verified_file(root, record["path"], label)
-    data = path.read_bytes()
+    _check(path.stat().st_size == record["bytes"], label,
+           f"Input {record['path']} changed; regenerate (stale digest or size).")
+    inputs = inputs if inputs is not None else InputSnapshot()
+    data = inputs.read(path, label, limit)
     _check(len(data) == record["bytes"] and hashlib.sha256(data).hexdigest() == record["sha256"],
            label, f"Input {record['path']} changed; regenerate (stale digest).")
     return path
+
+
+def check_mesh_references(mesh, controller, lod, height):
+    references = {normalize_node_name(name): _matrix16(values)
+                  for name, values in controller["references"].items()}
+    tolerance = STANDING_TRANSLATION_TOLERANCE * max(1.0, height)
+    for name, frame in reference_frames(mesh).items():
+        _check(name in references, name,
+               f"LOD {lod}: converted reference is missing in controller.")
+        expected = references[name]
+        _check(np.allclose(frame[:3, :3], expected[:3, :3], rtol=0,
+                           atol=STANDING_ROTATION_TOLERANCE)
+               and np.allclose(frame[:3, 3], expected[:3, 3], rtol=0, atol=tolerance),
+               name, f"LOD {lod}: converted reference differs from the fitted controller; "
+               "regenerate the conversion from this fit.")
 
 
 def constructor_subtree(nodes, lod, label):
@@ -283,14 +331,15 @@ def build_native_bases(request):
     _check(not raw_output.exists() and not raw_output.is_symlink(), "output",
            "Output already exists; choose a fresh build directory.")
     expect = request.get("expect", {})
+    inputs = InputSnapshot()
     _check(isinstance(expect, dict), "expect", "expect must map run-relative names to sha256.")
     for name, digest in expect.items():
         path = _verified_file(run, name, "expect")
-        _check(hashlib.sha256(path.read_bytes()).hexdigest() == digest, name,
+        _check(hashlib.sha256(inputs.read(path, name)).hexdigest() == digest, name,
                "Accepted digest mismatch; the fit run is stale, reconfirm the fit.")
 
     candidate_path = _verified_file(run, "project.candidate.json", "run")
-    candidate = decode(candidate_path.read_bytes())
+    candidate = decode(inputs.read(candidate_path, "candidate", MAX_JSON))
     _check(isinstance(candidate, dict) and candidate.get("version") == 1, "candidate",
            "The accepted candidate must be converter project v1.")
     model = candidate.get("model")
@@ -298,8 +347,9 @@ def build_native_bases(request):
            "Model must match ^[a-z][a-z0-9_]{0,14}$.")
     _check(model not in RESERVED_MODELS, "model", f"{model} is a reserved model name.")
     lods = candidate.get("lods")
-    _check(isinstance(lods, list) and len(lods) == 2, "candidate.lods",
-           "Exactly two LODs required.")
+    _check(isinstance(lods, list) and len(lods) == 2
+           and all(isinstance(lod, dict) for lod in lods), "candidate.lods",
+           "Exactly two LOD objects required.")
     height = candidate.get("target_height")
     _check(type(height) in (int, float) and math.isfinite(height) and height > 0,
            "candidate.target_height", "Expected a positive finite target height.")
@@ -307,19 +357,32 @@ def build_native_bases(request):
     # The run's own report binds the candidate and LOD scenes; a regenerated or edited
     # run is refused here before any geometry is read.
     report_path = _verified_file(run, "fit-report.json", "run")
-    fit_report = decode(report_path.read_bytes())
+    fit_report = decode(inputs.read(report_path, "fit-report", MAX_JSON))
     _schema(fit_report, "donor-fit-report")
     _check(fit_report.get("run") == run.name, "fit-report.run",
            "The fit report belongs to a different run directory.")
-    _verified_record(run, fit_report["candidate"], "candidate")
+    _verified_record(run, fit_report["candidate"], "candidate", inputs=inputs, limit=MAX_JSON)
     _check(len(fit_report["lods"]) == 2, "fit-report.lods", "The fit report must record both LODs.")
     for record in fit_report["lods"]:
-        _verified_record(run, record, "fit-report.lods")
+        _verified_record(run, record, "fit-report.lods", inputs=inputs, limit=MAX_JSON)
+
+    controller_records = fit_report.get("controllers")
+    if controller_records is None:
+        _check(all(f"controller-{lod}.json" in expect for lod in (0, 1)), "controllers",
+               "This fit has no controller records; fit this mech again, or supply both "
+               "accepted controller hashes in expect.")
+    else:
+        _check(isinstance(controller_records, list) and len(controller_records) == 2,
+               "fit-report.controllers", "The fit must record both controllers.")
+        for lod, record in enumerate(controller_records):
+            _check(isinstance(record, dict) and record.get("path") == f"controller-{lod}.json",
+                   "fit-report.controllers", f"Expected controller-{lod}.json.")
+            _verified_record(run, record, f"controller-{lod}.json", inputs=inputs, limit=MAX_JSON)
 
     controllers = []
     for lod in (0, 1):
         controller_path = _verified_file(run, f"controller-{lod}.json", "run")
-        controllers.append(decode(controller_path.read_bytes()))
+        controllers.append(decode(inputs.read(controller_path, "controller", MAX_JSON)))
     controller_info = [
         check_controller(controller, lod) for lod, controller in enumerate(controllers)
     ]
@@ -329,7 +392,7 @@ def build_native_bases(request):
     # bytes, and every record is re-hashed on disk so an edited or swapped file is
     # refused as stale.
     conversion_report_path = _verified_file(conversion, "report.json", "conversion")
-    conversion_report = decode(conversion_report_path.read_bytes())
+    conversion_report = decode(inputs.read(conversion_report_path, "conversion report", MAX_JSON))
     _check(isinstance(conversion_report, dict) and conversion_report.get("version") == 1,
            "conversion report", "Expected conversion report v1.")
     _check(conversion_report.get("model") == model, "conversion report",
@@ -342,28 +405,32 @@ def build_native_bases(request):
            "conversion report", "The conversion report must record both LODs.")
     pairs = []
     for lod, lod_report in enumerate(conversion_report["lods"]):
-        _check(lod_report.get("lod") == lod, "conversion report", "LOD identity mismatch.")
+        _check(isinstance(lod_report, dict) and lod_report.get("lod") == lod,
+               "conversion report", "Expected an object with matching LOD identity.")
         pair = {}
         for kind, extension in (("mesh", "bwmesh"), ("textures", "bwtex")):
             record = lod_report.get(extension)
-            pair[kind] = _verified_record(conversion, record, f"conversion LOD {lod} {extension}")
+            path = _verified_record(conversion, record, f"conversion LOD {lod} {extension}",
+                                    inputs=inputs)
+            pair[kind] = inputs.files[path]
+        check_mesh_references(pair["mesh"], controllers[lod], lod, float(height))
         pairs.append(pair)
     conversion_inputs = {}
     for lod_report in conversion_report["lods"]:
         for record in (lod_report["bwmesh"], lod_report["bwtex"]):
             path = _verified_file(conversion, record["path"], "conversion")
-            conversion_inputs[record["path"]] = {**_record(path), "path": record["path"]}
+            conversion_inputs[record["path"]] = {**inputs.record(path), "path": record["path"]}
 
     # Build close first, then distance appending to the same material table, so the
     # distance base preserves every close material index.
     materials = palette_materials()
     close = build_base(
-        controllers[0], pairs[0]["mesh"].read_bytes(), pairs[0]["textures"].read_bytes(),
+        controllers[0], pairs[0]["mesh"], pairs[0]["textures"],
         target_triangles=LOD_TRIANGLES[0], materials=materials, accept_closest=True,
     )
     close_materials = copy.deepcopy(materials)
     distance = build_base(
-        controllers[1], pairs[1]["mesh"].read_bytes(), pairs[1]["textures"].read_bytes(),
+        controllers[1], pairs[1]["mesh"], pairs[1]["textures"],
         target_triangles=LOD_TRIANGLES[1], materials=materials, accept_closest=True,
     )
     _check(materials[: len(close_materials)] == close_materials, "materials",
@@ -400,7 +467,7 @@ def build_native_bases(request):
             "materials": {"path": "materials.json", **_record_bytes(materials_bytes)},
         },
         "inputs": {
-            f"run/{relative}": {**_record(path), "path": relative}
+            f"run/{relative}": {**inputs.record(path), "path": relative}
             for relative, path in (
                 ("project.candidate.json", candidate_path),
                 ("fit-report.json", report_path),
@@ -409,9 +476,14 @@ def build_native_bases(request):
             )
         },
         "conversion_inputs": {
-            f"conversion/{record['path']}": conversion_inputs[record["path"]]
-            for lod_report in conversion_report["lods"]
-            for record in (lod_report["bwmesh"], lod_report["bwtex"])
+            "conversion/report.json": {
+                "path": "report.json", **inputs.record(conversion_report_path),
+            },
+            **{
+                f"conversion/{record['path']}": conversion_inputs[record["path"]]
+                for lod_report in conversion_report["lods"]
+                for record in (lod_report["bwmesh"], lod_report["bwtex"])
+            },
         },
         "controllers": controller_info,
         "standing": standing,

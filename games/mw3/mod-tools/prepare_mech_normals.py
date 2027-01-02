@@ -7,6 +7,7 @@ The project target is 10.20 for body/variant/weapons; glass is kept separate.
 """
 
 import argparse
+import io
 import math
 import sys
 from pathlib import Path
@@ -28,7 +29,12 @@ from mech_controller_io import read_json
 from normal_materials import pack_normals
 
 
-def prepare(textures, recipe, root):
+def prepare(textures, recipe, root, *, map_bytes=None):
+    """Bake one model's share of a recipe covering both LODs.
+
+    The project preparer checks the exact material union before calling this baker;
+    captured map_bytes keep its provenance tied to the pixels used here.
+    """
     reader = Reader(textures, b"BWTEX1\0\0")
     batches, count = reader.unpack("<II")
     if not 1 <= batches <= 256 or not 1 <= count <= 256:
@@ -42,7 +48,8 @@ def prepare(textures, recipe, root):
             raise ValueError("Invalid texture dimensions")
         reader.take(width * height * 2)
     reader.finish()
-    if len(set(names)) != count or set(names) != set(recipe) or any(i >= count for i in indices):
+    if (len(set(names)) != count or not set(names) <= set(recipe)
+            or any(index >= count for index in indices)):
         raise ValueError("Recipe must bind every exact output material once")
     images = {}
     total_pixels = 0
@@ -60,7 +67,9 @@ def prepare(textures, recipe, root):
             or not 0 <= strength <= 32
         ):
             raise ValueError("Strength must be finite in 0..32")
-        with Image.open(root / entry["file"]) as image:
+        source = (root / entry["file"] if map_bytes is None
+                  else io.BytesIO(map_bytes[entry["file"]]))
+        with Image.open(source) as image:
             total_pixels += image.width * image.height
             if (
                 not 0 < image.width <= 4096

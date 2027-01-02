@@ -69,6 +69,14 @@
         "$ref": "#/$defs/file"
       }
     },
+    "controllers": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    },
     "cockpit": {
       "anyOf": [
         {
