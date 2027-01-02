@@ -6,10 +6,12 @@ or the page: all of it happens in a thread of its own, and what fails is tried a
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import struct
@@ -62,7 +64,7 @@ def _read_answer(data: bytes) -> dict:
     }
 
 
-def ask_game_server(address: str, port: int) -> dict | None:
+def ask_game_server(address: str, port: int, stop_wanted: threading.Event) -> dict | None:
     """Asks like a game that searches. None if there is no answer."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as asker:
         asker.settimeout(_QUESTION_TIMEOUT_S)
@@ -72,6 +74,8 @@ def ask_game_server(address: str, port: int) -> dict | None:
         except OSError:
             return None
         for _ in range(_QUESTION_TRIES):
+            if stop_wanted.is_set():
+                return None
             try:
                 asker.send(_QUESTION)
                 return _read_answer(asker.recv(2048))
@@ -83,8 +87,8 @@ def ask_game_server(address: str, port: int) -> dict | None:
 def _read_or_make_secret(path: Path) -> str:
     """Proves to the list that later reports come from the same machine."""
     try:
-        secret = path.read_text(encoding="ascii").strip()
-        if len(secret) == 64:
+        secret = path.read_text(encoding="ascii", errors="replace").strip()
+        if re.fullmatch("[0-9a-f]{64}", secret):
             return secret
         path.unlink()
     except FileNotFoundError:
@@ -125,6 +129,7 @@ class ServerList:
         self._lock = threading.Lock()
         self._problem = ""
         self._listed_ids: set[str] = set()
+        self._silent_ids: set[str] = set()  # public ones that did not answer
         self._reported_at = float("-inf")  # the last try
         self._accepted_at = float("-inf")
         self._reported_key: object = ()
@@ -133,18 +138,26 @@ class ServerList:
         self._thread.start()
 
     def stop(self) -> None:
-        """Takes the servers off the list, if that works quickly."""
+        """Takes the servers off the list, if that works quickly. Never raises."""
         self._stop_wanted.set()
         if self._thread.is_alive():
-            self._thread.join(ANSWER_TIMEOUT_S)
-        if self._is_on_the_list() and not self._thread.is_alive():
-            self._report([], SHUTDOWN_TIMEOUT_S)
+            self._thread.join(ANSWER_TIMEOUT_S + 2 * _QUESTION_TIMEOUT_S)
+        # If it still runs, it may be talking to the list. The list forgets the servers by itself.
+        if self._thread.is_alive() or not self._is_on_the_list():
+            return
+        try:
+            self._send([], SHUTDOWN_TIMEOUT_S)
+        except Exception as error:  # noqa: BLE001 - the game servers still have to be stopped
+            _log(repr(error))
 
     def describe(self, server_id: str) -> dict:
         """For the page: whether the list has this server, and else why not."""
         with self._lock:
             is_listed = server_id in self._listed_ids and self._is_on_the_list()
-            return {"is_listed": is_listed, "problem": self._problem}
+            problem = self._problem
+            if not problem and server_id in self._silent_ids:
+                problem = "The game server does not answer."
+            return {"is_listed": is_listed, "problem": problem}
 
     def _is_on_the_list(self) -> bool:
         is_known = time.monotonic() - self._accepted_at < LIST_FORGETS_AFTER_S
@@ -156,17 +169,23 @@ class ServerList:
                 self._look()
             except Exception as error:  # noqa: BLE001 - it must go on for the next time
                 self._set_problem("Something went wrong here.")
-                print(f"[server list] {error!r}", flush=True)
+                _log(repr(error))
+
+    def _public_servers(self) -> list[dict]:
+        described = [server.describe() for server in self._machine.servers()]
+        return [one for one in described if one["is_public"] and one["state"] == "running"]
 
     def _look(self) -> None:
-        described = [server.describe() for server in self._machine.servers()]
-        public = [one for one in described if one["is_public"] and one["state"] == "running"]
+        public = self._public_servers()
         if not public and not self._is_on_the_list():
             self._set_problem("")
             self._reported_key = ()
             return
         # Players come and go too often to report each of them at once.
-        key = [(one["id"], one["name"], _map_name(one), _state(one)) for one in public]
+        key = [
+            (one["id"], one["name"], one["port"], one["max_players"], _map_name(one), _state(one))
+            for one in public
+        ]
         waited = time.monotonic() - self._reported_at
         is_due = waited >= (
             REPORT_EVERY_S if key == self._reported_key else LEAST_BETWEEN_REPORTS_S
@@ -174,10 +193,11 @@ class ServerList:
         if not is_due:
             return
         self._reported_key = key
-        self._report(public, ANSWER_TIMEOUT_S)
+        self._report(public)
 
     def _entry(self, server: dict) -> dict | None:
-        answer = ask_game_server(self._machine.config.address, server["port"])
+        address = self._machine.config.address
+        answer = ask_game_server(address, server["port"], self._stop_wanted)
         if answer is None:
             return None
         return answer | {
@@ -187,59 +207,102 @@ class ServerList:
             "state": _state(server),
         }
 
-    def _report(self, servers: list[dict], timeout_s: float) -> None:
+    def _report(self, servers: list[dict]) -> None:
         entries = [entry for server in servers if (entry := self._entry(server)) is not None]
         self._reported_at = time.monotonic()
-        reason = self._send(entries, timeout_s)
+        if self._stop_wanted.is_set():
+            return
+        # Asking takes a while. Meanwhile somebody may have switched one off the list, or even
+        # given its port to a server that is not public.
+        still_public = {(one["id"], one["port"]) for one in self._public_servers()}
+        entries = [entry for entry in entries if (entry["key"], entry["port"]) in still_public]
+        answered_ids = {entry["key"] for entry in entries}
+        with self._lock:
+            self._silent_ids = {server["id"] for server in servers} - answered_ids
+        if not entries and not self._is_on_the_list():
+            self._set_problem("")
+            return
+        reason = self._send(entries, ANSWER_TIMEOUT_S)
         if reason == "too_soon":
             # Such as right after this program was started again. Soon it will be welcome.
             self._reported_key = ()
             return
-        problem = _explain(reason)
-        with self._lock:
-            if not reason:
+        if not reason:
+            with self._lock:
                 self._accepted_at = time.monotonic()
-                self._listed_ids = {entry["key"] for entry in entries}
-                if len(entries) < len(servers):
-                    problem = "The game server does not answer."
-        self._set_problem(problem)
+                self._listed_ids = answered_ids
+        self._set_problem(_explain(reason))
 
     def _set_problem(self, problem: str) -> None:
         with self._lock:
             is_new = problem != self._problem
             self._problem = problem
         if is_new:
-            print(f"[server list] {problem or 'All is well.'}", flush=True)
+            _log(problem or "All is well.")
 
     def _send(self, entries: list[dict], timeout_s: float) -> str:
         """Returns the list's word for what went wrong, or nothing."""
-        is_secure = self._url.scheme == "https"
-        kind = http.client.HTTPSConnection if is_secure else http.client.HTTPConnection
+        secret = _read_or_make_secret(self._secret_path)
+        message = json.dumps({"format": 1, "secret": secret, "servers": entries})
         # From the address of the game servers, which also makes it IPv4, as the game needs it:
         # the list takes the players' way to this machine from this very connection.
-        source = (self._machine.config.address, 0)
-        connection = kind(self._url.netloc, timeout=timeout_s, source_address=source)
+        request = _Request(self._url, self._machine.config.address, message, timeout_s)
+        return request.outcome(timeout_s)
+
+
+class _Request:
+    """One report on its way. In a thread of its own, as only that gives it a time limit: the
+    timeout of a connection starts again with every byte, and looking up a name has none."""
+
+    def __init__(
+        self, url: urllib.parse.SplitResult, source: str, message: str, timeout_s: float
+    ) -> None:
+        self._outcome = "unreachable"
+        is_secure = url.scheme == "https"
+        kind = http.client.HTTPSConnection if is_secure else http.client.HTTPConnection
+        self._connection = kind(url.netloc, timeout=timeout_s, source_address=(source, 0))
+        arguments = (url.path, message.encode("ascii"))
+        self._thread = threading.Thread(target=self._run, args=arguments, daemon=True)
+        self._thread.start()
+
+    def outcome(self, timeout_s: float) -> str:
+        self._thread.join(timeout_s)
+        if not self._thread.is_alive():
+            return self._outcome
+        _log("no connection: it takes too long")
+        # Ends whatever the thread still waits for.
+        with contextlib.suppress(OSError, AttributeError):
+            self._connection.sock.shutdown(socket.SHUT_RDWR)
+        return "unreachable"
+
+    def _run(self, path: str, body: bytes) -> None:
+        headers = {"Content-Type": "application/json", "User-Agent": "CoreCritical-ServerManager"}
         try:
-            secret = _read_or_make_secret(self._secret_path)
-            body = json.dumps({"format": 1, "secret": secret, "servers": entries})
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": "CoreCritical-ServerManager",
-            }
-            connection.request("POST", self._url.path, body.encode("ascii"), headers)
-            response = connection.getresponse()
-            answer = response.read(_MOST_ANSWER_BYTES)
-        except (OSError, http.client.HTTPException) as error:
-            print(f"[server list] no connection: {error!r}", flush=True)
-            return "unreachable"
+            self._connection.request("POST", path, body, headers)
+            response = self._connection.getresponse()
+            if response.status == 200:
+                self._outcome = ""
+            else:
+                self._outcome = _reason_in(response.read(_MOST_ANSWER_BYTES), response.status)
+        # ValueError: a strange answer can break http.client in such ways too.
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            _log(f"no connection: {error!r}")
         finally:
-            connection.close()
-        if response.status == 200:
-            return ""
-        try:
-            return str(json.loads(answer)["error"])
-        except (ValueError, KeyError, TypeError):
-            return f"error {response.status}"
+            self._connection.close()
+
+
+def _reason_in(answer: bytes, status: int) -> str:
+    unknown = f"error {status}"
+    try:
+        return str(json.loads(answer)["error"]) or unknown
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return unknown
+
+
+def _log(text: str) -> None:
+    # Without a journal it goes on all the same.
+    with contextlib.suppress(OSError):
+        print(f"[server list] {text}", flush=True)
 
 
 def _explain(reason: str) -> str:

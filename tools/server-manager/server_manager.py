@@ -67,9 +67,11 @@ def run(config: MachineConfig) -> int:
     try:
         page.serve_forever()
     finally:
-        page.server_close()
-        server_list.stop()
-        machine.stop_all()
+        try:
+            page.server_close()
+            server_list.stop()
+        finally:
+            machine.stop_all()
     return 0
 
 

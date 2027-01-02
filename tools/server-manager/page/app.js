@@ -383,7 +383,9 @@ function fillPublic(server) {
 }
 
 function describePublic(server) {
-    const name = "The list shows its name, map and number of players, and no address.";
+    const name =
+        "The list shows its name, map and number of players, and no address. " +
+        "Whoever selects or joins the server can find out its address.";
     if (!server.is_public) return `Only people who know the address find it. ${name}`;
     if (server.state !== "running") return "It is in the list while it runs.";
     if (server.public_list.problem) return `Not up to date. ${server.public_list.problem}`;

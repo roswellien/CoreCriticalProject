@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 import tomllib
+import urllib.parse
 from pathlib import Path
 
 import server_settings
@@ -80,10 +81,21 @@ def _check_config(path: Path, config: MachineConfig) -> None:
         raise ConfigError(f"{path}: port and game_ports must be numbers from 1 to 65535")
     if len(set(config.game_ports)) != len(config.game_ports):
         raise ConfigError(f"{path}: game_ports has one port twice")
-    if not str(config.server_list_url).startswith(("http://", "https://")):
-        raise ConfigError(f"{path}: server_list_url must start with https://")
+    if not _is_safe_list_url(config.server_list_url):
+        raise ConfigError(f"{path}: server_list_url must be an address that starts with https://")
     if not all(link["url"].startswith(("http://", "https://")) for link in config.links):
         raise ConfigError(f"{path}: the url of a link must start with http://")
+
+
+def _is_safe_list_url(url: object) -> bool:
+    """The reports carry a secret, so they go unencrypted only within this machine, for tests."""
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        _ = parts.port  # Raises if it is no number.
+    except ValueError:
+        return False
+    is_here = parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")
+    return bool(parts.hostname) and (parts.scheme == "https" or is_here)
 
 
 class Machine:

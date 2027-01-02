@@ -414,6 +414,9 @@ class MachineTest(MachineTestCase):
             {"game_ports": ["27930"]},
             {"surprise": 1},
             {"port": 0},
+            {"server_list_url": "http://corecritical.dev/api/servers"},
+            {"server_list_url": "https://"},
+            {"server_list_url": "https://corecritical.dev:x/"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ConfigError):
                 self.write_config(**changes)
@@ -768,14 +771,73 @@ class ServerListTest(MachineTestCase):
         wait_until(lambda: "reached" in reporter.describe(server.id)["problem"])
         reporter.stop()
 
+    def test_slow_list_holds_up_nothing(self) -> None:
+        """It sends a byte at a time, and would go on like that for a long time."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def trickle() -> None:
+            with contextlib.suppress(OSError):
+                connection, _ = listener.accept()
+                with connection:
+                    while True:
+                        connection.send(b"H")
+                        time.sleep(0.05)
+
+        threading.Thread(target=trickle, daemon=True).start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        reporter = ServerList(self.machine, url)
+        began_at = time.monotonic()
+        self.assertEqual(reporter._send([], 0.4), "unreachable")
+        self.assertLess(time.monotonic() - began_at, 2)
+
+    def test_strange_answers_of_the_list(self) -> None:
+        for answer in (b"", b"[" * 4000, b"[]", b'{"error": ""}', b"\xff"):
+            self.assertEqual(server_list._reason_in(answer, 500), "error 500")
+
+    def test_stopping_never_fails(self) -> None:
+        server = self.start_public_server("Test")
+        self.start_reporting()
+        wait_until(lambda: self.reporter.describe(server.id)["is_listed"])
+        with mock.patch.object(self.reporter, "_send", side_effect=RecursionError):
+            self.reporter.stop()
+
+    def test_switched_off_while_it_is_asked(self) -> None:
+        server = self.start_public_server("Test")
+        ask = server_list.ask_game_server
+
+        def ask_slowly(*arguments) -> dict | None:
+            answer = ask(*arguments)
+            server.set_public(False)
+            return answer
+
+        with mock.patch.object(server_list, "ask_game_server", ask_slowly):
+            self.reporter._look()
+        self.assertEqual(self.list.reports, [])
+
+    def test_one_silent_server_does_not_blame_the_other(self) -> None:
+        good = self.start_public_server("Good")
+        silent = self.start_public_server("Silent")
+        ask = server_list.ask_game_server
+        silent_port = silent.settings["server"]["port"]
+
+        def ask_one(address, port, stop_wanted) -> dict | None:
+            return None if port == silent_port else ask(address, port, stop_wanted)
+
+        with mock.patch.object(server_list, "ask_game_server", ask_one):
+            self.reporter._look()
+        self.assertEqual(self.reporter.describe(good.id), {"is_listed": True, "problem": ""})
+        self.assertIn("does not answer", self.reporter.describe(silent.id)["problem"])
+
     def test_secret_stays_and_is_private(self) -> None:
         path = self.folder / "secret"
         first = server_list._read_or_make_secret(path)
         self.assertEqual(server_list._read_or_make_secret(path), first)
         if os.name != "nt":
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        path.write_text("broken")
-        self.assertEqual(len(server_list._read_or_make_secret(path)), 64)
+        for broken in (b"broken", b"\xff" * 64, b"x" * 64):
+            path.write_bytes(broken)
+            self.assertRegex(server_list._read_or_make_secret(path), "^[0-9a-f]{64}$")
 
     def test_strange_answers_of_a_game_server(self) -> None:
         for answer in (b"", b"MW3R!", b"other", b"MW3R!" + b"\xff" * 30):
