@@ -975,7 +975,7 @@ internal static class CampaignSectionChecks
         }
     }
 
-    private static CampaignBridge EmptyMapsBridge() =>
+    internal static CampaignBridge EmptyMapsBridge() =>
         new("bridge.py", (_, _, _) => Task.FromResult(new JsonObject
         {
             ["ok"] = true, ["card_keys_supported"] = false, ["packs"] = new JsonArray()

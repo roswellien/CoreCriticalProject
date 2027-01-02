@@ -23,7 +23,14 @@ internal static class CheckWindows
             Path.GetTempPath(), "studio-window-" + Guid.NewGuid().ToString("N"));
         var settingsFile = Path.Combine(root,
             "window-settings-" + Guid.NewGuid().ToString("N") + ".json");
-        return new MainWindow(new ModStudioSettings(settingsFile), () => FakeContext(root));
+        var window = new MainWindow(
+            new ModStudioSettings(settingsFile), () => FakeContext(root));
+        // The real bridges need Python, which the made-up layouts don't have. A check that
+        // needs other answers replaces these.
+        window.MechEditor.CreateBridge = _ => new BridgeClient("bridge.py",
+            (arguments, _, _) => Task.FromResult(ViewerChecks.WriteInspection(arguments)));
+        window.CampaignEditor.CreateBridge = _ => CampaignSectionChecks.EmptyMapsBridge();
+        return window;
     }
 
     public static WorkFolderContext FakeContext(
@@ -822,12 +829,13 @@ internal static class WorkFolderWindowChecks
             MechTemplateJson);
         var dialogs = new List<NewProjectDialogRequest>();
         int calls = 0;
+        var typedName = "Kept Name";
         window.ShowNewProjectDialog = request =>
         {
             dialogs.Add(request);
             calls++;
             return calls == 1
-                ? new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, "Kept Name")
+                ? new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, typedName)
                 : null;
         };
         int picks = 0;
@@ -844,6 +852,7 @@ internal static class WorkFolderWindowChecks
             // "Choose another folder…" also works while the name is taken in the work folder.
             var taken = Path.Combine(work, WorkFolder.MechsName, "Taken Name");
             Directory.CreateDirectory(taken);
+            typedName = "Taken Name";
             var elsewhere = Path.Combine(folder, "elsewhere");
             Directory.CreateDirectory(elsewhere);
             File.WriteAllText(Path.Combine(elsewhere, "keep.txt"), "keep");
