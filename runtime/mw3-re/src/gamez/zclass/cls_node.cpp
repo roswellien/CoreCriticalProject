@@ -63,12 +63,45 @@ bool fixture_named(const Node* node, const char* name) {
   return size < 0x24 && std::memcmp(node->raw, name, size + 1) == 0;
 }
 }
+namespace {
+// What a proof takes from its node.
+struct FixtureState {
+  bool active, healthy_branch, destroyed_branch;
+  std::int32_t node_class;
+};
+FixtureState fixture_state(const Node* node) {
+  constexpr std::uint32_t kActive = 4;
+  FixtureState state;
+  state.active = (node->flags() & kActive) != 0;
+  state.healthy_branch = fixture_named(node, "healthy");
+  state.destroyed_branch = fixture_named(node, "destroyed");
+  state.node_class = node->cls();
+  return state;
+}
+// All of it in one number. The top bit is always set, so 0 means that nothing has been written
+// yet. A value added to FixtureState must be added here too, or its changes go unnoticed.
+std::uint64_t packed_fixture_state(const FixtureState& state) {
+  std::uint64_t packed = std::uint64_t{1} << 63;
+  if (state.active) packed |= 1;
+  if (state.healthy_branch) packed |= 2;
+  if (state.destroyed_branch) packed |= 4;
+  packed |= std::uint64_t{static_cast<std::uint32_t>(state.node_class)} << 3;
+  return packed;
+}
+}
 void fixture_source_refresh(Node* node) {
+  if (!node || !node->fixture_life) return;
+  // The world walk calls this for every node in every drawn frame and the values hardly ever
+  // change, so the proof, a lookup away in other memory, is only touched when they do.
+  const FixtureState state = fixture_state(node);
+  const std::uint64_t packed = packed_fixture_state(state);
+  if (packed == node->fixture_state_written) return;
   if (auto* proof = fixture_mutable(node)) {
-    proof->active = (node->flags() & 4) != 0;
-    proof->node_class = node->cls();
-    proof->healthy_branch = fixture_named(node, "healthy");
-    proof->destroyed_branch = fixture_named(node, "destroyed");
+    proof->active = state.active;
+    proof->node_class = state.node_class;
+    proof->healthy_branch = state.healthy_branch;
+    proof->destroyed_branch = state.destroyed_branch;
+    node->fixture_state_written = packed;
   }
 }
 void fixture_source_begin(Node* node) {
@@ -76,6 +109,7 @@ void fixture_source_begin(Node* node) {
   if (!node) return;
   if (!g_fixture_next_life) gamez_abort("Fixture source lifetime exhausted.");
   node->fixture_life = g_fixture_next_life++;
+  node->fixture_state_written = 0;  // the new life's proof holds none of the values yet
   FixtureNodeProof proof{};
   proof.life = node->fixture_life;
   proof.pool_epoch = g_fixture_pool;
