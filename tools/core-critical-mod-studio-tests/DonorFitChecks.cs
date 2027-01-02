@@ -193,6 +193,8 @@ internal static class DonorFitChecks
             Require(editor.Project is { IsPending: true } && !editor.ConvertButton.IsEnabled,
                 "Closing without Confirm must leave the project pending.");
 
+            await CheckFailedPreviewAsync(fixture, project.Folder, settings);
+
             // Second visit: the same fit is shown again, and is confirmed.
             await VisitThroughPageAsync(editor, CheckReopenAndConfirmAsync);
             Require(editor.Project is { IsPending: false },
@@ -374,6 +376,38 @@ internal static class DonorFitChecks
             "A fit made with other settings must not be confirmed.");
         window.HeightBox.Text = "";
         Require(window.ConfirmButton.IsEnabled, "Undoing the change must allow Confirm again.");
+    }
+
+    /// <summary>A graphics failure can come before or after the fit appears.</summary>
+    private static async Task CheckFailedPreviewAsync(
+        DonorFitFixture fixture, string folder, ModStudioSettings settings)
+    {
+        foreach (bool failsFirst in new[] { true, false })
+        {
+            var window = new DonorFitWindow(
+                MechProject.Open(folder), fixture.CreateBridge(), settings);
+            void Fail() => window.SceneView.Start(
+                () => throw new Exception("authored graphics failure"));
+            try
+            {
+                if (failsFirst) Fail();
+                await window.LoadAsync();
+                if (!failsFirst)
+                {
+                    Require(window.ConfirmButton.IsEnabled, "The last fit could not be confirmed.");
+                    Fail();
+                }
+                Require(window.Run is not null && !window.ConfirmButton.IsEnabled
+                    && window.ErrorText.Visibility == Visibility.Visible
+                    && window.ErrorText.Text.Contains("3D view stopped working"),
+                    "A fit that can't be shown must not be confirmed, and the window must say why: "
+                        + window.ErrorText.Text);
+                await window.ConfirmAsync();
+                Require(!window.Confirmed && !File.Exists(Path.Combine(folder, "project.json")),
+                    "A fit that nobody could see was confirmed.");
+            }
+            finally { window.Close(); }
+        }
     }
 
     private static async Task CheckReopenAndConfirmAsync(DonorFitWindow window)

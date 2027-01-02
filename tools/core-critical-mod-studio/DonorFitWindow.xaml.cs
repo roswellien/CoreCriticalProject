@@ -42,6 +42,8 @@ public partial class DonorFitWindow : Window
     private DonorFitRun? run;
     // The choices that the shown fit was made with; null once it may not be confirmed any more.
     private DonorFitChoices? fittedChoices;
+    // Why nothing can be shown any more. The view doesn't come back while this window is open.
+    private string? previewProblem;
     private bool busy;
     private bool closeWhenIdle;
     private bool isClosed;
@@ -57,7 +59,7 @@ public partial class DonorFitWindow : Window
         InitializeComponent();
         SceneView.ItemPicked += item => PartList.SelectedItem = item as DonorFitPartRow
             ?? PartList.SelectedItem;
-        SceneView.RenderingFailed += error => ShowError(error.Message);
+        SceneView.RenderingFailed += PreviewFailed;
         Loaded += async (_, _) =>
         {
             SceneView.Start();
@@ -75,6 +77,15 @@ public partial class DonorFitWindow : Window
 
     internal DonorFitRun? Run => run;
     internal bool IsBusy => busy;
+
+    /// <summary>A fit that nobody can look at must not be confirmed.</summary>
+    private void PreviewFailed(Exception error)
+    {
+        previewProblem = "The 3D view stopped working, so you can't look at a fit or confirm it. "
+            + $"Close this window and open it again. ({error.Message})";
+        ShowError(null);
+        UpdateButtons();
+    }
 
     /// <summary>
     /// Lists the installed mechs and shows the last fit, if it still matches the project.
@@ -321,8 +332,8 @@ public partial class DonorFitWindow : Window
         return rates.Describe(BoneNames.Capitalise(run.MotionDonor), isEstimate: !isFittedHeight);
     }
 
-    private bool IsShownFitCurrent() =>
-        fittedChoices is not null && ReadChoices(out _) == fittedChoices;
+    private bool IsShownFitCurrent() => previewProblem is null
+        && fittedChoices is not null && ReadChoices(out _) == fittedChoices;
 
     private void UpdateButtons()
     {
@@ -332,7 +343,8 @@ public partial class DonorFitWindow : Window
         CancelButton.IsEnabled = busy;
         FitProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         FitProgress.IsIndeterminate = busy;
-        if (!busy && !Confirmed && run is not null && !IsShownFitCurrent())
+        if (previewProblem is not null) LegendText.Text = "";
+        else if (!busy && !Confirmed && run is not null && !IsShownFitCurrent())
             LegendText.Text =
                 $"Showing {run.Id}, made with other settings. Press Fit to see the new result.";
         else UpdateLegend();
@@ -347,6 +359,9 @@ public partial class DonorFitWindow : Window
 
     private void ShowError(string? message)
     {
+        // Starting another step clears old messages, but the view stays broken.
+        if (previewProblem is not null)
+            message = message is null ? previewProblem : $"{message}\n{previewProblem}";
         ErrorText.Text = message ?? "";
         ErrorText.Visibility = message is null ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -354,12 +369,14 @@ public partial class DonorFitWindow : Window
     private void ShowRun(DonorFitRun fitted)
     {
         run = fitted;
-        fittedChoices = ReadChoices(out _);
+        fittedChoices = null;
         ReportText.Text = fitted.FormatReport();
         LodTabs.SelectedIndex = 0;
         SceneView.BeginProject(savedView: null);
         ShowParts();
         SceneView.FrameAlong(look);
+        // Only now is there something to look at, so only now can it be confirmed.
+        fittedChoices = ReadChoices(out _);
         UpdateButtons();
     }
 
