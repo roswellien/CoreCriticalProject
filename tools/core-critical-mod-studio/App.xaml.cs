@@ -14,6 +14,10 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        if (showMainWindow) new MainWindow().Show();
+        if (!showMainWindow) return;
+        var window = new MainWindow();
+        window.Show();
+        // The setup page opens once, after the main window is shown.
+        window.ShowSetupIfNeeded();
     }
 }

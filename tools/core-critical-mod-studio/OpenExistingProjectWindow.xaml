@@ -1,0 +1,22 @@
+<Window x:Class="CoreCriticalModStudio.OpenExistingProjectWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Mod Studio" Width="480" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource BrushGround}" Foreground="{StaticResource BrushInk}"
+        FontFamily="{StaticResource FontBody}" FontSize="13">
+    <StackPanel Margin="16">
+        <TextBlock x:Name="Question" TextWrapping="Wrap"
+                   Text="This folder already has a project in it. Do you want to open it?" />
+        <TextBlock x:Name="FolderText" TextWrapping="Wrap" Margin="0,8,0,0"
+                   Foreground="{StaticResource BrushMuted}"
+                   AutomationProperties.Name="Folder with the project" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button x:Name="OpenButton" Content="Open it" Click="OpenClick" IsDefault="True"
+                    Padding="16,5" Margin="0,0,8,0"
+                    Style="{StaticResource StudioPrimaryButton}" />
+            <Button x:Name="OtherFolderButton" Content="Choose another folder" IsCancel="True"
+                    Padding="16,5" Style="{StaticResource StudioButton}" />
+        </StackPanel>
+    </StackPanel>
+</Window>

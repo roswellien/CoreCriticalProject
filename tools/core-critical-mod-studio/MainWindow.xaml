@@ -88,6 +88,22 @@
         <WindowChrome CaptionHeight="46" ResizeBorderThickness="6" GlassFrameThickness="0"
                       CornerRadius="0" UseAeroCaptionButtons="False" />
     </WindowChrome.WindowChrome>
+    <Window.InputBindings>
+        <KeyBinding Key="S" Modifiers="Control" Command="ApplicationCommands.Save" />
+        <KeyBinding Key="O" Modifiers="Control" Command="ApplicationCommands.Open" />
+        <KeyBinding Key="Z" Modifiers="Control" Command="ApplicationCommands.Undo" />
+        <KeyBinding Key="Y" Modifiers="Control" Command="ApplicationCommands.Redo" />
+    </Window.InputBindings>
+    <Window.CommandBindings>
+        <CommandBinding Command="ApplicationCommands.Save"
+                        CanExecute="SaveCommandCanExecute" Executed="SaveCommandExecuted" />
+        <CommandBinding Command="ApplicationCommands.Open"
+                        CanExecute="OpenCommandCanExecute" Executed="OpenCommandExecuted" />
+        <CommandBinding Command="ApplicationCommands.Undo"
+                        CanExecute="UndoCommandCanExecute" Executed="UndoCommandExecuted" />
+        <CommandBinding Command="ApplicationCommands.Redo"
+                        CanExecute="RedoCommandCanExecute" Executed="RedoCommandExecuted" />
+    </Window.CommandBindings>
     <Border x:Name="RootBorder" BorderBrush="{StaticResource BrushRule}" BorderThickness="1"
             Background="{StaticResource BrushGround}">
         <DockPanel>
@@ -117,42 +133,55 @@
                     <MenuItem Header="_New project" Style="{StaticResource StudioSubmenuHeader}">
                         <MenuItem x:Name="NewMechMenuItem" Header="_Mech…" Click="NewMechProject"
                                   Style="{StaticResource StudioMenuItem}" />
-                        <MenuItem x:Name="NewMapMenuItem" Header="Map (coming soon)" IsEnabled="False"
+                        <MenuItem x:Name="NewMapMenuItem" Header="_Map…" Click="NewMapProject"
                                   Style="{StaticResource StudioMenuItem}" />
-                        <MenuItem x:Name="NewCampaignMenuItem" Header="Campaign (coming soon)" IsEnabled="False"
+                        <MenuItem x:Name="NewMapDemoMenuItem" Header="Map _demo…"
+                                  Click="NewMapDemo" Style="{StaticResource StudioMenuItem}" />
+                        <MenuItem x:Name="NewCampaignMenuItem" Header="_Campaign…"
+                                  Click="NewCampaignProject"
                                   Style="{StaticResource StudioMenuItem}" />
                         <MenuItem x:Name="NewContentMenuItem" Header="Content (coming soon)" IsEnabled="False"
                                   Style="{StaticResource StudioMenuItem}" />
                     </MenuItem>
                     <MenuItem x:Name="OpenMenuItem" Header="_Open project…" Click="OpenProject"
                               Style="{StaticResource StudioMenuItem}" />
+                    <MenuItem x:Name="ImportMapMenuItem" Header="_Import map…"
+                              Click="ImportMapProject" Style="{StaticResource StudioMenuItem}" />
                     <MenuItem x:Name="SaveMenuItem" Header="_Save" Click="SaveProject"
                               Style="{StaticResource StudioMenuItem}" />
                     <Separator Style="{StaticResource StudioMenuSeparator}" />
+                    <MenuItem x:Name="SettingsMenuItem" Header="S_ettings…" Click="OpenSettings"
+                              Style="{StaticResource StudioMenuItem}" />
                     <MenuItem Header="Set _Blender…" Click="SetBlender" Style="{StaticResource StudioMenuItem}" />
+                    <MenuItem Header="Set Mech3_AX…" Click="SetMech3Ax" Style="{StaticResource StudioMenuItem}" />
+                </MenuItem>
+                <MenuItem Header="_Edit" Style="{StaticResource StudioMenuItem}">
+                    <MenuItem x:Name="UndoMenuItem" Header="_Undo" Command="ApplicationCommands.Undo"
+                              AutomationProperties.Name="Undo map edit"
+                              Style="{StaticResource StudioMenuItem}" />
+                    <MenuItem x:Name="RedoMenuItem" Header="_Redo" Command="ApplicationCommands.Redo"
+                              AutomationProperties.Name="Redo map edit"
+                              Style="{StaticResource StudioMenuItem}" />
                 </MenuItem>
             </Menu>
             <!-- Kept narrow so that the editor still fits at the window's minimum width. -->
             <Border DockPanel.Dock="Left" Width="84" Background="{StaticResource BrushGroundDark}"
                     BorderBrush="{StaticResource BrushRule}" BorderThickness="0,0,1,0">
                 <StackPanel x:Name="SectionRail" AutomationProperties.Name="Project types">
-                    <RadioButton x:Name="MechRailItem" IsChecked="True" AutomationProperties.Name="Mech"
+                    <RadioButton x:Name="MechRailItem" IsChecked="True" Checked="SectionRailChanged"
+                                 AutomationProperties.Name="Mech"
                                  Style="{StaticResource StudioRailItem}">
                         <TextBlock Text="Mech" Style="{StaticResource StudioRailTitle}" />
                     </RadioButton>
-                    <RadioButton x:Name="MapRailItem" IsEnabled="False" AutomationProperties.Name="Map, coming soon"
+                    <RadioButton x:Name="MapRailItem" Checked="SectionRailChanged"
+                                 AutomationProperties.Name="Map"
                                  Style="{StaticResource StudioRailItem}">
-                        <StackPanel>
-                            <TextBlock Text="Map" Style="{StaticResource StudioRailTitle}" />
-                            <TextBlock Text="Coming soon" Style="{StaticResource StudioRailNote}" />
-                        </StackPanel>
+                        <TextBlock Text="Map" Style="{StaticResource StudioRailTitle}" />
                     </RadioButton>
-                    <RadioButton x:Name="CampaignRailItem" IsEnabled="False" AutomationProperties.Name="Campaign, coming soon"
+                    <RadioButton x:Name="CampaignRailItem" Checked="SectionRailChanged"
+                                 AutomationProperties.Name="Campaign"
                                  Style="{StaticResource StudioRailItem}">
-                        <StackPanel>
-                            <TextBlock Text="Campaign" Style="{StaticResource StudioRailTitle}" />
-                            <TextBlock Text="Coming soon" Style="{StaticResource StudioRailNote}" />
-                        </StackPanel>
+                        <TextBlock Text="Campaign" Style="{StaticResource StudioRailTitle}" />
                     </RadioButton>
                     <RadioButton x:Name="ContentRailItem" IsEnabled="False" AutomationProperties.Name="Content, coming soon"
                                  Style="{StaticResource StudioRailItem}">
@@ -163,7 +192,11 @@
                     </RadioButton>
                 </StackPanel>
             </Border>
-            <sections:MechSection x:Name="MechEditor" />
+            <Grid>
+                <sections:MechSection x:Name="MechEditor" />
+                <sections:MapSection x:Name="MapEditor" Visibility="Collapsed" />
+                <sections:CampaignSection x:Name="CampaignEditor" Visibility="Collapsed" />
+            </Grid>
         </DockPanel>
     </Border>
 </Window>

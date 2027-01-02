@@ -135,6 +135,21 @@ TEST(found_worlds_by_their_files) {
   EXPECT(mech3::found_worlds(m)[1].reads_from == "C2");
   put(m + "/json.gs", "set DB json\n");  // its own
   EXPECT(mech3::found_worlds(m)[1].reads_from.empty());
+
+  // Ours (#1345): exported maps keep their mesh DB but name the base animations explicitly.
+  put(m + "/json.gs", "set DB json\nAnimSetZBDFile %RTIME%\\c4b\\anim.zbd\n");
+  const auto based = mech3::found_worlds(m, {{"json", 4}});
+  EXPECT(based.size() == 2 && based[1].reads_from.empty() && based[1].base == "c4b");
+  EXPECT(based[1].lacks == std::vector<std::string>({"reader.zbd"}));
+  EXPECT(joined(mech3::found_world_sentences(based[1])) ==
+         "The world json has no missions or maps of its own.\n"
+         "The world json uses c4b's textures, sounds and lighting.\n"
+         "It has no reader.zbd (its world records (world.zrd)).\n");
+  const auto no_base = mech3::found_worlds(m);
+  EXPECT(no_base[1].lacks == std::vector<std::string>({"reader.zbd", "rtexture.zbd"}));
+  put(m + "/json.gs", "set DB json\nAnimSetZBDFile %RTIME%\\%DB%\\anim.zbd\n");
+  const auto own_animations = mech3::found_worlds(m, {{"json", 4}});
+  EXPECT(own_animations[1].lacks == std::vector<std::string>({"reader.zbd", "anim.zbd"}));
 }
 
 // The strict rule for a campaign mission's archive (docs/packs/contracts.md, contract 3, Missions): readerm<n>.zbd

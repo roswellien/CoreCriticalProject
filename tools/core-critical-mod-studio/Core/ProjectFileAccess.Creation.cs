@@ -145,10 +145,15 @@ internal static partial class ProjectFileAccess
     }
 
     public static bool IsDirectoryEmpty(PinnedDirectory pinnedDirectory) =>
-        EnumerateDirectory(pinnedDirectory, stopAfterFirst: true).Count == 0;
+        EnumerateDirectory(pinnedDirectory.Handle, pinnedDirectory.FullPath, stopAfterFirst: true)
+            .Count == 0;
 
     public static List<DirectoryEntry> EnumerateDirectory(
-        PinnedDirectory pinnedDirectory, bool stopAfterFirst = false)
+        PinnedDirectory pinnedDirectory, bool stopAfterFirst = false) =>
+        EnumerateDirectory(pinnedDirectory.Handle, pinnedDirectory.FullPath, stopAfterFirst);
+
+    public static List<DirectoryEntry> EnumerateDirectory(
+        SafeFileHandle directoryHandle, string fullPath, bool stopAfterFirst = false)
     {
         const int bufferSize = 65536;
         var entries = new List<DirectoryEntry>();
@@ -159,7 +164,7 @@ internal static partial class ProjectFileAccess
             while (true)
             {
                 int status = NtQueryDirectoryFile(
-                    pinnedDirectory.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                    directoryHandle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
                     out _, buffer, (uint)bufferSize, FileDirectoryInformation,
                     returnSingleEntry: false, IntPtr.Zero, restartScan);
                 restartScan = false;
@@ -167,7 +172,7 @@ internal static partial class ProjectFileAccess
                 if (status is STATUS_NO_MORE_FILES or STATUS_NO_SUCH_FILE)
                     break;
                 if (status < 0)
-                    throw ExceptionFromNtStatus(status, pinnedDirectory.FullPath, isDirectory: true);
+                    throw ExceptionFromNtStatus(status, fullPath, isDirectory: true);
 
                 int offset = 0;
                 while (true)
@@ -178,7 +183,7 @@ internal static partial class ProjectFileAccess
                     int nameByteLength = Marshal.ReadInt32(entryPtr, 60);
                     if (nameByteLength < 0 || (nameByteLength & 1) != 0
                         || offset + 64 + nameByteLength > bufferSize)
-                        throw new IOException($"Invalid directory entry in '{pinnedDirectory.FullPath}'.");
+                        throw new IOException($"Invalid directory entry in '{fullPath}'.");
 
                     string name = Marshal.PtrToStringUni(IntPtr.Add(entryPtr, 64), nameByteLength / 2);
                     if (name is not ("." or ".."))
@@ -200,6 +205,82 @@ internal static partial class ProjectFileAccess
         finally
         {
             Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>
+    /// Deletes a leaf file under a pinned parent, but only while its bytes are still the
+    /// written ones. The file is compared and deleted through one open handle that allows
+    /// no other writer and never follows a reparse point, so a link is never followed and
+    /// a file somebody else replaced or changed is never deleted. The cleanup never
+    /// throws: its own errors must not hide the original failure.
+    /// </summary>
+    public static void DeleteLeafIfBytesMatch(
+        PinnedDirectory parent, string leafName, byte[] written)
+    {
+        ValidateLeafName(leafName);
+        SafeFileHandle? handle = null;
+        try
+        {
+            handle = OpenRelativeHandle(
+                parent.Handle, leafName,
+                DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                shareAccess: 0,
+                FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                out _);
+            if (handle is null) return;
+            var fullPath = Path.Combine(parent.FullPath, leafName);
+            uint attrs = GetAttributesByHandle(handle, fullPath);
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
+            if (!ReadAllBytes(handle).AsSpan().SequenceEqual(written)) return;
+            // The delete happens when the last handle closes, so compare and delete go
+            // through the same handle.
+            TryMarkDeleteByHandle(handle);
+        }
+        catch (Exception)
+        {
+            // The cleanup must never hide the original error.
+        }
+        finally
+        {
+            handle?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Deletes a leaf directory under a pinned parent, but only while it is empty and is
+    /// not a reparse point. Like <see cref="DeleteLeafIfBytesMatch"/>, it goes through one
+    /// open handle without sharing and never throws.
+    /// </summary>
+    public static void DeleteEmptyDirectoryLeaf(PinnedDirectory parent, string leafName)
+    {
+        ValidateLeafName(leafName);
+        SafeFileHandle? handle = null;
+        try
+        {
+            handle = OpenRelativeHandle(
+                parent.Handle, leafName,
+                // FILE_READ_DATA is the right to list a folder; the empty test needs it.
+                DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                shareAccess: 0,
+                FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                out _);
+            if (handle is null) return;
+            var fullPath = Path.Combine(parent.FullPath, leafName);
+            uint attrs = GetAttributesByHandle(handle, fullPath);
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return;
+            if (EnumerateDirectory(handle, fullPath, stopAfterFirst: true).Count != 0) return;
+            TryMarkDeleteByHandle(handle);
+        }
+        catch (Exception)
+        {
+            // The cleanup must never hide the original error.
+        }
+        finally
+        {
+            handle?.Dispose();
         }
     }
 
