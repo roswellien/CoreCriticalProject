@@ -21,6 +21,7 @@
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "gamez/zrender/zrndr_flare.h"
 #include "native_staging_budget.hpp"
+#include "pointer_set.hpp"
 #include "prepared_draw.hpp"
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
