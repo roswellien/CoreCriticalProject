@@ -1244,6 +1244,26 @@ def campaign_problems(
     return problems
 
 
+def _mission_headings(missions: list[dict[str, Any]]) -> list[str]:
+    """Give the ``op=`` heading of each mission, or nothing when no mission has a title.
+
+    The game shows the heading as the mission's name. A heading stays in force until the next
+    one, so beside titled missions an untitled one needs its own or it would take the title
+    before it.
+    """
+    titles = []
+    for mission in missions:
+        title = mission.get("title")
+        if not isinstance(title, str):
+            title = ""
+        words = "".join(c if c.isprintable() else " " for c in title).split()
+        # The game reads a word such as "bases=2" in a heading as a setting.
+        titles.append(" ".join(word for word in words if not word.lower().startswith("bases=")))
+    if not any(titles):
+        return []
+    return [title or f"Mission {position}" for position, title in enumerate(titles, start=1)]
+
+
 def campaign_file_text(
     project: dict[str, Any], card_keys_supported: bool, branches_supported: bool | None = False
 ) -> str:
@@ -1279,7 +1299,10 @@ def campaign_file_text(
         if isinstance(card_picture, str) and card_picture:
             lines.append(f"picture={project['campaign_id'].strip()}-card.rgba")
 
-    for mission in missions:
+    headings = _mission_headings(missions)
+    for index, mission in enumerate(missions):
+        if headings:
+            lines.append(f"op={headings[index]}")
         line = f"mission={mission['world']} {mission['mission_number']}"
         mission_id = mission.get("mission_id")
         if uses_branches and isinstance(mission_id, str) and mission_id:

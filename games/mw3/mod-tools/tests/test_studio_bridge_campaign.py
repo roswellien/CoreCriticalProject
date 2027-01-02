@@ -2212,6 +2212,41 @@ class CampaignCompilerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _parse_campaign_file(text, allow_branches=True)
 
+    def test_mission_titles_become_headings(self) -> None:
+        project, _packs, _owners, missions = self._branch_fixture()
+        missions[0]["title"] = "  Farm   Raid\nbases=2 "
+        missions[1]["title"] = " \t"
+        missions[2]["title"] = "Der lange Weg zurück"
+        text = campaign.campaign_file_text(project, False, True)
+        self.assertEqual(
+            text,
+            "name=Iron March\n"
+            "op=Farm Raid\n"
+            "mission=alpha 1 id=m1\n"
+            "next=m2\n"
+            "branch=secondary_complete m3\n"
+            "branch=secondary_failed end\n"
+            "op=Mission 2\n"
+            "mission=alpha 2 id=m2\n"
+            "next=end\n"
+            "op=Der lange Weg zurück\n"
+            "mission=alpha 3 id=m3\n",
+        )
+
+        # The map packs' own reader of campaign files accepts the headings too.
+        plain = _sample_project()
+        plain["missions"][0]["title"] = "Farm Raid"
+        campaign_file = self.root / "titled.txt"
+        campaign_file.write_bytes(campaign.campaign_file_text(plain, False).encode("utf-8"))
+        self.assertEqual(pack_builder._parse_campaign_missions(campaign_file), [("alpha", 1)])
+
+        # A title that isn't text or says nothing leaves the plain file as it was.
+        for no_title in (None, 7, "", "bases=3"):
+            plain["missions"][0]["title"] = no_title
+            self.assertEqual(
+                campaign.campaign_file_text(plain, False), "name=Iron March\nmission=alpha 1\n"
+            )
+
     def test_campaign_file_text_branch_lines_and_plain_unchanged(self) -> None:
         project, packs, owners, _missions = self._branch_fixture()
 
