@@ -107,10 +107,15 @@ def _verified_file(root, relative, label):
 
 
 class InputSnapshot:
-    """Keep validation, consumers and provenance bound to one bounded file read."""
+    """Keep validation, consumers and provenance bound to one bounded file read.
+
+    read() keeps the bytes for consumers that parse them. stream() and copy() check
+    a bounded file by streaming, so huge scene files are never held in memory.
+    """
 
     def __init__(self):
         self.files = {}
+        self.records = {}
 
     def read(self, path, label, limit=MAX_INPUT_BYTES):
         path = local_path(Path(path))
@@ -127,25 +132,80 @@ class InputSnapshot:
         _check(len(data) <= limit, label, f"Input exceeds {limit} bytes.")
         return data
 
+    def _stream_record(self, path, label, limit):
+        """Size and digest of one bounded file, read in blocks; bytes are not kept."""
+        _check(path.is_file(), label, "Missing input file.")
+        size = path.stat().st_size
+        _check(size <= limit, label,
+               f"Input {path.name} exceeds the {limit}-byte limit.")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        _check(path.stat().st_size == size, label,
+               "Input size changed while reading; regenerate.")
+        return {"sha256": digest.hexdigest(), "bytes": size}
+
+    def stream(self, path, label, limit=MAX_INPUT_BYTES):
+        """Check a bounded file's size and digest without keeping its bytes."""
+        path = local_path(Path(path))
+        if path not in self.records:
+            self.records[path] = self._stream_record(path, label, limit)
+        record = self.records[path]
+        _check(record["bytes"] <= limit, label,
+               f"Input {path.name} exceeds the {limit}-byte limit.")
+        return record
+
+    def copy(self, path, label, destination, limit=MAX_INPUT_BYTES):
+        """Stream a bounded file to destination in one pass, digesting it on the way."""
+        path = local_path(Path(path))
+        _check(path.is_file(), label, "Missing input file.")
+        size = path.stat().st_size
+        _check(size <= limit, label,
+               f"Input {path.name} exceeds the {limit}-byte limit.")
+        digest = hashlib.sha256()
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("rb") as stream, destination.open("wb") as output:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+                output.write(block)
+        _check(path.stat().st_size == size, label,
+               "Input size changed while reading; regenerate.")
+        record = {"sha256": digest.hexdigest(), "bytes": size}
+        self.records[path] = record
+        return record
+
     def record(self, path):
-        return _record_bytes(self.files[Path(path)])
+        path = Path(path)
+        if path in self.records:
+            return dict(self.records[path])
+        return _record_bytes(self.files[path])
 
 
-def _verified_record(root, record, label, *, inputs=None, limit=MAX_INPUT_BYTES):
-    """A {path, sha256, bytes} record from a fit/conversion report, checked on disk."""
+def _verified_record(root, record, label, *, inputs=None, limit=MAX_INPUT_BYTES, stream=False):
+    """A {path, sha256, bytes} record from a fit/conversion report, checked on disk.
+
+    stream=True verifies the digest by streaming, for files whose bytes are never
+    consumed. A file over the limit gets its own message, not "malformed"."""
     _check(isinstance(record, dict) and set(record) == {"path", "sha256", "bytes"}, label,
            "Malformed input record.")
-    _check(type(record["bytes"]) is int and 0 <= record["bytes"] <= limit
-           and isinstance(record["sha256"], str)
-           and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]), label,
-           "Malformed input size or sha256, or input exceeds the byte limit.")
+    _check(type(record["bytes"]) is int and 0 <= record["bytes"], label,
+           "Malformed input record size.")
+    _check(record["bytes"] <= limit, label,
+           f"Input {record['path']} is {record['bytes']} bytes, over the {limit}-byte limit.")
+    _check(isinstance(record["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]),
+           label, "Malformed input record sha256.")
     path = _verified_file(root, record["path"], label)
     _check(path.stat().st_size == record["bytes"], label,
            f"Input {record['path']} changed; regenerate (stale digest or size).")
     inputs = inputs if inputs is not None else InputSnapshot()
-    data = inputs.read(path, label, limit)
-    _check(len(data) == record["bytes"] and hashlib.sha256(data).hexdigest() == record["sha256"],
-           label, f"Input {record['path']} changed; regenerate (stale digest).")
+    if stream:
+        actual = inputs.stream(path, label, limit)
+    else:
+        actual = _record_bytes(inputs.read(path, label, limit))
+    _check(actual["sha256"] == record["sha256"], label,
+           f"Input {record['path']} changed; regenerate (stale digest).")
     return path
 
 
@@ -175,21 +235,21 @@ def constructor_subtree(nodes, lod, label):
     for _ in range(lod + 1):
         children = nodes[start]["child_indices"] or []
         _check(bool(children), label, "Missing surviving constructor subtree.")
+        _check(type(children[0]) is int and 0 <= children[0] < len(nodes), label,
+               "Invalid controller child.")
         start = children[0]
-    surviving, active = set(), set()
-
-    def collect(index):
-        _check(index not in active and index not in surviving, label,
-               "Duplicate or cyclic controller child.")
+    # Iterative traversal: a schema-valid 4096-node chain must not hit the recursion
+    # limit, and a missing child list (null) simply means no children.
+    surviving = set()
+    stack = [start]
+    while stack:
+        index = stack.pop()
+        _check(index not in surviving, label, "Duplicate or cyclic controller child.")
         surviving.add(index)
-        active.add(index)
-        for child in nodes[index]["child_indices"]:
+        for child in nodes[index]["child_indices"] or []:
             _check(type(child) is int and 0 <= child < len(nodes), label,
                    "Invalid controller child.")
-            collect(child)
-        active.remove(index)
-
-    collect(start)
+            stack.append(child)
     return names, names[start], surviving
 
 
@@ -242,12 +302,36 @@ def _rotation_delta(first, second):
     return math.atan2(float(twice_sine), float(np.trace(turn)) - 1.0)
 
 
+def _normalized_references(controller, lod):
+    """Reference name -> matrix, keyed by normalize_node_name, with each matrix checked
+    against MW3's float32 contract: an affine bottom row and a proper rotation. The
+    refusal names the reference (and LOD) that is wrong."""
+    references = {}
+    for name, values in controller["references"].items():
+        key = normalize_node_name(name)
+        _check(key not in references, f"LOD {lod} references",
+               f"Reference names collide once normalized: {key}.")
+        matrix = _matrix16(values)
+        _check(np.isfinite(matrix).all(), name,
+               f"LOD {lod}: reference {name} has a nonfinite matrix.")
+        _check(np.allclose(matrix[3], [0.0, 0.0, 0.0, 1.0], rtol=0, atol=1e-4), name,
+               f"LOD {lod}: reference {name} has a non-affine bottom row.")
+        rotation = matrix[:3, :3]
+        _check(np.allclose(rotation.T @ rotation, np.eye(3), rtol=0, atol=1e-4)
+               and abs(float(np.linalg.det(rotation)) - 1.0) <= 1e-4, name,
+               f"LOD {lod}: reference {name} is not a proper rotation "
+               "(MW3 stores float32 matrices; tolerance 1e-4).")
+        references[key] = matrix
+    return references
+
+
 def check_standing_agreement(controllers, height):
     """Both LODs must agree on the standing landmarks and rest rotations the common
     gait frame is derived from, and the standing hip must sit at zero fore/aft
     translation. A disagreement is a corrected-fit request, never a builder patch."""
     epsilon_t = STANDING_TRANSLATION_TOLERANCE * max(1.0, height)
-    first, second = controllers[0]["references"], controllers[1]["references"]
+    first = _normalized_references(controllers[0], 0)
+    second = _normalized_references(controllers[1], 1)
     _check("hip" in first and "hip" in second, "references",
            "Both controllers must carry the hip reference for the gait frame.")
     shared = sorted(set(first) & set(second))
@@ -255,8 +339,7 @@ def check_standing_agreement(controllers, height):
     max_translation = 0.0
     max_rotation = 0.0
     for name in shared:
-        a, b = _matrix16(first[name]), _matrix16(second[name])
-        _check(np.isfinite(a).all() and np.isfinite(b).all(), name, "Nonfinite reference matrix.")
+        a, b = first[name], second[name]
         translation = float(np.linalg.norm(a[:3, 3] - b[:3, 3]))
         rotation = _rotation_delta(a[:3, :3], b[:3, :3])
         max_translation = max(max_translation, translation)
@@ -270,7 +353,7 @@ def check_standing_agreement(controllers, height):
                f"(allowed {STANDING_ROTATION_TOLERANCE}). Correct the fit and regenerate "
                "both LODs.")
     # References use the fitted model's axes: X is forward and Z is up.
-    hip_forward = float(_matrix16(first["hip"])[0, 3])
+    hip_forward = float(first["hip"][0, 3])
     _check(abs(hip_forward) <= epsilon_t, "hip",
            f"The hip stands {hip_forward:g} units away from the origin, forward or back. "
            "MW3 needs it over the origin. Fit the mech again.")
@@ -335,6 +418,9 @@ def build_native_bases(request):
     _check(isinstance(expect, dict), "expect", "expect must map run-relative names to sha256.")
     for name, digest in expect.items():
         path = _verified_file(run, name, "expect")
+        # The digest shape is checked before the file is read.
+        _check(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+               name, "Accepted digests must be 64 lowercase hex characters.")
         _check(hashlib.sha256(inputs.read(path, name)).hexdigest() == digest, name,
                "Accepted digest mismatch; the fit run is stale, reconfirm the fit.")
 
@@ -361,10 +447,20 @@ def build_native_bases(request):
     _schema(fit_report, "donor-fit-report")
     _check(fit_report.get("run") == run.name, "fit-report.run",
            "The fit report belongs to a different run directory.")
-    _verified_record(run, fit_report["candidate"], "candidate", inputs=inputs, limit=MAX_JSON)
+    candidate_record = fit_report["candidate"]
+    _check(candidate_record.get("path") == "project.candidate.json", "fit-report.candidate",
+           "The fit report must record the accepted project.candidate.json.")
+    _verified_record(run, candidate_record, "candidate", inputs=inputs, limit=MAX_JSON)
     _check(len(fit_report["lods"]) == 2, "fit-report.lods", "The fit report must record both LODs.")
-    for record in fit_report["lods"]:
-        _verified_record(run, record, "fit-report.lods", inputs=inputs, limit=MAX_JSON)
+    for lod, record in enumerate(fit_report["lods"]):
+        source = candidate["lods"][lod].get("source")
+        _check(isinstance(record, dict) and isinstance(record.get("path"), str)
+               and record["path"] in (source, f"lod{lod}.json"),
+               "fit-report.lods", f"LOD {lod}'s record must point at its accepted source scene.")
+        # The LOD scenes are verified but never parsed: check them by streaming with
+        # the converter's own 512 MiB scene limit, without keeping their bytes.
+        _verified_record(run, record, "fit-report.lods", inputs=inputs,
+                         limit=MAX_INPUT_BYTES, stream=True)
 
     controller_records = fit_report.get("controllers")
     if controller_records is None:
@@ -424,15 +520,21 @@ def build_native_bases(request):
     # Build close first, then distance appending to the same material table, so the
     # distance base preserves every close material index.
     materials = palette_materials()
+    close_warnings = []
     close = build_base(
         controllers[0], pairs[0]["mesh"], pairs[0]["textures"],
         target_triangles=LOD_TRIANGLES[0], materials=materials, accept_closest=True,
+        warnings=close_warnings,
     )
     close_materials = copy.deepcopy(materials)
+    distance_warnings = []
     distance = build_base(
         controllers[1], pairs[1]["mesh"], pairs[1]["textures"],
         target_triangles=LOD_TRIANGLES[1], materials=materials, accept_closest=True,
+        warnings=distance_warnings,
     )
+    warnings = ([f"LOD 0: {warning}" for warning in close_warnings]
+                + [f"LOD 1: {warning}" for warning in distance_warnings])
     _check(materials[: len(close_materials)] == close_materials, "materials",
            "The distance build must append after the close materials, preserving their indices.")
 
@@ -487,6 +589,7 @@ def build_native_bases(request):
         },
         "controllers": controller_info,
         "standing": standing,
+        "warnings": warnings,
         "counts": {
             "close_triangles": close_triangles,
             "distance_triangles": distance_triangles,

@@ -135,13 +135,24 @@ class DonorSurfacesTests(unittest.TestCase):
                                                      f"surfaces-strength-{strength}"))
 
     def test_map_paths_stay_inside_the_recipe_and_are_pngs(self):
-        for relative in ("../normal.png", "maps/normal.jpg", "maps/missing.png", "/etc/passwd"):
+        # The recipe sits in its own subfolder, with real valid PNGs at the escape
+        # locations, so only the path/suffix checks can refuse them.
+        folder = self.root / "recipe-dir"
+        write_normal_png(self.root / "normal.png", self.pixels)  # the ../normal.png target
+        write_normal_png(folder / "maps" / "normal.jpg", self.pixels)  # real file, wrong suffix
+        cases = (
+            ("../normal.png", "inside the recipe's folder"),
+            ("maps/normal.jpg", "inside the recipe's folder"),
+            ("maps/missing.png", "Missing or oversized"),
+            ("/etc/passwd", "inside the recipe's folder"),
+        )
+        for index, (relative, pattern) in enumerate(cases):
             with self.subTest(relative=relative):
                 recipe = {"material_0": {"file": relative, "strength": 10.2}}
-                recipe_path = make_recipe(self.root, recipe)
-                with self.assertRaises((BasesError, ValueError)):
+                recipe_path = make_recipe(folder, recipe)
+                with self.assertRaisesRegex(BasesError, pattern):
                     prepare_surfaces(surfaces_request(self.root, self.conversion, recipe_path,
-                                                     f"surfaces-path-{abs(hash(relative)) % 1000}"))
+                                                     f"surfaces-path-{index}"))
 
     def test_stale_conversion_texture_is_refused(self):
         bwtex = self.conversion / "authored-lod1.bwtex"
