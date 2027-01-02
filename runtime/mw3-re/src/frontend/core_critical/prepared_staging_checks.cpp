@@ -1000,6 +1000,27 @@ void check_prepared_models_surface_materials() {
             require(!mw34::materials::same_height_binding(retained, replacement) &&
                         mw34::materials::height_binding_bytes({retained, replacement}, 8) == 8,
                     "A replacement image inherited an older allocation owner");
+            // The same through a whole packet, where most draws repeat a few bindings:
+            // every binding adds its own metadata, and every image its decoded bytes once.
+            const auto packet_total =
+                [](const std::vector<std::shared_ptr<const mw34::materials::HeightBinding>>
+                       &bindings) {
+                    mw34::vkscene::Scene packet;
+                    packet.draws.resize(50);
+                    for (std::size_t draw = 0; draw < packet.draws.size(); ++draw)
+                        packet.draws[draw].height_binding = bindings[draw % bindings.size()];
+                    return cc_mw3_re::testing::packet_byte_breakdown(packet).total;
+                };
+            const auto same_image = std::make_shared<mw34::materials::HeightBinding>(*retained);
+            const auto metadata_bytes =
+                mw34::materials::height_binding_metadata_bytes(*same_image);
+            constexpr std::size_t image_bytes = 4; // As charged for one image above.
+            const auto one_binding_total = packet_total({retained});
+            require(packet_total({retained, same_image}) == one_binding_total + metadata_bytes,
+                    "A packet charged an image again for a second binding");
+            require(packet_total({retained, same_image, replacement}) ==
+                        one_binding_total + 2 * metadata_bytes + image_bytes,
+                    "A packet left out the image of one of its bindings");
             rejected = false;
             try {
                 (void)mw34::materials::height_binding_bytes({retained, replacement}, 7);
