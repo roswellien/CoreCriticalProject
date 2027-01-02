@@ -78,7 +78,7 @@ class MachineTestCase(unittest.TestCase):
 
     def write_config(self, **changes):
         settings = {
-            "title": "Hermod",
+            "title": "Testbox",
             "address": "127.0.0.1",
             "port": free_port(),
             "allowed_network": "127.0.0.0/8",
@@ -86,7 +86,7 @@ class MachineTestCase(unittest.TestCase):
             "game_dir": "game",
             "data_dir": "data",
             "game_ports": [27930, 27940, 27941],
-            "host_names": ["Hermod"],
+            "host_names": ["Testbox"],
         } | changes
         path = self.folder / "machine.toml"
         lines = [f"{key} = {json.dumps(value)}" for key, value in settings.items()]
@@ -501,7 +501,7 @@ class WebTest(MachineTestCase):
     def test_requests_from_elsewhere(self) -> None:
         self.sign_in()
         self.assertEqual(self.ask("GET", "/", Host="evil.example")[0], 421)
-        self.assertEqual(self.ask("GET", "/", Host=f"HERMOD:{self.config.port}")[0], 200)
+        self.assertEqual(self.ask("GET", "/", Host=f"TESTBOX:{self.config.port}")[0], 200)
         for headers in (
             {"Origin": "http://evil.example"},
             {"Origin": "null"},
