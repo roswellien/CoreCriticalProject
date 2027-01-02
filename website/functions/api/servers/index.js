@@ -11,7 +11,7 @@ import {
 } from "../../_lib/server-list/announcement.js";
 import { hostsHeardLately, saveHost } from "../../_lib/server-list/hosts.js";
 import { estimatePing, placeOf } from "../../_lib/server-list/ping.js";
-import { mayVisit, NEW_MACHINES } from "../../_lib/server-list/visit-limit.js";
+import { mayVisit, NEW_MACHINES, REPORTS } from "../../_lib/server-list/visit-limit.js";
 
 const REPORT_EVERY_SECONDS = 60;
 const LIST_IS_GOOD_FOR_SECONDS = 10;
@@ -87,6 +87,8 @@ function isBlocked(address, env) {
     return blocked.some((entry) => entry.trim() === address);
 }
 
+const refuse = (error) => json({ error }, 429, { "retry-after": String(REPORT_EVERY_SECONDS) });
+
 export async function onRequestPost({ request, env }) {
     if (!env.SERVER_LIST_DB) return unavailable();
     const address = request.headers.get("cf-connecting-ip");
@@ -109,11 +111,12 @@ export async function onRequestPost({ request, env }) {
 
     try {
         const connection = { address, place: placeOf(request) };
+        if (!(await mayVisit(caches.default, REPORTS, address))) return refuse("too_soon");
         const mayAdd = () => mayVisit(caches.default, NEW_MACHINES, address);
         const now = Date.now();
         const outcome = await saveHost(env.SERVER_LIST_DB, announcement, connection, now, mayAdd);
         if (outcome === "saved") return json({ report_again_seconds: REPORT_EVERY_SECONDS });
-        return json({ error: outcome }, 429, { "retry-after": String(REPORT_EVERY_SECONDS) });
+        return refuse(outcome);
     } catch (error) {
         console.error("Server list: saving failed:", error.message);
         return unavailable();

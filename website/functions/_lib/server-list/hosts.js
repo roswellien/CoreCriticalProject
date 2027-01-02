@@ -99,8 +99,6 @@ async function addHost(database, hostKey, connection, now, servers) {
 async function updateHost(database, hostKey, known, connection, now, servers, isEmpty) {
     const quick = countQuickReports(known, isEmpty, now);
     if (!quick) return "too_soon";
-    // Once a day for each machine. New machines alone may not come often enough.
-    if (quick.day !== known.quick_day) await forgetOldHosts(database, now);
     // Only if no other report of this machine was saved since it was read.
     const saved = await database
         .prepare(
@@ -114,7 +112,12 @@ async function updateHost(database, hostKey, known, connection, now, servers, is
         )
         .bind(...rowValues(hostKey, connection, now, quick, servers), known.heard_ms)
         .first();
-    if (saved) return "saved";
+    if (saved) {
+        // Once a day for each machine, as new machines alone may not come often enough. Only now,
+        // because the row of this one may have been old as well.
+        if (quick.day !== known.quick_day) await forgetOldHosts(database, now);
+        return "saved";
+    }
     const current = await findHost(database, hostKey);
     return current?.heard_ms === known.heard_ms ? "full" : "too_soon";
 }

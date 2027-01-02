@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { beforeEach, test } from "node:test";
 import { hostsHeardLately, saveHost } from "../functions/_lib/server-list/hosts.js";
 import { estimatePing } from "../functions/_lib/server-list/ping.js";
+import { mayVisit } from "../functions/_lib/server-list/visit-limit.js";
 import { onRequestPost as askAddress } from "../functions/api/servers/[id]/address.js";
 import { onRequestGet, onRequestPost } from "../functions/api/servers/index.js";
 
@@ -204,6 +205,28 @@ test("one address lists sixteen servers, however many machines it has", async ()
     assert.equal(await saveHost(database, more, at, now + 60_000), "full");
     // The first machine has stopped reporting.
     assert.equal(await saveHost(database, more, at, now + 200_000), "saved");
+});
+
+test("reports of one address are limited, whatever becomes of them", async () => {
+    for (let i = 0; i < 120; i++) await report(message());
+    env = { SERVER_LIST_DB: { prepare: () => assert.fail("asked the database") } };
+    assert.equal((await report(message())).status, 429);
+});
+
+test("a steady visitor gets a new counter every ten minutes", async () => {
+    const limit = { name: "test", most: 10 };
+    const start = 20_000 * 86_400_000;
+    for (let minute = 0; minute < 60; minute++)
+        assert.ok(await mayVisit(caches.default, limit, HOST, start + minute * 60_000), minute);
+    for (let i = 0; i < 10; i++) await mayVisit(caches.default, limit, HOST, start);
+    assert.equal(await mayVisit(caches.default, limit, HOST, start), false);
+});
+
+test("a machine that was off for more than a day is welcome again", async () => {
+    const now = 20_000 * 86_400_000;
+    const at = { address: HOST, place: NOWHERE };
+    await saveHost(database, message(), at, now);
+    assert.equal(await saveHost(database, message(), at, now + 90_000_000), "saved");
 });
 
 test("old machines are forgotten without new ones", async () => {
