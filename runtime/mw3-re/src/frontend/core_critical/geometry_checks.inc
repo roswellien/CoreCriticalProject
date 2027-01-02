@@ -140,13 +140,14 @@ void check_model_sky_eye() {
     const auto turn = yaw_rows(60.f, {0, 0, 0});
     const auto world_to_camera = mw34::tiled::compose_affine(
         turn, std::array<float, 12>{1, 0, 0, -eye[0], 0, 1, 0, -eye[1], 0, 0, 1, -eye[2]});
+    vk::WorldCameraInverse inverses;
     vk::ModelInstance model;
     model.sun_world = yaw_rows(30.f, {500.f, 0.f, 200.f});
     model.camera = mw34::tiled::compose_affine(world_to_camera, model.sun_world);
     for (bool recorded_world_to_camera : {false, true}) {
         model.world_to_camera = world_to_camera;
         model.has_world_to_camera = recorded_world_to_camera;
-        const auto view = vk::model_camera_world(model);
+        const auto view = vk::model_camera_world(model, inverses);
         require(view.has_value(), "GPU model draw gave no camera-to-world view");
         const std::array<float, 3> view_eye{(*view)[3], (*view)[7], (*view)[11]};
         for (unsigned axis = 0; axis < 3; ++axis)
@@ -162,21 +163,47 @@ void check_model_sky_eye() {
     // altered orientation, for example) is ignored in favour of the draw's own rows.
     model.world_to_camera = yaw_rows(10.f, {5.f, 5.f, 5.f});
     model.has_world_to_camera = true;
-    const auto mismatched = vk::model_camera_world(model);
+    const auto mismatched = vk::model_camera_world(model, inverses);
     require(mismatched.has_value() && std::abs((*mismatched)[3] - eye[0]) < 1e-3f &&
                 std::abs((*mismatched)[11] - eye[2]) < 1e-3f,
             "A mismatched recorded camera replaced the draw's own view");
     // A TL view built from the model keeps its projection, with the GPU model's
     // -0.5 pixel-centre offset taken back out.
     model.projection = {1.f, 400.f, 400.f, 479.5f, 359.5f, 1200.f};
-    const auto tl_view = vk::model_tl_view(model);
+    const auto tl_view = vk::model_tl_view(model, inverses);
     require(tl_view.has_value() && tl_view->projection[3] == 480.f &&
                 tl_view->projection[4] == 360.f && tl_view->projection[1] == 400.f &&
                 tl_view->projection[5] == 1200.f,
             "GPU model draw's TL view kept the model pixel-centre offset");
+    // A kept inverse belongs to its own camera: one that comes in between, or that has no
+    // inverse, changes nothing about the answer for the next.
+    const auto other_camera = yaw_rows(10.f, {5.f, 5.f, 5.f});
+    for (const auto &camera : {world_to_camera, other_camera, world_to_camera})
+        require(inverses.of(camera) == mw34::tiled::inverse_affine(camera),
+                "A model draw was given the inverse of another camera");
+    int refusals = 0;
+    for (int request = 0; request < 2; ++request) {
+        try {
+            (void)inverses.of({});
+        } catch (const std::invalid_argument &) {
+            ++refusals;
+        }
+    }
+    require(refusals == 2 && inverses.of(other_camera) == mw34::tiled::inverse_affine(other_camera),
+            "A camera without an inverse was answered, or spoiled the next one");
+    // render_scene works the sun out once and gives each draw its own normal rows.
+    for (bool hemisphere : {false, true}) {
+        mw34::sun::Settings settings;
+        settings.hemisphere = hemisphere;
+        auto shared_sun = mw34::sun::uniform({}, settings);
+        shared_sun.normal = world_to_camera;
+        const auto own_sun = mw34::sun::uniform(world_to_camera, settings);
+        require(std::memcmp(&shared_sun, &own_sun, sizeof own_sun) == 0,
+                "The sun of a scene depends on the draw it was worked out for");
+    }
     model.camera = {};
     model.has_world_to_camera = false;
-    require(!vk::model_camera_world(model).has_value(),
+    require(!vk::model_camera_world(model, inverses).has_value(),
             "A degenerate model transform produced a haze eye");
 }
 

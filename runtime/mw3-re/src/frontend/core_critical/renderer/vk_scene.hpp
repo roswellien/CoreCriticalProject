@@ -328,6 +328,29 @@ struct ModelInstance {
   // GPU model motion. Null when MW34_TEMPORAL_INPUTS is off.
   std::shared_ptr<const mw34::temporal::ModelObjectKey> temporal_identity{};
 };
+// The inverse of the last world camera asked for. Nearly all models of a scene are drawn with
+// the same camera, so one is enough.
+class WorldCameraInverse {
+public:
+  // Throws for a camera that has no inverse, each time it is asked for.
+  const mw34::tiled::Mat34 &of(const mw34::tiled::Mat34 &world_to_camera) {
+    // Bytes, not values: -0 and +0 are equal but can give a different inverse. A missed
+    // match only costs working the inverse out again.
+    const bool is_same_camera =
+        valid_ && std::memcmp(&camera_, &world_to_camera, sizeof camera_) == 0;
+    if (!is_same_camera) {
+      valid_ = false;
+      inverse_ = mw34::tiled::inverse_affine(world_to_camera);
+      camera_ = world_to_camera;
+      valid_ = true;
+    }
+    return inverse_;
+  }
+
+private:
+  mw34::tiled::Mat34 camera_{}, inverse_{};
+  bool valid_ = false;
+};
 // The view a GPU model draw was recorded with, as the camera-to-world rows a
 // TL draw carries in Tl::camera_world. Haze and sky shading take the eye
 // position from that matrix's translation. ModelInstance::camera is
@@ -335,11 +358,13 @@ struct ModelInstance {
 // the camera, so reading it as the eye pointed the haze and sun glow of a
 // whole frame in a direction that changed with which draw came first.
 // Returns nothing for a degenerate transform, which then gives no eye.
-inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstance &model) {
+// `inverses` is kept by the caller for the models of one scene.
+inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstance &model,
+                                                               WorldCameraInverse &inverses) {
   try {
     if (model.has_world_to_camera &&
         mw34::tiled::matches_model_camera(model.world_to_camera, model.sun_world, model.camera))
-      return mw34::tiled::inverse_affine(model.world_to_camera);
+      return inverses.of(model.world_to_camera);
     // Camera to world = model to world after camera to model.
     return mw34::tiled::compose_affine(model.sun_world, mw34::tiled::inverse_affine(model.camera));
   } catch (const std::exception &) {
@@ -349,8 +374,9 @@ inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstan
 // The same view as a TL draw would carry it. GPU model projections keep a
 // -0.5 pixel-centre offset that TL coordinates already include, so the TL
 // camera reconstruction needs the exact centre back (as prepared_draw.hpp does).
-inline std::optional<mw34::sun::Tl> model_tl_view(const ModelInstance &model) {
-  const auto camera_world = model_camera_world(model);
+inline std::optional<mw34::sun::Tl> model_tl_view(const ModelInstance &model,
+                                                  WorldCameraInverse &inverses) {
+  const auto camera_world = model_camera_world(model, inverses);
   if (!camera_world)
     return std::nullopt;
   mw34::sun::Tl view;
@@ -3423,6 +3449,8 @@ private:
           std::max(effect_light_peak, std::uint64_t(fx.params[0]));
       fixture_light_peak =
           std::max(fixture_light_peak, std::uint64_t(fx.params[2]));
+      // The sun is the same for every draw; each draw adds its own matrices below.
+      const mw34::sun::Uniform scene_sun = mw34::sun::uniform({}, environment);
       for (size_t at = 0; at < s.draws.size(); ++at)
         if (!s.hud && sun_lit(s.draws[at])) {
           const auto &draw = s.draws[at];
@@ -3442,7 +3470,8 @@ private:
               }
               sunChecked[geometry.key] = geometry.hash;
             }
-            u = mw34::sun::uniform(instance.sun_normal, environment);
+            u = scene_sun;
+            u.normal = instance.sun_normal;
             u.projection = {instance.projection[1], instance.projection[2],
                             instance.projection[3], instance.projection[4]};
             u.extra[0] = instance.projection[0];
@@ -3453,7 +3482,8 @@ private:
                                                  : environment.ground_normal_strength;
           } else {
             const auto &light = *draw.sun_tl;
-            u = mw34::sun::uniform(light.camera_world, environment);
+            u = scene_sun;
+            u.normal = light.camera_world;
             u.projection = {light.projection[1], light.projection[2],
                             light.projection[3], light.projection[4]};
             const float tl_normal_strength = uses_mech_normals(draw)
@@ -5327,6 +5357,7 @@ private:
     // Views of the model draws asked about, kept so the chosen one is not
     // computed twice.
     std::map<std::size_t, std::optional<mw34::sun::Tl>> model_views;
+    WorldCameraInverse inverses;
     const auto choice = Anchor::choose_view(
         s.draws.size(),
         [&](std::size_t at) {
@@ -5335,7 +5366,7 @@ private:
                                   d.model && d.model->world);
         },
         [&](std::size_t at) {
-          const auto &view = model_views[at] = model_tl_view(*s.draws[at].model);
+          const auto &view = model_views[at] = model_tl_view(*s.draws[at].model, inverses);
           return view.has_value();
         });
     const Anchor::Batch batch = choice.batch;
@@ -5483,6 +5514,7 @@ private:
     // receiver in submission order (the same view), else the next one after it.
     std::vector<std::shared_ptr<const mw34::sun::Tl>> view(s.draws.size());
     if (sun.sky_shading) {
+      WorldCameraInverse inverses;
       std::shared_ptr<const mw34::sun::Tl> current;
       for (const auto &o : s.order)
         if (!o.clear) {
@@ -5490,7 +5522,7 @@ private:
           if (d.sun_tl)
             current = d.sun_tl;
           else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            const auto model_view = model_tl_view(*d.model);
+            const auto model_view = model_tl_view(*d.model, inverses);
             if (model_view && (!current || current->camera_world != model_view->camera_world ||
                                current->projection != model_view->projection))
               current = std::make_shared<mw34::sun::Tl>(*model_view);
@@ -5521,7 +5553,7 @@ private:
           break;
         }
         if (d.model && (d.model->world || d.model->sun_eligible)) {
-          if (const auto eye = model_camera_world(*d.model)) {
+          if (const auto eye = model_camera_world(*d.model, inverses)) {
             use_eye_of(d, *eye);
             break;
           }

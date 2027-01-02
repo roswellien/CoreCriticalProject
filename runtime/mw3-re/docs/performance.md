@@ -70,10 +70,10 @@ In the SDL layer only; every step checked by nine shots pixel for pixel
 view, the main menu, the lab; seeded, `--frame-ms 33`) and by mw3sdltests
 (the screen guard and the shot tests).
 
-1. **An empty overlay skipped** (`SdlScreen2D::layer_empty`: four pixels a
-   step against the key): no conversion, upload or draw when nothing was
+1. **An empty overlay skipped** (`SdlScreen2D::layer_empty`: a whole
+   row at a time against the key): no conversion, upload or draw when nothing was
    drawn. Test `sdl_layer_empty_sees_any_drawn_pixel` (row padding not
-   counted; the tail loop's break caught).
+   counted; equal pixels in a row do not cancel out).
 2. **The drawn box only**: not kept. Made and checked pixel for pixel (the
    quad a texel past the box, the upload two, for the linear filter), it
    saved nothing: in every overlay left after 1 the HUD reaches all four

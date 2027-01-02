@@ -3765,11 +3765,13 @@ public:
       const bool bolt = count > 0 && vertices[0].tu >= mw34::world_rain::kBoltU && vertices[0].tu < mw34::world_rain::kBoltU + 2.0f;
       if (lighting_.enabled && count <= 5 && !bolt) {
         VisualFloatScope float_scope;
-        const auto sun = mw34::sun::uniform({}, display_lighting());
+        // Rain is not shaded by the sun's direction, so that is not worked out for every drop.
+        const auto lighting = display_lighting();
+        const auto ambient = mw34::sun::ambient_light(lighting);
         mw34::world_rain::RainLight light;
         for (int c = 0; c < 3; ++c) {
-          light.sun_color[c] = sun.color[c] * sun.direction[3];  // direction.w is the strength
-          light.ambient[c] = sun.ambient[c];
+          light.sun_color[c] = lighting.color[c] * lighting.strength;
+          light.ambient[c] = ambient[c];
         }
         for (int i = 0; i < count; ++i) {
           lit[i] = vertices[i];
