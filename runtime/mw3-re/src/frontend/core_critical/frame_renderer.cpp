@@ -322,6 +322,7 @@ void configure_upscaler(RendererBridgeConfig &config, const sdlfe::CoreCriticalA
     config.fsr_sharpness = *assets.upscale_sharpness;
   if (assets.fsr3_only)
     config.fsr_generation = 3;
+  config.fsr_may_fall_back = true;
 }
 
 vk::Renderer::Quality parse_quality(const sdlfe::CoreCriticalQuality &quality) {
@@ -3318,6 +3319,8 @@ public:
     }
     if (!gameplay_frame_ || producer_failed_)
       return;
+    // Without the render thread, AMD's code runs here on the game's own thread.
+    VisualFloatScope float_scope;
     // Spectator frames may skip camera_draw_flares entirely.
     if (bridge_config_.lens_flare)
       draw_pending_lens_flares();
@@ -5139,6 +5142,7 @@ private:
   }
 
   void initialize_renderer() {
+    VisualFloatScope float_scope; // trying FSR runs AMD's code on this thread
     forget_hud();
     const bool replacing_renderer = bool(renderer_);
     if (renderer_) {
@@ -5152,6 +5156,8 @@ private:
     display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (display_mode_ != sdlfe::DisplayMode::automatic)
       MW3_LOG(I, "Core lighting: capture display override hdr=%d\n", display_hdr_ ? 1 : 0);
+    if (upscaler_must_go())
+      use_settings_without_upscaler();
     try {
       create_renderer(replacing_renderer);
     } catch (const mw34::fsr::Unavailable &error) {
@@ -5159,16 +5165,23 @@ private:
       // development switch has nothing to fall back to and stays strict.
       if (!without_upscaler_)
         throw;
-      MW3_LOG(W,
-              "FSR cannot run on this computer: %s. Using the chosen anti-aliasing at full "
-              "resolution instead.\n",
-              error.what());
-      quality_ = without_upscaler_->quality;
-      bridge_config_ = without_upscaler_->bridge_config;
-      without_upscaler_.reset();
-      camera_history_scope_.reset(); // only the upscaler needed it
+      MW3_LOG(W, "FSR cannot run on this computer: %s\n", error.what());
+      use_settings_without_upscaler();
       create_renderer(replacing_renderer);
     }
+  }
+
+  // FSR failed in the last mission, so the saved anti-aliasing takes over.
+  bool upscaler_must_go() const {
+    return without_upscaler_ && renderer_ && renderer_->upscaler_failed();
+  }
+
+  void use_settings_without_upscaler() {
+    MW3_LOG(W, "Using the chosen anti-aliasing at full resolution instead of FSR\n");
+    quality_ = without_upscaler_->quality;
+    bridge_config_ = without_upscaler_->bridge_config;
+    without_upscaler_.reset();
+    camera_history_scope_.reset(); // only the upscaler needed it
   }
 
   void create_renderer(bool replacing_renderer) {
@@ -6113,7 +6126,7 @@ private:
   cc_mw3_re::platform::NativeWindowHandle native_window_;
   HWND hwnd_;
   const bool native_wsi_;
-  // Changes only when FSR turns out not to run here (initialize_renderer).
+  // Changes only when FSR gives way to ordinary anti-aliasing (use_settings_without_upscaler).
   vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
   // Ours (#997): the campaign table's rain for the loaded mission (0 none),
@@ -6739,11 +6752,12 @@ bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sha
   return preload_impl(renderer).texture_receipt_for_test(handle, sharp);
 }
 UpscalerTestState upscaler_state(VulkanFrameRenderer &renderer) {
-  const auto &backend = preload_impl(renderer).backend_for_test();
+  auto &backend = preload_impl(renderer).backend_for_test();
   const auto &config = backend.bridge_config_for_test();
   const auto quality = backend.quality_for_test();
   return {config.fsr, config.temporal_inputs, quality.fxaa, quality.samples_x,
-          config.world_scale_percent, backend.fsr_version_for_test()};
+          config.world_scale_percent, backend.fsr_version_for_test(), backend.upscaler_failed(),
+          backend.reduced_world_active_for_test(), backend.fsr_totals_for_test()[0]};
 }
 bool scene_overlap(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().scene_overlap();

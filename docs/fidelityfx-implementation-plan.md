@@ -50,7 +50,7 @@ the same inputs (P2-P3) and are out of scope here.
 | --- | --- | --- |
 | P0 | SDK pin and device/context feasibility | Done for context creation ([#869](https://github.com/roswellien/CoreCriticalProject/issues/869)): every offered FSR provider creates a context on the renderer's own Vulkan 1.1 device on the RX 9070 and the integrated GPU, with no added feature. Results, the coverage table and baselines are in [the P0 results](fidelityfx-feasibility-mw3re.md). Dispatch requirements are still unknown until P4. |
 | P1 | World at its own internal resolution, HUD at output resolution | Done in development builds behind `--cc-world-scale 50..100` ([#896](https://github.com/roswellien/CoreCriticalProject/issues/896), [#925](https://github.com/roswellien/CoreCriticalProject/issues/925)): in a mission the world, including the zoom window, is drawn at internal resolution and promoted once per frame in `Renderer::end_gameplay_world`, before the HUD; 100% is byte-identical to before. The unused coverage replay path was removed in [#983](https://github.com/roswellien/CoreCriticalProject/issues/983). See [world resolution](fidelityfx-world-resolution.md#one-promotion-per-frame-p1b-december-7-2026). |
-| P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
+| P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default and in benchmarks; package builds record it only while FSR is on. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
 | P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and CPU-drawn or blended cockpit parts stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
 | P4 | FSR dispatch before the HUD | First development version behind `MW34_FSR=1`: FSR 4.1.2, or 3.1.6 where FSR 4 is not offered, upscales or anti-aliases the live world picture. See [P4 first dispatch](#p4-first-dispatch). |
@@ -420,12 +420,16 @@ builds and benchmark runs ignore it, and a build without the SDK refuses to star
   or without FSR. FSR's own sharpening is 0.5 when the world is enlarged and off at 100%;
   `MW34_FSR_SHARPNESS` (0 to 1) overrides both.
 - **Not done.** A check that fails when GPU-drawn geometry loses its filtering, CPU-drawn object
-  motion, a live check of cockpit motion, FSR 4 in combat, sky motion, sun flares, the zoom
-  window's own jitter, live play on the integrated GPU, and any speed measurement.
+  motion, a live check of cockpit motion, sky motion, sun flares, live play on the integrated
+  GPU, and finding out why FSR makes frames slower than FXAA on the RX 9070.
+- **Zoom window.** FSR is told one jitter for the whole picture, so with FSR on the zoom window
+  uses the main view's.
 
 ### P5 player settings
 
-The launcher's Graphics tab passes the player's choice as ordinary game options:
+The player's choice reaches the game as ordinary options. The launcher's Graphics tab, which
+passes them, is a separate PR
+([#1456](https://github.com/roswellien/CoreCriticalProject/pull/1456)).
 
 | Option | Values |
 | --- | --- |
@@ -436,14 +440,18 @@ The launcher's Graphics tab passes the player's choice as ordinary game options:
 
 - **Fallback.** The game tries FSR while it starts: device features, AMD's files and one context,
   which builds AMD's shaders. If any of that fails, it logs the reason and starts with the
-  player's `--cc-aa` choice at full resolution. `MW34_FSR=1` stays strict and refuses to start.
+  player's `--cc-aa` choice at full resolution. If FSR fails later, for example for lack of
+  video memory, that mission goes on at full resolution without anti-aliasing, and the next one
+  uses `--cc-aa`. `MW34_FSR=1` stays strict and stops the game in both cases.
 - **Files.** A packaged game reads the two DLLs from `resources/fidelityfx/` and checks their
   SHA-256 before loading them. It does not check the signature, because that needs the network
   to ask about revoked certificates.
 - **Capability.** The runtime declares `fsr-upscaling` v1 only when the game was built with the
   SDK and the DLLs are staged. The launcher disables its settings without it.
 - **Camera history** is recorded in packaged builds only while FSR is on.
-- **Not done.** The player is not told on screen about a fallback; only the log says it.
+- **Not done.** The player is not told on screen about a fallback; only the log says it. Photo
+  mode, Mech Lab and 3D menus have no camera history, so they are drawn at full resolution
+  without any anti-aliasing while FSR is on.
 
 ## Ordered implementation PRs
 

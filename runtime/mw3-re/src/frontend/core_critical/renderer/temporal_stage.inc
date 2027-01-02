@@ -91,10 +91,6 @@ VkDeviceSize temporal_object_stride_{0};
 
 // temporal_motion.comp writes five images. Vulkan only guarantees four per stage.
 static constexpr std::uint32_t kMotionStorageImages = 5;
-static std::uint32_t storage_image_limit(const VkPhysicalDeviceProperties &properties) {
-  const std::uint32_t limit_for_test = storage_image_limit_for_test.load();
-  return limit_for_test ? limit_for_test : properties.limits.maxPerStageDescriptorStorageImages;
-}
 VkDescriptorSetLayout temporal_motion_set_layout_{};
 VkPipelineLayout temporal_motion_layout_{};
 VkPipeline temporal_motion_pipeline_{};
@@ -240,6 +236,16 @@ void check_temporal_jitter_scene_mix(const Scene &s, bool readback_out) noexcept
   }
 }
 
+std::uint32_t jitter_phase_this_frame(unsigned role, std::uint32_t count) const noexcept {
+  // FSR rebuilds the main view and the zoom window in one pass and is told one jitter, the main
+  // view's.
+  const bool follows_main_view = bridge_config.fsr && role == 1;
+  const auto &state = temporal_jitter_[follows_main_view ? 0 : role];
+  if (state.latched_this_frame)
+    return state.applied_phase;
+  return state.phase_count == count ? state.phase_index % count : 0;
+}
+
 std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
   if (!bridge_config.temporal_jitter || role >= 2)
     return {0.f, 0.f};
@@ -253,7 +259,7 @@ std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
       state.phase_index = 0;
       state.phase_count = count;
     }
-    state.applied_phase = state.phase_index % count;
+    state.applied_phase = jitter_phase_this_frame(role, count);
     state.applied_phase_count = count;
     state.applied_offset = mw34::temporal::halton_jitter(state.applied_phase, count);
     state.latched_this_frame = true;
@@ -290,7 +296,7 @@ std::array<mw34::temporal::AppliedJitter, 2> current_applied_temporal_jitter() n
       const auto output = output_world_extent();
       const std::uint32_t count =
           mw34::temporal::jitter_phase_count(internal.width, output.width);
-      const std::uint32_t phase = temporal_jitter_[role].phase_index % count;
+      const std::uint32_t phase = jitter_phase_this_frame(role, count);
       out[role] = {mw34::temporal::halton_jitter(phase, count), phase, count};
     }
   }
@@ -398,7 +404,11 @@ void init_temporal() {
     VkPhysicalDeviceProperties temporal_props{};
     f.vkGetPhysicalDeviceProperties(gpu, &temporal_props);
     temporal_object_validity_max_range_ = temporal_props.limits.maxStorageBufferRange;
-    if (storage_image_limit(temporal_props) < kMotionStorageImages)
+    const std::uint32_t limit_for_test = storage_image_limit_for_test.load();
+    const std::uint32_t storage_image_limit =
+        limit_for_test ? limit_for_test
+                       : temporal_props.limits.maxPerStageDescriptorStorageImages;
+    if (storage_image_limit < kMotionStorageImages)
       throw std::runtime_error("Temporal inputs require at least 5 compute storage images");
     if (use_native_geometry) {
       if (temporal_props.limits.maxPerStageDescriptorStorageBuffers < 3)

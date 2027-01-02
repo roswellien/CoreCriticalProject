@@ -47,7 +47,7 @@ std::filesystem::path dll_folder() {
 // network, and FSR has to work without one.
 void verify_dll(const std::filesystem::path &path, std::string_view expected_sha256) {
     if (platform::integrity::sha256_file(path) != expected_sha256)
-        throw std::runtime_error("FSR: " + path.filename().string() +
+        throw std::runtime_error("FSR: " + path_text(path.filename()) +
                                  " is not the version this game was built for");
 }
 
@@ -66,7 +66,7 @@ void check(ffxReturnCode_t result, const char *operation) {
 }
 
 void log_sdk_message(uint32_t type, const wchar_t *message) {
-    const std::string text = message ? std::filesystem::path(message).string() : "(no text)";
+    const std::string text = message ? path_text(message) : "(no text)";
     // The SDK repeats its advice every frame. Once per message is enough to act on.
     static std::mutex mutex;
     static std::set<std::string> reported;
@@ -133,7 +133,7 @@ struct Upscaler::Implementation {
                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!module) {
             const DWORD error = GetLastError();
-            throw std::runtime_error("FSR: cannot load " + path.filename().string() +
+            throw std::runtime_error("FSR: cannot load " + path_text(path.filename()) +
                                      " error=" + std::to_string(error));
         }
         return module;
@@ -243,7 +243,10 @@ bool Upscaler::prepare(VkExtent2D render_size, VkExtent2D output_size) {
     // Depth is near / view depth, so 1 is the near plane and 0 is infinitely far. The world is
     // drawn straight into display (sRGB-coded) values with no exposure, hence no HDR flags.
     upscale.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
-                    FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
+                    FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+#ifndef MW3_PACKAGE_BUILD
+    upscale.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING; // advice for us, not for players' logs
+#endif
     // FSR 4 refuses to run without an exposure. The game has none to give, so the SDK measures it.
     if (self.is_fsr4())
         upscale.flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;

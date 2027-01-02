@@ -113,6 +113,8 @@ struct UpscalerTestState {
   bool fsr{}, temporal_inputs{}, fxaa{};
   unsigned samples_x{}, world_scale_percent{};
   std::string fsr_version; // empty until FSR was created
+  bool failed{}, reduced_world_active{};
+  std::uint64_t upscaled_frames{};
 };
 UpscalerTestState upscaler_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting

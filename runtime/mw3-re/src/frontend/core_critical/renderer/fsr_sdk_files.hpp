@@ -17,6 +17,13 @@
 
 namespace mw34::fsr {
 
+// path.string() throws for a folder name outside the system's code page, which would hide the
+// real reason in these messages.
+inline std::string path_text(const std::filesystem::path &path) {
+    const auto text = path.u8string(); // its type differs between C++17 and C++20
+    return {text.begin(), text.end()};
+}
+
 class SdkFileGuard {
   public:
     explicit SdkFileGuard(const std::filesystem::path &path) {
@@ -24,7 +31,7 @@ class SdkFileGuard {
                               FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) {
             const DWORD error = GetLastError();
-            throw std::runtime_error("Cannot lock FSR SDK file: " + path.string() +
+            throw std::runtime_error("Cannot lock FSR SDK file: " + path_text(path) +
                                      " error=" + std::to_string(error));
         }
     }
@@ -67,10 +74,10 @@ inline void verify_sdk_signature(const std::filesystem::path &dll_path) {
     const LONG close_status =
         WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &trust);
     if (status != ERROR_SUCCESS)
-        throw std::runtime_error("SDK signature verification failed: " + dll_path.string() +
+        throw std::runtime_error("SDK signature verification failed: " + path_text(dll_path) +
                                  " status=" + fsr_hex_status(status));
     if (close_status != ERROR_SUCCESS)
-        throw std::runtime_error("SDK signature state close failed: " + dll_path.string() +
+        throw std::runtime_error("SDK signature state close failed: " + path_text(dll_path) +
                                  " status=" + fsr_hex_status(close_status));
 }
 
@@ -78,7 +85,7 @@ inline std::filesystem::path verify_loaded_sdk_module(HMODULE module,
                                                       const std::filesystem::path &expected_path) {
     if (!module)
         throw std::runtime_error("FSR SDK module mismatch: loaded=<not loaded> expected=" +
-                                 expected_path.string());
+                                 path_text(expected_path));
     std::vector<wchar_t> filename(32768);
     const DWORD length =
         GetModuleFileNameW(module, filename.data(), static_cast<DWORD>(filename.size()));
@@ -86,14 +93,14 @@ inline std::filesystem::path verify_loaded_sdk_module(HMODULE module,
         const DWORD error = GetLastError();
         throw std::runtime_error(
             "Cannot locate FSR SDK module: loaded=<path unavailable> expected=" +
-            expected_path.string() + " error=" + std::to_string(error));
+            path_text(expected_path) + " error=" + std::to_string(error));
     }
     const std::filesystem::path loaded_path(std::wstring(filename.data(), length));
     std::error_code error;
     const bool same_file = std::filesystem::equivalent(loaded_path, expected_path, error);
     if (error || !same_file)
-        throw std::runtime_error("FSR SDK module mismatch: loaded=" + loaded_path.string() +
-                                 " expected=" + expected_path.string());
+        throw std::runtime_error("FSR SDK module mismatch: loaded=" + path_text(loaded_path) +
+                                 " expected=" + path_text(expected_path));
     return loaded_path;
 }
 
@@ -119,7 +126,7 @@ inline void reject_stray_sdk_dlls() {
         // executable before consulting the selected SDK folder.
         if (name.starts_with(L"amd_fidelityfx_") && name.ends_with(L".dll"))
             throw std::runtime_error("Unchecked SDK DLL beside executable: " +
-                                     entry.path().string());
+                                     path_text(entry.path()));
     }
 }
 

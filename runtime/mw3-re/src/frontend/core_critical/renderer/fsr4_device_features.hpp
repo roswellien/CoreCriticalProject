@@ -1,5 +1,5 @@
 #pragma once
-// What the FSR 4 shaders need from the Vulkan device (development only, #869).
+// What the FSR 4 shaders need from the Vulkan device (#869).
 // The SDK offers FSR 4 by looking at the GPU, not at what the application switched on, so without
 // this the shaders would run on features the device was never asked for.
 #include <algorithm>

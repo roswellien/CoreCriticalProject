@@ -295,8 +295,95 @@ void check_upscaler_options(SDL_Window *window, sdlfe::RendererBackend backend) 
   std::fprintf(stderr, "fsr-upscale: player options and the start without FSR passed\n");
 }
 
+// One small mission frame through the whole adapter. Returns whether its world was drawn reduced.
+bool draw_fsr_mission_frame(cc_mw3_re::VulkanFrameRenderer &renderer, bool photo, bool zoom) {
+  if (!photo) {
+    renderer.begin_drawn_frame(42, 1);
+    renderer.capture_drawn_camera(camera_history_fixture(0));
+    if (zoom)
+      renderer.capture_drawn_camera(camera_history_fixture(1));
+  }
+  renderer.begin_gameplay_world();
+  renderer.clear(true, 0, 0, 0);
+  quad(renderer, 4, 300, .5f, 0xffe08040);
+  renderer.end_scene();
+  const bool reduced = cc_mw3_re::testing::upscaler_state(renderer).reduced_world_active;
+  renderer.end_gameplay_world();
+  if (!photo)
+    renderer.end_drawn_frame();
+  return reduced;
+}
+
+// FSR can run out of memory long after the start. The mission must go on, and the next one must
+// get the player's anti-aliasing.
+void check_fsr_failure_during_a_mission(SDL_Window *window, sdlfe::RendererBackend backend) {
+  using mw34::vkscene::FsrFailureForTest;
+  using mw34::vkscene::fsr_failure_for_test;
+  struct Restore {
+    ~Restore() { fsr_failure_for_test = FsrFailureForTest::none; }
+  } restore;
+  sdlfe::CoreCriticalQuality quality;
+  quality.antialiasing = "ssaa2";
+  sdlfe::CoreCriticalAssets assets;
+  assets.upscaler = "fsr";
+  assets.fsr3_only = true;
+  for (const auto failure : {FsrFailureForTest::context, FsrFailureForTest::dispatch}) {
+    fsr_failure_for_test = FsrFailureForTest::none;
+    const auto renderer = make_check_renderer(window, backend, quality, assets);
+    renderer->set_viewport(0, 0, kFsrCheckWidth, kFsrCheckHeight);
+    if (failure == FsrFailureForTest::dispatch) {
+      require(draw_fsr_mission_frame(*renderer, false, false), "FSR's world was not reduced");
+      require(!draw_fsr_mission_frame(*renderer, true, false),
+              "a photo, which FSR cannot draw, was reduced");
+      require(draw_fsr_mission_frame(*renderer, false, false), "FSR did not return after a photo");
+      require(cc_mw3_re::testing::upscaler_state(*renderer).upscaled_frames == 2,
+              "the mission frames did not go through FSR");
+    }
+    fsr_failure_for_test = failure;
+    (void)draw_fsr_mission_frame(*renderer, false, false);
+    const auto failed = cc_mw3_re::testing::upscaler_state(*renderer);
+    require(failed.failed, "the failed upscale was not noticed");
+    for (int frame = 0; frame < 3; ++frame)
+      require(!draw_fsr_mission_frame(*renderer, false, false),
+              "the world stayed reduced although FSR had failed");
+    require(cc_mw3_re::testing::upscaler_state(*renderer).upscaled_frames ==
+                failed.upscaled_frames,
+            "FSR was tried again after it had failed");
+    renderer->reset_scene_resources();
+    (void)draw_fsr_mission_frame(*renderer, false, false);
+    const auto next = cc_mw3_re::testing::upscaler_state(*renderer);
+    require(!next.fsr && !next.failed && next.samples_x == 2 && next.world_scale_percent == 100,
+            "the next mission did not use the chosen anti-aliasing");
+  }
+  std::fprintf(stderr, "fsr-upscale: failures during a mission and photo mode passed\n");
+}
+
+// FSR knows one jitter for the whole picture, so a zoom window opened later must use the main
+// view's and not start a sequence of its own.
+void check_fsr_zoom_jitter(SDL_Window *window, sdlfe::RendererBackend backend) {
+  sdlfe::CoreCriticalAssets assets;
+  assets.upscaler = "fsr";
+  assets.fsr3_only = true;
+  const auto renderer = make_check_renderer(window, backend, {}, assets);
+  renderer->set_viewport(0, 0, kFsrCheckWidth, kFsrCheckHeight);
+  for (int frame = 0; frame < 3; ++frame)
+    (void)draw_fsr_mission_frame(*renderer, false, false);
+  for (int frame = 0; frame < 3; ++frame) {
+    (void)draw_fsr_mission_frame(*renderer, false, true);
+    std::array<std::optional<std::array<float, 2>>, 2> jitter;
+    for (const auto &[view, pair] : renderer->camera_history_state().pairs())
+      if (view.role < 2 && pair.current)
+        jitter[view.role] = pair.current->jitter;
+    require(jitter[0] && jitter[1], "the zoom check lost a view");
+    require(*jitter[0] != std::array<float, 2>{}, "the main view was not jittered");
+    require(*jitter[0] == *jitter[1], "the zoom window's jitter differs from the main view's");
+  }
+}
+
 void check_fsr_upscale(SDL_Window *window, sdlfe::RendererBackend backend) {
   check_upscaler_options(window, backend);
+  check_fsr_failure_during_a_mission(window, backend);
+  check_fsr_zoom_jitter(window, backend);
   check_fsr_scene_overlap();
   const std::string older = check_fsr_generation(3);
   require(older.starts_with("3.1."), "asking for FSR 3 ran another version");

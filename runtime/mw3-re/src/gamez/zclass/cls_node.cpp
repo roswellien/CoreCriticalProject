@@ -130,7 +130,7 @@ void fixture_transform_changed(Node* node) {
   if (auto* proof = fixture_mutable(node)) ++proof->transform_revision;
 }
 void mark_world_static_scenery(Node* world) {
-  // P2a owns this development-only enable state. Avoid both metadata writes
+  // The camera history owns this enable state; it is on while FSR runs. Avoid both metadata writes
   // and traversal storage when the optional temporal producer is disabled.
   if (!interp::camera_history_enabled()) return;
   if (!world || world->cls() != 2 || !world->data) return;

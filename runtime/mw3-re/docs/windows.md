@@ -130,7 +130,8 @@ dimension: `native` 100% (anti-aliasing only), `quality` 67%, `balanced` 59% or
 `performance` 50%. `--cc-upscale-sharpness` is `auto` or 0 to 100 percent, and
 `--cc-fsr-version 3` keeps to FSR 3.1 where FSR 4 would run. The HUD and menus
 keep full resolution. FSR replaces `--cc-aa`, which is used only if FSR cannot
-run on the graphics card; the game log says so then. Benchmarks refuse FSR. The
+run on the graphics card; the game log says so then. Photo mode, Mech Lab and 3D
+menus have no anti-aliasing while FSR is on. Benchmarks refuse FSR. The
 game must be built with `MW3_FIDELITYFX_SDK_DIR`. The default is `off`. The
 launcher's Upscaling setting passes these to runtimes that declare the
 `fsr-upscaling` capability.

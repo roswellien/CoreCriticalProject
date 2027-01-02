@@ -426,7 +426,7 @@ class Render3D {
   virtual void restore_producer_view(const ProducerViewRestoreToken&) noexcept {}
   virtual void abandon_producer_work() noexcept {}
   virtual void reset_producer_work() noexcept {}
-  // Development-only (temporal inputs): the draws that follow come from a separate pass, such as the
+  // For the temporal inputs, which FSR needs: the draws that follow come from a separate pass, such as the
   // player's cockpit, that uses the main world view's camera but carries no producer view.
   virtual void set_main_camera_pass(bool) {}
   virtual void begin_gameplay_world() {}

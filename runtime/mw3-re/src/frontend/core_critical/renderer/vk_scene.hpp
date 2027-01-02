@@ -158,6 +158,10 @@ inline std::atomic<VkResult> native_alpha_scene_pipeline_failure_for_test{VK_SUC
 inline std::atomic<bool> graphics_queue_without_compute_for_test{};
 // Stands in for the device's storage image limit; 0 uses the real one.
 inline std::atomic<std::uint32_t> storage_image_limit_for_test{};
+// Checks only: makes the live FSR path fail while its full-size context is made, or while AMD
+// records the upscale.
+enum class FsrFailureForTest { none, context, dispatch };
+inline std::atomic<FsrFailureForTest> fsr_failure_for_test{};
 struct NativeAlphaRetirement {
     std::function<void()> free;
     std::shared_ptr<NativeAlphaRetirement> next;
@@ -578,7 +582,7 @@ public:
           "MW34_TEMPORAL_JITTER requires MW34_TEMPORAL_INPUTS");
     if (bridge_config.fsr) {
       if (!mw34::fsr::available())
-        throw std::runtime_error(
+        throw mw34::fsr::Unavailable(
             "FSR needs a build configured with MW3_FIDELITYFX_SDK_DIR");
       if (!bridge_config.temporal_inputs || !bridge_config.temporal_jitter)
         throw std::runtime_error("FSR requires temporal inputs and jitter");
@@ -639,6 +643,9 @@ public:
   std::array<std::uint64_t, 3> fsr_totals_for_test() const {
     return {fsr_dispatches_, fsr_resets_, fsr_skipped_frames_};
   }
+  // True once FSR failed after the start. The owner builds its next renderer without FSR. Safe
+  // to read while another thread renders.
+  bool upscaler_failed() const noexcept { return fsr_failed_.load(); }
   Quality quality_for_test() const { return quality_settings; }
   const cc_mw3_re::RendererBridgeConfig &bridge_config_for_test() const { return bridge_config; }
   std::string fsr_version_for_test() const { return fsr_ ? fsr_->version() : std::string{}; }
@@ -1934,6 +1941,7 @@ public:
   }
   enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world(bool temporal_active = false) {
+    temporal_active = temporal_active && !fsr_failed_; // no jitter without FSR to undo it
     world_start_target_allocs_ = target_allocation_count_;
     gameplay_world_open_ = true;
     gameplay_world_drawn_ = false;
@@ -1953,7 +1961,10 @@ public:
       reset_temporal_object_registry();
       reset_temporal_frame_diagnostics();
     }
-    if (world_scale_percent() < 100)
+    // FSR cannot rebuild a world without a drawn camera, such as photo mode's, or after it
+    // failed. Such a world is drawn at full size instead of being stretched.
+    const bool fsr_is_missing = bridge_config.fsr && !temporal_active;
+    if (world_scale_percent() < 100 && !fsr_is_missing)
       reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
       return;
@@ -5035,6 +5046,7 @@ private:
   VkPhysicalDeviceFeatures enabled_device_features_{};
   std::uint32_t instance_api_version_{};
   mw34::fsr::Fsr4DeviceFeatures fsr4_features_;
+  std::atomic<bool> fsr_failed_{false};
   bool fsr4_enabled_{}; // the device was created with everything FSR 4 needs
   std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
@@ -7741,8 +7753,12 @@ private:
       // enable this shader capability on the logical device.
       VkPhysicalDeviceFeatures supported{};
       f.vkGetPhysicalDeviceFeatures(gpu, &supported);
-      if (!supported.shaderStorageImageExtendedFormats)
-        throw std::runtime_error("Temporal inputs require extended storage image formats");
+      if (!supported.shaderStorageImageExtendedFormats) {
+        const char *reason = "Temporal inputs require extended storage image formats";
+        if (bridge_config.fsr)
+          throw mw34::fsr::Unavailable(reason);
+        throw std::runtime_error(reason);
+      }
       enabled.shaderStorageImageExtendedFormats = VK_TRUE;
     }
     if (bridge_config.fsr) {
@@ -7865,6 +7881,17 @@ private:
               return !std::strcmp(entry.extensionName, derivatives);
             }))
           throw mw34::fsr::Unavailable(std::string("FSR requires ") + derivatives);
+        // A driver can list the extension with only the other, quad mode.
+        const auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            get(instance, "vkGetPhysicalDeviceFeatures2"));
+        VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR offered{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &offered;
+        if (get_features)
+          get_features(gpu, &query);
+        if (!offered.computeDerivativeGroupLinear)
+          throw mw34::fsr::Unavailable("FSR requires linear compute shader derivatives");
         deviceExtensions.push_back(derivatives);
         fsr_derivative_features_.computeDerivativeGroupLinear = VK_TRUE;
         fsr_derivative_features_.pNext = const_cast<void *>(dci.pNext);
@@ -7875,11 +7902,7 @@ private:
         constexpr auto fsr4_version = mw34::fsr::Fsr4DeviceFeatures::kVulkanVersion;
         fsr4_enabled_ =
             instance_api_version_ >= fsr4_version && gpu_properties.apiVersion >= fsr4_version &&
-            mw34::fsr::Fsr4DeviceFeatures::supported(
-                gpu,
-                reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
-                    get(instance, "vkGetPhysicalDeviceFeatures2")),
-                props);
+            mw34::fsr::Fsr4DeviceFeatures::supported(gpu, get_features, props);
         if (fsr4_enabled_) {
           const auto &names = mw34::fsr::Fsr4DeviceFeatures::kExtensions;
           deviceExtensions.insert(deviceExtensions.end(), names.begin(), names.end());
@@ -7930,6 +7953,10 @@ private:
       vk_trace_.on_calibrated_extension_rejected();
       create_device_result = f.vkCreateDevice(gpu, &dci, nullptr, &device);
     }
+    // Without FSR the device is asked for less, so it is worth another try.
+    if (create_device_result != VK_SUCCESS && bridge_config.fsr)
+      throw mw34::fsr::Unavailable("the graphics driver refused the features FSR needs (" +
+                                   std::to_string(int(create_device_result)) + ")");
     check(create_device_result, "create device");
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     if (device_fault_features_.deviceFault)

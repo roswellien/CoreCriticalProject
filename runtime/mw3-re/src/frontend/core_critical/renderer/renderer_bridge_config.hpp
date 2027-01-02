@@ -116,6 +116,8 @@ struct RendererBridgeConfig {
   std::optional<float> fsr_sharpness;
   // 3 or 4 forces that FSR generation; unset takes FSR 4 where the GPU supports it.
   std::optional<int> fsr_generation;
+  // The player's FSR gives way to ordinary anti-aliasing when it fails. MW34_FSR=1 does not.
+  bool fsr_may_fall_back{false};
   std::vector<std::uint64_t> temporal_dump_frames;
   std::string temporal_dump_dir;
 

@@ -125,14 +125,12 @@ void require_working_fsr() {
   // creates FSR instead.
   if (!bridge_config.fsr || fsr_ || !device)
     return;
-  VkPhysicalDeviceProperties properties{};
-  f.vkGetPhysicalDeviceProperties(gpu, &properties);
-  if (storage_image_limit(properties) < kMotionStorageImages)
-    throw mw34::fsr::Unavailable("FSR requires 5 compute storage images");
   try {
+    init_temporal(); // checks the image formats and limits FSR's inputs need
     auto upscaler = create_fsr();
     // Creating a context builds AMD's shaders, which is where an unsuitable driver fails.
-    // Any size will do; the first world frame replaces this context with one of its own size.
+    // The first world frame replaces this context with one of its own size. Running out of
+    // video memory there is caught by give_up_on_fsr().
     upscaler->prepare({640, 360}, {1280, 720});
     fsr_ = std::move(upscaler);
   } catch (const std::exception &error) {
@@ -140,8 +138,23 @@ void require_working_fsr() {
   }
 }
 
+// Call only while handling an FSR failure, before anything of it was submitted. The ordinary
+// enlarged picture then finishes this frame. Later ones are drawn at full size, and the next
+// mission's renderer is built without FSR.
+void give_up_on_fsr(const std::exception &error) {
+  if (!bridge_config.fsr_may_fall_back)
+    throw;
+  MW3_LOG(E,
+          "FSR stopped working: %s. This mission goes on at full resolution without "
+          "anti-aliasing\n",
+          error.what());
+  fsr_failed_ = true;
+}
+
 // The caller has waited for all submitted work.
 void ensure_fsr(mw34::fsr::Frame &frame) {
+  if (fsr_failure_for_test == FsrFailureForTest::context)
+    throw std::runtime_error("context failure asked for by a check");
   if (!fsr_)
     fsr_ = create_fsr();
   ensure_fsr_targets(frame);
@@ -172,13 +185,20 @@ template <typename Record> void submit_fsr_commands(const char *what, Record &&r
 // Returns false when this frame cannot be upscaled; the ordinary promotion is then its picture.
 bool prepare_fsr_inputs(const mw34::temporal::DrawnFrame::Packet &packet) {
   fsr_frame_.reset();
+  if (fsr_failed_)
+    return false;
   if (!resolve_motion_before_hud(packet)) {
     ++fsr_skipped_frames_;
     return false;
   }
   if (!fsr_ready_for(*fsr_frame_)) {
     settle();
-    ensure_fsr(*fsr_frame_);
+    try {
+      ensure_fsr(*fsr_frame_);
+    } catch (const std::exception &error) {
+      give_up_on_fsr(error);
+      return false;
+    }
   }
   take_scene_slot();
   submit_fsr_commands("FSR colour copy", [this] {
@@ -223,7 +243,7 @@ void upscale_world_with_fsr(std::uint64_t drawn_frame) {
   // many. Two upscales in flight is what any renderer with two frames in flight gives it.
   wait_scene_serial(fsr_upscale_serials_[0]);
   fsr_upscale_serials_ = {fsr_upscale_serials_[1], scene_serial_};
-  submit_fsr_commands("FSR upscale", [this, &frame] {
+  const auto record_upscale = [this, &frame] {
     barrier(fsr_output_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
             VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -235,7 +255,13 @@ void upscale_world_with_fsr(std::uint64_t drawn_frame) {
     frame.motion = temporal_fsr_motion_.image;
     frame.reactive = temporal_fsr_reactive_.image;
     frame.output = fsr_output_.image;
-    fsr_->record(frame);
+    try {
+      if (fsr_failure_for_test == FsrFailureForTest::dispatch)
+        throw std::runtime_error("dispatch failure asked for by a check");
+      fsr_->record(frame);
+    } catch (const std::exception &error) {
+      throw mw34::fsr::Unavailable(error.what());
+    }
     barrier(fsr_output_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -257,7 +283,14 @@ void upscale_world_with_fsr(std::uint64_t drawn_frame) {
                                       : VkAccessFlags(0)),
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT);
-  });
+  };
+  try {
+    submit_fsr_commands("FSR upscale", record_upscale);
+  } catch (const mw34::fsr::Unavailable &error) {
+    // Nothing was submitted, so the output still holds the ordinary enlarged picture.
+    give_up_on_fsr(error);
+    return;
+  }
   fsr_last_time_ = now;
   fsr_last_frame_ = drawn_frame;
   ++fsr_dispatches_;
