@@ -357,12 +357,7 @@ public partial class ServersPanel : UserControl
         Remember(id, answer);
         // It may have moved since its address was found.
         if (answer == null) _addresses.Remove(id);
-        _selectedState = (answer, problem) switch
-        {
-            (_, { Length: > 0 }) => problem,
-            (null, _) => NotReachable,
-            _ => ""
-        };
+        _selectedState = problem;
         ShowRows();
         ShowSelected();
     }
@@ -451,7 +446,7 @@ public partial class ServersPanel : UserControl
     private async void BtnRemove_Click(object sender, RoutedEventArgs e)
     {
         if (Selected is not { IsAddedByPlayer: true } server) return;
-        TrySave(() => _saved!.Remove(server.Id));
+        if (!TrySave(() => _saved!.Remove(server.Id))) return;
         _answers.Remove(server.Id);
         _selectedId = null;
         ShowRows();

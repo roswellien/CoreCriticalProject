@@ -225,6 +225,7 @@ internal static class ServerBrowserChecks
         private readonly UdpClient _socket = new(new IPEndPoint(IPAddress.Loopback, 0));
         public IPEndPoint Address => (IPEndPoint)_socket.Client.LocalEndPoint!;
         public int Questions { get; private set; }
+        public volatile bool IsSilent;
 
         public FakeServer(byte[] answer) => _ = Task.Run(async () =>
         {
@@ -235,6 +236,7 @@ internal static class ServerBrowserChecks
                     var question = await _socket.ReceiveAsync();
                     if (question.Buffer.Length < 128 || !question.Buffer.AsSpan().StartsWith("MW3R?"u8)) continue;
                     Questions++;
+                    if (IsSilent) continue;
                     await _socket.SendAsync(answer, question.RemoteEndPoint);
                 }
             }
@@ -344,6 +346,17 @@ internal static class ServerBrowserChecks
             WaitFor(() => Names().Contains("Friends only") && State().StartsWith("Ping "), () => "The server wasn't added: " + Names() + State());
             Check(Find<Button>("BtnRemove").IsVisible, "An added server cannot be removed");
             Save("added.png");
+
+            // It is switched off, and comes back while it is still selected.
+            var refresh = typeof(ServersPanel).GetMethod("RefreshAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            added.IsSilent = true;
+            Click("BtnRefresh");
+            WaitFor(() => State().StartsWith("Not reachable"), () => "A server that is off: " + State());
+            WaitFor(() => Find<Button>("BtnRefresh").IsEnabled, () => "Refreshing didn't end");
+            added.IsSilent = false;
+            refresh.Invoke(panel, null); // As the timer does.
+            WaitFor(() => State().StartsWith("Ping ") && Find<Button>("BtnJoin").IsEnabled,
+                () => "A server that is back: " + State());
 
             Find<TextBox>("TxtSearch").Text = "nobody";
             Check(list.Items.Count == 0 && Find<TextBlock>("TxtEmpty").Text.Length > 0, "The search doesn't work");
