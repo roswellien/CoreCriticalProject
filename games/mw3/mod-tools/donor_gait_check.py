@@ -12,8 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
-from donor_gaits import (AXIS, F, HOVER_TOLERANCE, MAX_START_SHIFT, MOVING, controller_frames, decode_motion,
-                         foot_path_errors, initialize, leg_geometry, native_validation_times,
+from donor_gaits import (AXIS, F, HOVER_TOLERANCE, MOVING, controller_frames, decode_motion,
+                         initialize, leg_geometry, native_validation_times,
                          pose, quat_matrix, require, sample, solve_leg)
 
 
@@ -242,17 +242,6 @@ def nearby_lift(places, lowest_soles, index):
     return max(0., float(lowest_soles[nearby].max()))
 
 
-def start_shift_allowance(shift, key_count, first_place, last_place):
-    """How much of keep_loop_start()'s move of one left-foot key shows between two places.
-
-    The moved key is where the game starts the loop, at place 0. The foot moves evenly from key
-    to key, so the move fades out over one key on each side, and one of the game's 60 more.
-    """
-    reach = 1/key_count+1/60
-    near_start = first_place <= reach or last_place >= 1-reach
-    return shift*key_count*(last_place-first_place) if near_start else 0.
-
-
 def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait, stride_share=1.):
     """Judge one fitted movement on both models. `scale` is the size of the stride; a stride
     shortened by `stride_share` leaves the sideways movement at the mech's full size."""
@@ -269,15 +258,8 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
     # Include each key of the actual native 60-frame playback and midpoints.
     times = native_validation_times(target,refs['target_legs'])
     places = np.asarray(times, float)/float(duration)
-    tracks, _ = decode_motion(document, gait)
-    donor_tracks, _ = decode_motion(donor_document, gait)
-    key_count, start_shift = len(tracks["hip"][0]), 0.
-    if gait in MOVING:
-        start = int(np.argmin(donor_tracks["lfoot"][0][:, 2]))
-        errors = foot_path_errors(tracks, donor_tracks, refs, scale/stride_share, stride_share)
-        start_shift = min(MAX_START_SHIFT, abs(float(errors["l"][start, 2])))
     failures, lod_reports = [], []
-    close_up_low = lowest_soles = None
+    close_up_low = lowest_soles = highest_soles = None
     for lod, scene in enumerate(scenes):
         rig = project["rig"]
         names = [b["name"] for b in rig["bones"]]
@@ -363,8 +345,9 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         stock_low = np.asarray(stock_low)
         stock_support = stock_low.min(axis=1)
         if close_up_low is None:
-            close_up_low = lowest_soles = low
-        lowest_soles = np.minimum(lowest_soles, low)
+            close_up_low = lowest_soles = highest_soles = low
+        # The far-away model may have another foot, so one model can dig in while the other floats.
+        lowest_soles, highest_soles = np.minimum(lowest_soles, low), np.maximum(highest_soles, low)
         for i in range(len(times)):
             frame_number = 60*times[i]/float(duration)
             for side in range(2):
@@ -412,9 +395,6 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 fitted_slip = abs(hip_t+ankle_change[column])
                                 stock_slip = abs(hip_d+stock_change[column])
                                 allowed = size*stock_slip+refs["epsilon"]
-                                if prefix == "l" and direction == "along":
-                                    allowed += start_shift_allowance(start_shift, key_count,
-                                                                     places[i-1], places[i])
                                 row = dict(frame=60*time/float(duration), side=prefix, direction=direction,
                                            slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
                                            previous_frame=60*times[i-1]/float(duration),
@@ -433,14 +413,15 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
     # A foot may hang a little above the ground while the MW3 mech's stands, if the other foot
     # carries the mech. That isn't refused, but people should know about it.
     mw3_stands = stock_low <= HOVER_TOLERANCE*project["target_height"]
-    hanging = np.maximum(0., np.where(mw3_stands, lowest_soles, 0.).max(axis=0))
+    hanging = np.maximum(0., np.where(mw3_stands, highest_soles, 0.).max(axis=0))
     return dict(accepted=not failures, hanging_feet=dict(zip("lr", hanging.tolist())), hip_drop=drop,
                 scale=scale, cadence_factor=target['mult']/stock['mult'],
                 ground_speed=speed, maximum_ground_velocity=velocity_peak,
                 loop_seconds=float(duration)/target['mult'],
                 stock_loop_seconds=float(stock['duration'])/stock['mult'],
                 stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures,
-                soles=dict(first=target["first"], places=places, stock=stock_low, fitted=lowest_soles))
+                soles=dict(first=target["first"], places=places, stock=stock_low, fitted=lowest_soles,
+                           highest=highest_soles))
 
 
 def write_strip_poses(output, project, document, refs, scenes, drop, gait):

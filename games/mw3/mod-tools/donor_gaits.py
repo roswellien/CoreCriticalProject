@@ -495,6 +495,11 @@ def _key_shares(time, duration, first, key_count):
     return shares
 
 
+def furthest_foot_move(places):
+    """The longest way that any key of a foot is moved over the ground."""
+    return max((float(np.linalg.norm(moves, axis=1).max()) for moves in (places or {}).values()), default=0.)
+
+
 def foot_places_without_slides(native, tracks, slides, earlier):
     """Move the keys of planted feet a hair, so that no foot slides further than the MW3 mech's.
 
@@ -525,10 +530,6 @@ def foot_places_without_slides(native, tracks, slides, earlier):
                         # The checks measure forwards along +Z and sideways along -X.
                         direction = over_ground[2] if row["direction"] == "along" else -over_ground[0]
                         weight[key] += sign*share*direction[[0, 2]]
-            if side == "l":
-                # The loop starts at this key. The checks allow a slide there when the start moves,
-                # so a foot may not earn that allowance by being moved here.
-                weight[native["first"], 1] = 0.
             weight = weight.ravel()
             if weight @ weight < 1e-12:
                 continue
@@ -560,7 +561,7 @@ def raised_feet_that_float(soles, heights, height):
     for side, name in enumerate("lr"):
         raised = np.interp(soles["places"], ((np.arange(key_count)-soles["first"]) % key_count)/key_count,
                            heights[name], period=1.)
-        off_ground = np.asarray(soles["fitted"])[:, side]
+        off_ground = np.asarray(soles["highest"])[:, side]
         mw3_stands = np.asarray(soles["stock"])[:, side] <= HOVER_TOLERANCE*height
         floats = (raised > 0) & mw3_stands & (off_ground > RAISED_FOOT_LIMIT*height)
         floating.extend(dict(check="raised_foot_floats", side=side, frame=60*float(soles["places"][i]),
@@ -621,7 +622,7 @@ def check_follows_donor(tracks, donor_tracks, refs, scale, stride_share, hip_dro
     require(without_toes <= tracks.keys() <= donor_tracks.keys(),
             "The movement moves other parts than on the MW3 mech.", gait)
     if adjustment.foot_places:
-        furthest = max(float(np.abs(places).max()) for places in adjustment.foot_places.values())
+        furthest = furthest_foot_move(adjustment.foot_places)
         require(furthest <= FOOT_PLACE_LIMIT*refs["height"],
                 "The feet would have to move too far to stop sliding.", gait, distance_moved=furthest)
     donor_hips, hips = donor_tracks["hip"][0], tracks["hip"][0]
@@ -642,9 +643,6 @@ def check_follows_donor(tracks, donor_tracks, refs, scale, stride_share, hip_dro
     if gait in MOVING:
         require(int(np.argmin(tracks["lfoot"][0][:, 2])) == start,
                 "The movement would start at another moment than on the MW3 mech.", gait)
-        # The slide check allows more where keep_loop_start() moved this key, and can't tell why.
-        require(not adjustment.foot_places or adjustment.foot_places["l"][start, 1] == 0,
-                "The key that starts the loop may not be moved to stop a slide.", gait, frame=start)
     for side, errors in foot_path_errors(tracks, donor_tracks, refs, scale, stride_share,
                                          adjustment).items():
         allowed = np.full(errors.shape, refs["epsilon"])
@@ -1000,10 +998,8 @@ def _lower_body_until_legs_reach(motion, refs, gait, chicken, hip_height, failur
                 visual.pop("soles", None)
                 moved = {side: dict(raised=max(0., float(heights.max())), lowered=max(0., -float(heights.min())))
                          for side, heights in (adjustment.foot_heights or {}).items()}
-                largest_move = max((float(np.abs(places).max()) for places in (adjustment.foot_places or {}).values()),
-                                   default=0.)
                 return (document, dict(report, **attempt, foot_height_changes=moved,
-                                       foot_place_change=largest_move, visual=visual)), None
+                                       foot_place_change=furthest_foot_move(adjustment.foot_places), visual=visual)), None
             error = GaitError(gait, "Visual gait check failed.", failures=visual["failures"])
             refused = document, visual
         except GaitError as refusal:
