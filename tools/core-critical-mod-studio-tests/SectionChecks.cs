@@ -19,20 +19,20 @@ internal static class SectionChecks
         var window = new MainWindow();
         try
         {
-            foreach (var item in new[]
-                { window.MapRailItem, window.CampaignRailItem, window.ContentRailItem })
+            foreach (var item in new[] { window.MapRailItem, window.ContentRailItem })
             {
                 RequireCannotSelect(item);
                 Require(window.MechRailItem.IsChecked == true && item.IsChecked == false,
                     $"{item.Name} replaced the mech section.");
             }
-            foreach (var item in new[]
-                { window.NewMapMenuItem, window.NewCampaignMenuItem, window.NewContentMenuItem })
+            foreach (var item in new[] { window.NewMapMenuItem, window.NewContentMenuItem })
             {
                 Require(!item.IsEnabled && ((string)item.Header).Contains("coming soon"),
                     $"{item.Name} can be used, or does not say that it is coming soon.");
             }
-            Require(window.NewMechMenuItem.IsEnabled, "A new mech project cannot be created.");
+            Require(window.NewMechMenuItem.IsEnabled && window.NewCampaignMenuItem.IsEnabled
+                && window.CampaignRailItem.IsEnabled,
+                "A new mech or campaign project cannot be created.");
             RequireFitsMinimumWidth(window);
         }
         finally { window.Close(); }
@@ -175,7 +175,6 @@ internal static class SectionChecks
         {
             ["a map project"] = Create("section-map", "project.json",
                 """{"format":"MW3_MAP_PACK_V1"}"""),
-            ["a campaign project"] = Create("section-campaign", "campaign.json", "{}"),
             ["a content project"] = Create("section-content", "studio.json",
                 """{"type":"content"}"""),
             ["a damaged project"] = Create("section-damaged", "project.json", "{"),

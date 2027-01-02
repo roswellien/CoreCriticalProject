@@ -192,7 +192,7 @@ public sealed class BridgeClient
         return message;
     }
 
-    private async Task<JsonObject> SendPackAsync(IReadOnlyList<string> arguments,
+    internal async Task<JsonObject> SendPackAsync(IReadOnlyList<string> arguments,
         TimeSpan timeout, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
@@ -216,7 +216,7 @@ public sealed class BridgeClient
         return result;
     }
 
-    private static string ResponsePath(JsonObject result, string field)
+    internal static string ResponsePath(JsonObject result, string field)
     {
         if (result[field] is not JsonValue value || !value.TryGetValue<string>(out var path)
             || string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))

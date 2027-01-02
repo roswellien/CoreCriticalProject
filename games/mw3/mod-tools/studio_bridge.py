@@ -15,6 +15,10 @@ Commands:
   field/object context instead of convert()'s wrapper text.
 - `build-pack`: build a complete source with native admission and return its archive.
 - `check-pack`: check an archive against the runtime and stock installation.
+- `campaign-maps`: list the installed map packs and their missions.
+- `campaign-validate`: list every problem in a campaign project.
+- `campaign-build`: compile a campaign project into a checked pack.
+- `campaign-check`: check a campaign pack together with the map packs it needs.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -41,6 +45,8 @@ SITE_PACKAGES_DIR = REPO_ROOT / "site-packages"
 
 MECH_AREA_MODULE = "studio_bridge_mech"
 MECH_AREA_PATH = MOD_TOOLS_DIR / f"{MECH_AREA_MODULE}.py"
+CAMPAIGN_AREA_MODULE = "studio_bridge_campaign"
+CAMPAIGN_AREA_PATH = MOD_TOOLS_DIR / f"{CAMPAIGN_AREA_MODULE}.py"
 
 
 def _configure_import_paths() -> None:
@@ -204,6 +210,38 @@ def build_parser() -> _BridgeParser:
     check_pack_parser.add_argument("--pack", type=Path, required=True)
     check_pack_parser.add_argument("--runtime", type=Path, required=True)
     check_pack_parser.add_argument("--install", type=Path, required=True)
+
+    campaign_maps_parser = subparsers.add_parser(
+        "campaign-maps", help="list installed map packs for campaign authoring"
+    )
+    campaign_maps_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_maps_parser.add_argument("--install", type=Path, required=True)
+    campaign_maps_parser.add_argument("--pack-library", type=Path, required=True)
+
+    campaign_validate_parser = subparsers.add_parser(
+        "campaign-validate", help="validate a campaign project against installed map packs"
+    )
+    campaign_validate_parser.add_argument("--project", type=Path, required=True)
+    campaign_validate_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_validate_parser.add_argument("--install", type=Path, required=True)
+    campaign_validate_parser.add_argument("--pack-library", type=Path, required=True)
+
+    campaign_build_parser = subparsers.add_parser(
+        "campaign-build", help="compile and check a campaign pack from a campaign project"
+    )
+    campaign_build_parser.add_argument("--project", type=Path, required=True)
+    campaign_build_parser.add_argument("--output", type=Path, required=True)
+    campaign_build_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_build_parser.add_argument("--install", type=Path, required=True)
+    campaign_build_parser.add_argument("--pack-library", type=Path, required=True)
+
+    campaign_check_parser = subparsers.add_parser(
+        "campaign-check", help="check a campaign pack against the runtime and map dependencies"
+    )
+    campaign_check_parser.add_argument("--pack", type=Path, required=True)
+    campaign_check_parser.add_argument("--runtime", type=Path, required=True)
+    campaign_check_parser.add_argument("--install", type=Path, required=True)
+    campaign_check_parser.add_argument("--pack-library", type=Path, required=True)
     return parser
 
 
@@ -235,6 +273,24 @@ def main(arguments: list[str] | None = None) -> int:
         elif args.command == "check-pack":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
             payload = mech.check_pack(args.pack, args.runtime, args.install)
+        elif args.command == "campaign-maps":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.list_maps(args.runtime, args.install, args.pack_library)
+        elif args.command == "campaign-validate":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.validate(
+                args.project, args.runtime, args.install, args.pack_library
+            )
+        elif args.command == "campaign-build":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.build(
+                args.project, args.output, args.runtime, args.install, args.pack_library
+            )
+        elif args.command == "campaign-check":
+            campaign_area = _load_area_module(CAMPAIGN_AREA_MODULE, CAMPAIGN_AREA_PATH)
+            payload = campaign_area.check(
+                args.pack, args.runtime, args.install, args.pack_library
+            )
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")
     except _BridgeArgumentError as error:
