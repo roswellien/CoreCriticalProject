@@ -56,8 +56,9 @@ void print_usage(std::ostream& out, const char* program_name) {
       << "  --time-limit MINUTES 5, 10, 20, 30 or unlimited (default: 10)\n"
       << "  --no-respawn         A destroyed mech stays a wreck\n"
       << "  --manual-start       No start timer: only the command load starts a round\n"
-      << "If stdin is a pipe, it takes the commands load, unload, maps (shows the rotation) and\n"
-      << "map ID (the next one), and its end stops the server.\n";
+      << "If stdin is a pipe, it takes the commands load, unload, maps (shows the rotation),\n"
+      << "map ID (the next one), players (lists them) and kick PILOT, and its end stops the\n"
+      << "server.\n";
 #endif
 }
 

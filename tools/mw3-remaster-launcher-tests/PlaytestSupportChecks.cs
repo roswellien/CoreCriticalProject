@@ -376,13 +376,16 @@ static class PlaytestSupportChecks
                 "[12.0] I mw3: network: player Bob says \"mail me at bob@example.com\"\n" +
                 "[13.0] I mw3: network: player Bob left\n" +
                 "[14.0] I mw3: network: hosting on port 7777 as player 1 (Alice Smith), the host 1\n" +
-                "[15.0] I mw3: network: joining 203.0.113.7 failed\n");
+                "[15.0] I mw3: network: joining 203.0.113.7 failed\n" +
+                "mw3: starting again as process 5: \"C:\\x\\mw3.exe\" --net-lan 203.0.113.7:27930 --open-mp\n" +
+                "mw3: starting again as process 6: mw3.exe --net-lan \"203.0.113.7:27930\" --join=203.0.113.7\n");
             Check(!multiplayer.Contains("Bob", StringComparison.Ordinal) &&
                 !multiplayer.Contains("Alice", StringComparison.Ordinal) &&
                 !multiplayer.Contains("example.com", StringComparison.Ordinal) &&
                 !multiplayer.Contains("203.0.113.7", StringComparison.Ordinal) &&
                 multiplayer.Contains("mw3: network: player <player> says <chat removed>", StringComparison.Ordinal) &&
                 multiplayer.Contains("mw3: network: player <player> left", StringComparison.Ordinal) &&
+                multiplayer.Contains("--net-lan <address> --open-mp", StringComparison.Ordinal) &&
                 multiplayer.Contains("on port 7777 as player 3 (<player>), the host 1", StringComparison.Ordinal),
                 "Multiplayer chat, names or addresses survived redaction: " + multiplayer);
             // The game stamps each mw3.log line with its time and level; the summary is the text.

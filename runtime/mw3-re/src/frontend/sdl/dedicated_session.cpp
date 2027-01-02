@@ -504,6 +504,18 @@ void DedicatedSession::free_expired_places(uint32_t now_ms) {
   }
 }
 
+bool DedicatedSession::free_held_place(uint32_t pilot_id) {
+  if (!is_round_running()) return false;
+  for (Place& place : places_) {
+    if (!place.is_held() || place.pilot_id != pilot_id) continue;
+    place.has_left = true;
+    place.return_key = {};
+    add_place_change(znet::DedicatedPlaceEvent::kPilotLeft, place);
+    return true;
+  }
+  return false;
+}
+
 void DedicatedSession::end_round(uint64_t generation) {
   if (generation != running_round_.generation) return;
   running_round_ = znet::DedicatedRoundLoad{};

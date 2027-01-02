@@ -292,6 +292,12 @@ bool data_is_12() {
 // As a new process: the last test's game forgotten (mech3/new_game.h).
 void reset_process_state() {
   crt::rand_fixed_seed() = 1u;  // the clock seeds the game's rand: a fixed seed makes the runs repeat
+  // A test that starts a network game must end it (mech3::net_end) while its world still stands.
+  // Most tests also call this last, so the one that forgot fails here; one that does not call it
+  // fails the next test that does. Its game is ended so that later tests do not fail too (#1227).
+  const bool network_game_left_running = mech3::program_net_running();
+  EXPECT(!network_game_left_running);
+  if (network_game_left_running) end_leaked_network_game();
   mech3::forget_closed_game();
 }
 
@@ -1516,7 +1522,7 @@ TEST(mods_screen_edit_opens_the_editor_and_saves_into_the_mod_headless) {
         // The run inside the entry, as the program sets it for --entry ed~ed --entry-edit c1 1.
         mech3::EntryRun& run = mech3::entry_run();
         run = mech3::EntryRun{};
-        run.screen = mech3::EntryRun::kEdit, run.id = "ed~ed", run.mod = "ed", run.campaign = "ed", run.world = "c1", run.number = 1;
+        run.screen = mech3::EntryRun::kEdit, run.id = "ed~ed", run.mod = "ed", run.campaign_mod = "ed", run.campaign = "ed", run.world = "c1", run.number = 1;
         run.leave = [&] { ++left; };
         stage = 2;
       } else if (stage == 2 && now == &st.core) {
@@ -1878,7 +1884,7 @@ TEST(mods_screen_enter_campaign_and_back_headless) {
         // The run inside the entry, as the program sets it for --entry lost~lost --entry-play.
         mech3::EntryRun& run = mech3::entry_run();
         run = mech3::EntryRun{};
-        run.screen = mech3::EntryRun::kPlay, run.id = "lost~lost", run.mod = "lost", run.campaign = "lost";
+        run.screen = mech3::EntryRun::kPlay, run.id = "lost~lost", run.mod = "lost", run.campaign_mod = "lost", run.campaign = "lost";
         run.leave = [&] { ++left; };
         stage = 2;
       } else if (stage == 2) {
@@ -1974,7 +1980,7 @@ struct EntryPilotsRun {
   int games_listed = -1, campaigns_after_reload = -1, first_op = -1, first_mission = -1;
   bool mod_game = false;
 };
-EntryPilotsRun entry_pilots_run(const std::string& wd, bool own_campaign) {
+EntryPilotsRun entry_pilots_run(const std::string& wd, bool own_campaign, const std::string& id) {
   namespace fs = std::filesystem;
   EntryPilotsRun out;
   FakeWindow window;
@@ -1999,7 +2005,6 @@ EntryPilotsRun entry_pilots_run(const std::string& wd, bool own_campaign) {
     }
     return t;
   };
-  const std::string id = own_campaign ? "mw3" : "lost~lost";
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -2031,8 +2036,8 @@ EntryPilotsRun entry_pilots_run(const std::string& wd, bool own_campaign) {
     mech3::set_configs_folder(mech3::entry_configs_folder(id));
     mech3::EntryRun& run = mech3::entry_run();
     run = mech3::EntryRun{};
-    run.screen = mech3::EntryRun::kPlay, run.id = id;
-    if (!own_campaign) run.mod = "lost", run.campaign = "lost";
+    run.screen = mech3::EntryRun::kPlay;
+    if (e) mech3::entry_run_plays(run, *e);
     int left = 0;
     run.leave = [&] { ++left; };
     const std::string before = snapshot();
@@ -2124,14 +2129,18 @@ TEST(entry_pilot_screen_lists_and_brings_the_main_menus_pilots_headless) {
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
   zutl::mount(MW3_GAME_DIR);
-  for (const bool own : {true, false}) {
-    const std::string wd = temp_dir(own ? "entry_pilots_own_write" : "entry_pilots_other_write");
+  // The game's own campaign, a mod's campaign and a copy of it (#1365: the copy played the game's own).
+  for (const std::string id : {"mw3", "lost~lost", "mine"}) {
+    const bool own = id == "mw3";
+    const std::string wd = temp_dir(own ? "entry_pilots_own_write" : id == "mine" ? "entry_pilots_copy_write" : "entry_pilots_other_write");
     zutl::mounts() = zutl::Mounts{};
     zutl::mount(MW3_GAME_DIR);
     zutl::set_write_dir(wd);
     fs::create_directories(wd + "/mods/lost");
     std::ofstream(wd + "/mods/lost/mod.txt") << "name=Lost\ncampaign=lost.txt\n";
     std::ofstream(wd + "/mods/lost/lost.txt") << "name=Lost Frontier\nmission=c1 1\nmission=c1 2\n";
+    fs::create_directories(wd + "/mods/mine");
+    std::ofstream(wd + "/mods/mine/mod.txt") << "name=Lost, my edit\nkind=campaign\nbase=lost~lost\n";
     mech3::ModCampaign mc;
     EXPECT(mech3::campaign_load(wd + "/mods/lost", "lost", "lost.txt", &mc));
     mech3::mod_campaigns() = own ? std::vector<mech3::ModCampaign>{} : std::vector<mech3::ModCampaign>{mc};
@@ -2140,9 +2149,9 @@ TEST(entry_pilot_screen_lists_and_brings_the_main_menus_pilots_headless) {
     reset_process_state();
     mech3::missions() = mech3::Missions{};
     mech3::options() = mech3::Options{};
-    const EntryPilotsRun r = entry_pilots_run(wd, own);
+    const EntryPilotsRun r = entry_pilots_run(wd, own, id);
     std::printf("  %s: open \"%s\", picked \"%s\", games %d (first: op %d mission %d, a mod's %d), reload %d; said: %s\n",
-                own ? "the game's own campaign" : "a different campaign", r.rows_at_open.c_str(), r.rows_after_pick.c_str(), r.games_listed,
+                id.c_str(), r.rows_at_open.c_str(), r.rows_after_pick.c_str(), r.games_listed,
                 r.first_op, r.first_mission, r.mod_game, r.campaigns_after_reload, r.said.c_str());
     EXPECT(r.rows_at_open == "Ace|" && r.auto_chose_nothing);
     EXPECT(r.refused_delete == "Ace is the main game's pilot. It can be deleted or renamed from the main menu." && r.refused_rename == r.refused_delete);
@@ -3119,7 +3128,7 @@ TEST(mods_campaign_mission_has_the_editor_headless) {
         // Inside the campaign's entry, as --entry lost~lost --entry-play (upgrades/mods/entry_run.h).
         mech3::EntryRun& run = mech3::entry_run();
         run = mech3::EntryRun{};
-        run.screen = mech3::EntryRun::kPlay, run.id = "lost~lost", run.mod = "lost", run.campaign = "lost";
+        run.screen = mech3::EntryRun::kPlay, run.id = "lost~lost", run.mod = "lost", run.campaign_mod = "lost", run.campaign = "lost";
         mech3::current_entry() = "lost~lost";
         mech3::save_as_ask_hook() = [](std::string*) { return true; };  // the copy's default name taken
         stage = 2;
@@ -14362,6 +14371,9 @@ TEST(reference_files_keys_are_the_readers_headless) {
   static const M kMissions[] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 1}, {2, 2}, {2, 3},
                                 {2, 4}, {2, 5}, {2, 6}, {3, 1}, {3, 2}, {3, 3}, {4, 4}, {4, 5}, {4, 6}, {5, 1}};
   RefRun run;
+  // The turrets' PITCH is looked up only with TURRET PITCH on, which is off by default (BT-67).
+  const auto options_before = zfix::options();
+  zfix::options().fixed = true, zfix::options().turret_pitch = true;
   // The menus first (their dialogs: dialog.zrd, the dlg*.zrd files): each
   // main menu screen opened, and the game options' three pages, in a fresh
   // app each, 20 frames on the screen.
@@ -14493,6 +14505,7 @@ TEST(reference_files_keys_are_the_readers_headless) {
     mech3::player_controls_instance() = nullptr;
     mech3::options() = mech3::Options{};
   }
+  zfix::options() = options_before;
   EXPECT(launched == static_cast<int>(std::size(kMissions)));
   for (const std::string& soil : zmod::soil_names()) run.names["weapons.zrd"].insert(soil);
   for (const ref::File& f : ref::files()) {
@@ -26628,6 +26641,7 @@ static void net_respawn_run(bool respawn, bool* died, bool* back, float* health,
     pump.limit = 2600;
     pump.stop = [&] { return *back || core_frames > 1500; };  // about 8 ms a frame here: 7.1 s dead is ~900
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26733,6 +26747,7 @@ TEST(net_mobile_base_stations_c1mp1_headless) {
       pump.limit = 2400;
       pump.stop = [&] { return core_frames >= 5; };
       app.run(pump);
+      mech3::net_end();  // as the quit box does (#1227)
       mech3::missions().cleanup(false);
       app.stop_game();
       app.exit_instance();
@@ -26836,6 +26851,7 @@ TEST(net_chat_panel_c1mp1_headless) {
     pump.limit = 2400;
     pump.stop = [&] { return core_frames >= 13 + 120 || down_at; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26990,6 +27006,7 @@ TEST(net_remote_pose_follows_the_states_c1mp1_headless) {
     pump.limit = 3000;
     pump.stop = [&] { return core_frames >= 5 + 241; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -27077,6 +27094,7 @@ TEST(program_hooks_set_in_a_network_game_headless) {
     pump.limit = 2400;
     pump.stop = [&] { return core_frames >= 60; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();

@@ -1,0 +1,25 @@
+# One machine with game servers. Copy this file to machine.toml and change it.
+# Relative folders are beside the file.
+
+title = "My machine"                 # the heading of the page
+address = "192.168.1.10"             # this machine's own address in the home network
+port = 27980                         # of the page (TCP)
+allowed_network = "192.168.1.0/24"   # only these computers get an answer from the page
+program = "../mw3server/mw3server"   # mw3world must be beside it
+game_dir = "../mw3server/game"       # the folder with zbd in it
+data_dir = "data"                    # where settings and the page's password are kept
+
+# Every game server takes one of these (UDP). Players need each of them opened in the
+# firewall, and forwarded on the router if they come over the internet.
+game_ports = [27930, 27940, 27941, 27942, 27943]
+
+# Other names by which your browser may call this machine, as in http://my-machine:27980/
+host_names = []
+
+# Where servers are reported that are switched to public on the page. Only for tests.
+# server_list_url = "https://corecritical.dev/api/servers"
+
+# Shown as tabs, to get to the pages of other machines.
+# [[links]]
+# name = "Other machine"
+# url = "http://192.168.1.11:27980/"

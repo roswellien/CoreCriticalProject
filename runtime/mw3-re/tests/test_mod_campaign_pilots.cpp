@@ -149,6 +149,51 @@ TEST(mod_campaign_pilots_and_games) {
   mech3::set_pilot_hooks(nullptr);
 }
 
+// A copy of a campaign, entered as its own entry (#1365): the campaign's missions in their order to the last,
+// with pilots and saved games in the copy's folder. The campaign's own pilots are neither shown nor changed.
+TEST(mod_campaign_copy_plays_it_with_its_own_pilots) {
+  zutl::mounts().read.clear();
+  const std::string wd = tmp("mod_campaign_copy");
+  zutl::set_write_dir(wd);
+  CampaignHooks h;
+  mech3::set_pilot_hooks(&h);
+  const mech3::ModCampaign c = hard_rain();
+  const fs::path original = fs::path(wd) / "campaigns/m~hard", copy = fs::path(wd) / "campaigns/my copy";
+  std::string why;
+  EXPECT(mech3::campaign_enter(c, &why));
+  EXPECT(mech3::create_pilot("Ace") != nullptr);
+
+  // From the campaign into its copy: another entry, so Ace is not there and nobody is flying.
+  EXPECT(mech3::campaign_enter(c, &why, "my copy") && why.empty());
+  EXPECT(mech3::pilots().empty() && mech3::pilots_folder() == "campaigns\\my copy\\pilots");
+  mech3::Pilot* bea = mech3::create_pilot("Bea");
+  EXPECT(bea && fs::is_regular_file(copy / "pilots/Bea.mw3") && !fs::exists(original / "pilots/Bea.mw3"));
+  if (bea) {  // not an early return: the hooks and pilots must be cleared below
+    mech3::current_pilot() = bea;
+    EXPECT(bea->select_campaign(0));
+    for (int place = 1; place <= 4; ++place) {
+      auto* game = dynamic_cast<mech3::ModCampaignGame*>(bea->current);
+      EXPECT(game && game->mission == place && game->last() == (place == 4));
+      const int expected_number[] = {1, 2, 5, 6};
+      EXPECT(game && game->mission_number() == expected_number[place - 1]);
+      if (place < 4) EXPECT(!bea->record_mission(true));
+    }
+    EXPECT(fs::is_regular_file(copy / "pilots/games/Bea0102.mw3") && !fs::exists(original / "pilots/games/Bea0102.mw3"));
+  }
+
+  // The main menu opens the entry anew after a mission: the pilot who flew is still the one chosen.
+  EXPECT(mech3::campaign_enter(c, &why, "my copy"));
+  EXPECT(mech3::current_pilot() && std::string(mech3::current_pilot()->name) == "Bea");
+
+  // While the copy is played the campaign's own pilots may go; the copy's stay.
+  EXPECT(mech3::campaign_pilots_remove(c, [] { return true; }, &why) && !fs::exists(original));
+  EXPECT(fs::is_regular_file(copy / "pilots/Bea.mw3"));
+  mech3::campaign_leave();
+  EXPECT(mech3::entered_campaign() == nullptr && mech3::pilots_folder() == "pilots");
+  drop_all();
+  mech3::set_pilot_hooks(nullptr);
+}
+
 // The advance over the list (step 3): every next game is the next place,
 // past op 1's four missions with no roll to (2, 1); bases= where a line or
 // its op= heading sets them, else carried; the last line won ends the

@@ -5,6 +5,7 @@
 #include "gamez/zclass/object3d.h"
 #include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zeffect/zeff_anim_json.h"
+#include "gamez/zmodel/gmod_const.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "gamez/zutil/zutl_zar.h"
 #include "mech3/mech_anim.h"
@@ -622,6 +623,9 @@ std::string with_cockpit_share(const std::string &registry, const std::string &s
 } // namespace
 
 TEST(stock_shares_cockpit_borrows_only_the_stock_tree) {
+    // Loading the cockpit takes model slots, and the pool is empty until something sets it up.
+    if (zmod::models().slots.empty())
+        zmod::reset_pool();
     StockShareTest fixture;
     write_stock_cockpit_library(fixture.test.stock, "mech_orion_hud.flt");
     const auto path = fixture.test.alpha / mech3::kStockShareFile;

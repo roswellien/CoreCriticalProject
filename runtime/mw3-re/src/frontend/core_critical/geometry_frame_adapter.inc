@@ -510,6 +510,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     const auto &material = materials[range_index];
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.geometry_debug_normals = geometry_debug_;
     if (material_instance->color != material.color ||
         material_instance->sun_eligible == material.transparent) {
@@ -539,11 +540,11 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     // stays excluded from static camera-only above and may receive honest
     // object identity here when available.
     if (bridge_config_.temporal_inputs && !material.transparent && !draw.static_scenery &&
-        !geometry_debug_ && context.temporal.valid && producer_view_.present &&
-        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
-         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
+        !geometry_debug_ && context.temporal.valid && has_temporal_view() &&
+        main_camera_motion_allowed(context)) {
         mw34::temporal::ModelObjectKey key{};
         key.view_role = producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+        key.camera_space = main_camera_pass_;
         key.kind = 1u;
         key.node = reinterpret_cast<std::uintptr_t>(context.node);
         key.node_life = context.temporal.node_life;
@@ -561,8 +562,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
             draw.model = std::move(owned_instance);
         }
     }
-    // Bit 16 asks for the player's texture filtering and the smaller texture copies
-    // (Renderer::sampler). Without it distant ground is read at full size and flickers.
+    // Bit 16 asks for mip levels and anisotropic filtering, as every other world draw does.
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
                    unsigned(material.address_v) << 8 | 0x10000U;
     draw.key = {
@@ -609,9 +609,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
           diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
       } else if (geometry_debug_) {
           diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
-      } else if (!producer_view_.present ||
-                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
-                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+      } else if (!has_temporal_view() || !main_camera_motion_allowed(context)) {
           diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
       } else {
           diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);
@@ -657,6 +655,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                 if (words[p + abi::reserved_indices] != raw.count)
                     throw std::logic_error("Native alpha draw does not match its reserved indices");
                 raw.key.cull = 1;
+                raw.sampler |= 0x10000U;
                 raw.push.target[2] = 0;
                 raw.push.mode[3] = 0;
                 raw.push.mode[0] &= ~16u;
