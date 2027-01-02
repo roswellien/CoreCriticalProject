@@ -83,6 +83,28 @@ if (args.Length == 1 && args[0] == "--photo-only")
     return;
 }
 
+// Manual check (#1073): finds a server by its name in a list, and starts the game for it like
+// the SERVERS page does. Usage: --join-server LIST_URL NAME LAUNCHER_DIR DATA_ROOT [GAME_ARGUMENT...]
+if (args.Length >= 5 && args[0] == "--join-server")
+{
+    await ServerBrowserChecks.JoinAsync(new Uri(args[1]), args[2], args[3], Path.GetFullPath(args[4]), args[5..]);
+    return;
+}
+
+// With a folder, it also saves pictures of the page there.
+if (args.Length is 1 or 2 && args[0] == "--servers-only")
+{
+    await ServerBrowserChecks.Run();
+    var serversRoot = Directory.CreateTempSubdirectory("MW3Servers-");
+    try
+    {
+        GraphicsSetupUiChecks.RunWithWpfApp(app =>
+            ServerBrowserChecks.ExecuteUi(app, serversRoot.FullName, args.Length == 2 ? args[1] : null));
+    }
+    finally { serversRoot.Delete(recursive: true); }
+    return;
+}
+
 // Manual check (#1282): save pictures of the photo page on a data folder.
 // Usage: --check-photo-page DATA_ROOT OUTPUT_DIR
 if (args.Length == 3 && args[0] == "--check-photo-page")
@@ -598,6 +620,7 @@ ControllerChecks.Run();
 JoystickSelectionChecks.Run();
 SaveBackupChecks.Run();
 PhotoLibraryChecks.Run();
+await ServerBrowserChecks.Run();
 BenchmarkRunnerChecks.Run();
 ArenaSetupChecks.Run();
 NativeRuntimeLayoutChecks.Run();
