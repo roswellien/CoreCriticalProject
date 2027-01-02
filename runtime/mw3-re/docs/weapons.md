@@ -242,8 +242,10 @@ unchanged; the scaling runs after it at `launch_player`
 `salvage_weapons` (`mech3/app_mech.cpp`), and `Mech::repair`
 (`mech3/mech_repair.cpp`). Scaled rounds are rounded up (at least 1 where the
 loadout had rounds); a field base charges the stock the original rounds rounded
-up, and leftovers returned to the stock convert back rounded down, never more
-than was loaded.
+up and only for the rounds the bin gets (`reload_from_store`), and leftovers
+returned to the stock convert back rounded down, never more than was loaded.
+Only a loadout with an AMS item has its AMS rounds scaled, and `mech_configure`
+clears `Ams::rounds_scaled` because it resets those rounds.
 
 ### Sixteen weapons
 

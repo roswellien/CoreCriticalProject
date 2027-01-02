@@ -40,12 +40,26 @@ int32_t store_rounds_for(int32_t scaled_need, int32_t loaded_unscaled, int32_t l
 int32_t scaled_rounds_from_store(int32_t store_rounds, int32_t loaded_unscaled,
                                  int32_t loaded_scaled);
 
+// What a field base reload of a scaled bin takes from the campaign stock.
+struct StoreReload {
+  int32_t taken = 0;  // scaled rounds the bin gets
+  int32_t cost = 0;   // original rounds the stock is charged, never more than it holds
+};
+// A scaled bin that needs `scaled_need` scaled rounds, reloaded from a stock
+// holding `store_rounds` original ones. With enough stock the bin gets the
+// whole need; with less it gets what the stock's rounds are worth, rounded
+// down. Either way the stock is charged only for the rounds the bin gets
+// (rounded up), so a round the bin could not use stays in the stock.
+StoreReload reload_from_store(int32_t scaled_need, int32_t store_rounds, int32_t loaded_unscaled,
+                              int32_t loaded_scaled);
+
 // Scales every not-yet-scaled ammo bin of the manager, then the AMS's rounds;
 // at 1x nothing happens. Each scaled bin's loaded_unscaled / loaded_scaled is
 // set and its max follows the scaled amount. Returns the number of bins scaled.
 int32_t apply_ammo_multiplier(WeaponManager& manager, Ams* ams);
 // The same for a mech (its +0xd4 manager and +0x3f0 AMS), with one log line
-// when anything was scaled.
+// when anything was scaled. The AMS is scaled only when the mech carries one
+// (equipment[0] > 0): every mech is built with an Ams object holding 100 rounds.
 int32_t apply_ammo_multiplier(Mech& mech);
 
 }  // namespace mech3

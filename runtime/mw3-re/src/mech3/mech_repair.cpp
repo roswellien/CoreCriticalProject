@@ -67,24 +67,12 @@ bool Mech::repair(float dt) {
       if (w->bin->loaded_scaled > 0 && !found->b10) {
         // Ours (#1446): a scaled bin's need is in scaled rounds, but the
         // campaign's stock stays in the original's rounds, so the stock is
-        // charged the original rounds that need costs. store_rounds_for rounds
-        // up: the stock pays for a whole original round even when the scaled
-        // one would round down.
-        const int32_t store_cost =
-            store_rounds_for(need, w->bin->loaded_unscaled, w->bin->loaded_scaled);
-        if (found->count >= store_cost) {
-          found->count -= store_cost;  // enough stock: the bin gets the whole need
-          taken = need;
-        } else {
-          // Less than that: the stock gives everything it has, and the bin
-          // gets what those original rounds are worth in scaled ones.
-          const int32_t store_rounds = found->count;
-          found->count = 0;
-          const int32_t worth_scaled =
-              scaled_rounds_from_store(store_rounds, w->bin->loaded_unscaled,
-                                      w->bin->loaded_scaled);
-          taken = need < worth_scaled ? need : worth_scaled;
-        }
+        // charged the original rounds the reload costs (rounded up), and only
+        // for the rounds the bin really gets.
+        const StoreReload reload =
+            reload_from_store(need, found->count, w->bin->loaded_unscaled, w->bin->loaded_scaled);
+        found->count -= reload.cost;
+        taken = reload.taken;
       } else {
         taken = need;
         if (!found->b10) {

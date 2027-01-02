@@ -80,6 +80,27 @@ int32_t scaled_rounds_from_store(int32_t store_rounds, int32_t loaded_unscaled,
   return static_cast<int32_t>(product / loaded_unscaled);
 }
 
+StoreReload reload_from_store(int32_t scaled_need, int32_t store_rounds, int32_t loaded_unscaled,
+                              int32_t loaded_scaled) {
+  StoreReload reload;
+  if (scaled_need <= 0 || store_rounds <= 0) return reload;
+  const int32_t full_cost = store_rounds_for(scaled_need, loaded_unscaled, loaded_scaled);
+  if (store_rounds >= full_cost) {
+    reload.taken = scaled_need;
+    reload.cost = full_cost;
+    return reload;
+  }
+  // Not enough for the whole need: the bin gets what the stock's rounds are
+  // worth, and the stock pays for exactly those. Charging the whole stock
+  // instead would lose the rounds that rounding down left unused (at 0.5x one
+  // stock round buys no scaled round at all).
+  const int32_t worth_scaled = scaled_rounds_from_store(store_rounds, loaded_unscaled, loaded_scaled);
+  reload.taken = scaled_need < worth_scaled ? scaled_need : worth_scaled;
+  reload.cost = store_rounds_for(reload.taken, loaded_unscaled, loaded_scaled);
+  if (reload.cost > store_rounds) reload.cost = store_rounds;  // rounding cannot overdraw
+  return reload;
+}
+
 int32_t apply_ammo_multiplier(WeaponManager& manager, Ams* ams) {
   const int32_t halves = g_ammo_multiplier_halves;
   if (halves == 2) return 0;  // 1x: the original's rounds, nothing to do
@@ -122,9 +143,12 @@ int32_t apply_ammo_multiplier(WeaponManager& manager, Ams* ams) {
 int32_t apply_ammo_multiplier(Mech& mech) {
   WeaponManager* manager = static_cast<WeaponManager*>(mech.ammo);
   if (!manager) return 0;
-  const bool ams_was_scaled = mech.ams && mech.ams->rounds_scaled;
-  const int32_t bins = apply_ammo_multiplier(*manager, mech.ams);
-  const bool ams_scaled = mech.ams && mech.ams->rounds_scaled && !ams_was_scaled;
+  // Every mech is built with an Ams object holding 100 rounds; only a loadout
+  // with an AMS item (equipment[0]) really has those rounds to scale.
+  Ams* carried_ams = mech.equipment[0] > 0 ? mech.ams : nullptr;
+  const bool ams_was_scaled = carried_ams && carried_ams->rounds_scaled;
+  const int32_t bins = apply_ammo_multiplier(*manager, carried_ams);
+  const bool ams_scaled = carried_ams && carried_ams->rounds_scaled && !ams_was_scaled;
   if (bins > 0 || ams_scaled) {
     const char* text = halves_text(g_ammo_multiplier_halves);
     std::printf("mw3: ammo multiplier %sx: %d bins\n", text, bins);

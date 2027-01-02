@@ -116,6 +116,28 @@ TEST(ammo_multiplier_store_rounds_table) {
   mech3::reset_ammo_multiplier();
 }
 
+// A field base reload of a scaled bin: the stock is charged only for the
+// rounds the bin gets. Arguments: need, stock, loaded_unscaled, loaded_scaled.
+TEST(ammo_multiplier_reload_from_store_table) {
+  auto reload = mech3::reload_from_store(200, 500, 100, 200);  // 2x, enough stock
+  EXPECT(reload.taken == 200 && reload.cost == 100);
+  reload = mech3::reload_from_store(4, 500, 10, 30);  // 3x: 4 rounds cost 2 (rounded up)
+  EXPECT(reload.taken == 4 && reload.cost == 2);
+  reload = mech3::reload_from_store(200, 30, 100, 200);  // 2x, short stock: all 30 buy 60
+  EXPECT(reload.taken == 60 && reload.cost == 30);
+  // 0.5x: one stock round buys no scaled round, so it stays in the stock.
+  reload = mech3::reload_from_store(1, 1, 200, 100);
+  EXPECT(reload.taken == 0 && reload.cost == 0);
+  // 0.5x, bin 3 -> 2: two stock rounds buy one scaled round and cost 2.
+  reload = mech3::reload_from_store(2, 2, 3, 2);
+  EXPECT(reload.taken == 1 && reload.cost == 2);
+  // 1.5x, bin 1 -> 2, short by the round-up: nothing is lost.
+  reload = mech3::reload_from_store(2, 0, 1, 2);
+  EXPECT(reload.taken == 0 && reload.cost == 0);
+  reload = mech3::reload_from_store(0, 50, 100, 200);  // a full bin needs nothing
+  EXPECT(reload.taken == 0 && reload.cost == 0);
+}
+
 TEST(ammo_multiplier_scales_a_shared_bin_once) {
   ManagerFixture f;
   EXPECT(mech3::weapon_uses_ammo(0));  // the fixture's weapon index uses ammo
@@ -193,9 +215,19 @@ TEST(ammo_multiplier_on_a_mech) {
   mech3::Mech mech{};
   mech.ammo = f.manager.get();  // the vehicle's +0xd4
   mech.ams = &ams;               // +0x3f0
+  mech.equipment[0] = 1;         // the loadout carries one AMS
   EXPECT(mech3::set_ammo_multiplier("2"));
   EXPECT(mech3::apply_ammo_multiplier(mech) == 1);  // logs "mw3: ammo multiplier 2x: 1 bins"
   EXPECT(a->bin->amount == 240 && ams.rounds == 200 && ams.rounds_scaled);
+  // A mech without an AMS item still has the Ams object every mech is built
+  // with; its 100 rounds are not real and stay unscaled.
+  ManagerFixture g;
+  mech3::Ams unused_ams(150.0f, 0.6f, 100);
+  mech3::Mech no_ams{};
+  no_ams.ammo = g.manager.get();
+  no_ams.ams = &unused_ams;
+  EXPECT(mech3::apply_ammo_multiplier(no_ams) == 0);
+  EXPECT(unused_ams.rounds == 100 && !unused_ams.rounds_scaled);
   mech3::Mech bare{};  // no manager: nothing to scale
   EXPECT(mech3::apply_ammo_multiplier(bare) == 0);
   mech3::reset_ammo_multiplier();
