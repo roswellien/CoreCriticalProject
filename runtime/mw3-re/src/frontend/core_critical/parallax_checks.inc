@@ -452,7 +452,7 @@ void shader_layout(const std::uint32_t *words, std::size_t count, unsigned membe
     at += length;
   }
   require(block != 0, "POM production shader has no SunLighting block");
-  std::array<unsigned, 38> offsets;
+  std::array<unsigned, 39> offsets;
   offsets.fill(UINT32_MAX);
   for (std::size_t at = 5; at < count;) {
     const auto length = words[at] >> 16, opcode = words[at] & 65535;
@@ -468,7 +468,7 @@ void shader_layout(const std::uint32_t *words, std::size_t count, unsigned membe
   }
 }
 void uniform_layout_and_rgba16_roundtrip() {
-  require(sizeof(mw34::sun::Uniform) == 1104 && alignof(mw34::sun::Uniform) == 16 &&
+  require(sizeof(mw34::sun::Uniform) == 1120 && alignof(mw34::sun::Uniform) == 16 &&
       offsetof(mw34::sun::Uniform, tiled_lights) == 976 &&
       offsetof(mw34::sun::Uniform, pom_params) == 992 &&
       offsetof(mw34::sun::Uniform, pom_uv) == 1008 &&
@@ -476,15 +476,17 @@ void uniform_layout_and_rgba16_roundtrip() {
       offsetof(mw34::sun::Uniform, pom_policy) == 1040 &&
       offsetof(mw34::sun::Uniform, hemisphere) == 1056 &&
       offsetof(mw34::sun::Uniform, skin) == 1072 &&
-      offsetof(mw34::sun::Uniform, wet) == 1088,
+      offsetof(mw34::sun::Uniform, wet) == 1088 &&
+      offsetof(mw34::sun::Uniform, wrap_offset) == 1104,
       "POM host uniform layout changed");
   for (const auto module : {std::pair{sun_model_vert_spv, std::size(sun_model_vert_spv)},
       std::pair{sun_world_vert_spv, std::size(sun_world_vert_spv)},
       std::pair{sun_tl_vert_spv, std::size(sun_tl_vert_spv)}})
     shader_layout(module.first, module.second);
   // Vertex modules retain the shared prefix; native geometry appends skin,
-  // while the fragment shader also appends the world-rain wet parameters.
-  shader_layout(effect_scene_frag_spv, std::size(effect_scene_frag_spv), 38);
+  // while the fragment shader also appends the world-rain wet parameters and the
+  // offset of repeated map blocks.
+  shader_layout(effect_scene_frag_spv, std::size(effect_scene_frag_spv), 39);
   shader_layout(native_geometry_vert_spv, std::size(native_geometry_vert_spv), 37);
   for (unsigned value = 0; value <= 65535; ++value) {
     const double input = double(value) / 65535;
