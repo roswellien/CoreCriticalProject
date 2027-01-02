@@ -17,6 +17,9 @@ struct TemporalSlotData {
   VkDescriptorPool object_pool{};
   unsigned object_pool_capacity{};
   Buffer object_ubo, prev_skin;
+  // The replay's own commands: a command pool may not be used by two threads at once.
+  VkCommandPool replay_pool{};
+  VkCommandBuffer replay_commands{};
   VkDescriptorPool motion_pool{};
   VkDescriptorSet motion_set{};
   Buffer motion_ubo, object_validity;
@@ -264,6 +267,8 @@ void destroy_temporal_slot_data(TemporalSlotData &data) noexcept {
   for (VkDescriptorPool pool : {data.object_pool, data.motion_pool})
     if (pool)
       f.vkDestroyDescriptorPool(device, pool, nullptr);
+  if (data.replay_pool)
+    f.vkDestroyCommandPool(device, data.replay_pool, nullptr);
   data = {};
 }
 

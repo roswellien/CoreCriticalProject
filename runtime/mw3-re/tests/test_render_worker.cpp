@@ -1,9 +1,11 @@
 #include "frontend/core_critical/native_staging_budget.hpp"
+#include "frontend/core_critical/recording_helper.hpp"
 #include "frontend/core_critical/render_worker.hpp"
 #include "frontend/sdl/frame_trace_output.h"
 #include "platform/frame_trace.h"
 
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -52,6 +54,91 @@ void native_staging_bounds() {
                 "Native local-light staging admission boundary changed");
     require(limit == std::size_t{1024} * 1024 * 1024 && fits(344029601, 0),
             "Native default staging allowance does not admit the measured enhanced packet");
+}
+
+void recording_helper_runs_beside_its_owner() {
+    cc_mw3_re::RecordingHelper helper;
+    helper.finish(); // nothing started yet
+    std::atomic<bool> owner_arrived{false};
+    std::thread::id first_thread{}, second_thread{};
+    helper.start([&] {
+        first_thread = std::this_thread::get_id();
+        // Ends only if the owner goes on while the job runs.
+        while (!owner_arrived)
+            std::this_thread::yield();
+    });
+    bool refused = false;
+    try {
+        helper.start([] {});
+    } catch (const std::logic_error &) {
+        refused = true;
+    }
+    owner_arrived = true;
+    helper.finish();
+    require(refused, "Recording helper took a second job before the first was waited for");
+    helper.start([&] { second_thread = std::this_thread::get_id(); });
+    helper.finish();
+    require(first_thread != std::this_thread::get_id() && first_thread == second_thread,
+            "Recording helper did not keep one thread of its own");
+}
+
+void recording_helper_reports_failures() {
+    cc_mw3_re::RecordingHelper helper;
+    const auto fails = [&] {
+        try {
+            helper.finish();
+        } catch (const std::runtime_error &error) {
+            return std::string(error.what()) == "job failed";
+        }
+        return false;
+    };
+    helper.start([] { throw std::runtime_error("job failed"); });
+    require(fails(), "Recording helper hid a failed job");
+    require(!fails(), "Recording helper reported one failure twice");
+
+    // An owner that leaves by its own exception must first wait for the job using its variables.
+    bool job_finished = false, finished_first = false;
+    try {
+        bool owner_variable = false;
+        const struct CheckAfterJoin {
+            bool &finished, &first;
+            ~CheckAfterJoin() { first = finished; }
+        } check_after_join{job_finished, finished_first};
+        const cc_mw3_re::RecordingHelper::Joined joined(helper);
+        helper.start([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            owner_variable = true;
+            job_finished = owner_variable;
+            throw std::runtime_error("unread failure");
+        });
+        throw std::logic_error("owner failed");
+    } catch (const std::logic_error &) {
+    }
+    require(finished_first, "Recording helper's job outlived its owner's variables");
+
+    helper.finish(); // must not report the failure of the job its owner gave up on
+    int result = 0;
+    helper.start([&] { result = 7; });
+    helper.finish();
+    require(result == 7, "Recording helper did not work after a failure");
+}
+
+void recording_helper_rounds_like_its_owner() {
+    cc_mw3_re::RecordingHelper helper;
+    const int original = std::fegetround();
+    for (const int mode : {FE_UPWARD, FE_DOWNWARD, FE_TONEAREST}) {
+        int seen = -1;
+        require(std::fesetround(mode) == 0, "Cannot change the rounding mode");
+        try {
+            helper.start([&] { seen = std::fegetround(); });
+            helper.finish();
+        } catch (...) {
+            std::fesetround(original);
+            throw;
+        }
+        std::fesetround(original);
+        require(seen == mode, "Recording helper rounded differently from its owner");
+    }
 }
 
 void ordered_ownership() {
@@ -975,6 +1062,9 @@ void frame_trace_worker_failure_timeout_and_late_completion() {
 int main() {
     try {
         native_staging_bounds();
+        recording_helper_runs_beside_its_owner();
+        recording_helper_reports_failures();
+        recording_helper_rounds_like_its_owner();
         ordered_ownership();
         bounded_queue(2, 10);  // Byte budget binds first.
         bounded_queue(1, 100); // Job limit binds even when bytes would fit.
