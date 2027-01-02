@@ -29,14 +29,17 @@ struct ModCampaign {
   std::string file;  // as campaign= gives it, relative to the mod
   std::string id;    // the file's name without .txt: its pilots' folder
   std::string name, stock = "default", movie_start, movie_end;
+  // For the campaign's card in the chooser; "" when the file does not set them.
+  std::string description, picture, author;
   std::vector<CampaignMission> missions;
   std::string error;  // why it cannot be played, "" when it can
 };
 
 // The file's lines: name=, stock=default, movie_start=, movie_end=,
-// op=<heading> [bases=N], mission=<world> <n> [briefing|-] [movie|-]
-// [bases=N]; # a comment. Every line must read (a typo would drop a
-// mission): false with `out->error` naming the first line that does not.
+// description=, picture=, author=, op=<heading> [bases=N],
+// mission=<world> <n> [briefing|-] [movie|-] [bases=N]; # a comment.
+// Every line must read (a typo would drop a mission): false with
+// `out->error` naming the first line that does not.
 bool campaign_parse(const std::string& text, ModCampaign* out);
 
 // campaign=<file> of the mod at `mod_path` (folder name `mod`): the name

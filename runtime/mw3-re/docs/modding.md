@@ -23,14 +23,20 @@ document with problems; they do not stop other sources being listed.
 
 The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
 `docs/packs/schemas/content-report-v1.schema.json` at the repository root.
-`sources` includes pack and player-mod identities, gameplay additions, visual
-bindings, the entries whose `mods.txt` names each source, and problems. It reads
+Report 1.9 adds the optional `capabilities` object: each name the runtime reads,
+mapped to the versions it supports — `campaign-card-keys` version 1 means
+campaign files may carry `description=`, `picture=` and `author=`; a missing
+object or name means not supported. `sources` includes pack and player-mod
+identities, gameplay additions, visual bindings, the entries whose `mods.txt`
+names each source, and problems. It reads
 gameplay through the runtime's mod, row and campaign readers, never through the
 manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
 campaign text files and entry tick files. For payloads it checks directory metadata: every
 declared file exists, is a regular file rather than a link, and has its stated
 size; every file on disk is declared. A size difference is `file-hash-mismatch`.
-It never opens payload contents, including model/definition archive tables.
+It never opens payload contents, including model/definition archive tables, with
+one exception: to find a campaign world's build script it may read the list of
+names in `interp.zbd` (at most 1 MiB), never the scripts themselves.
 The launcher verifies SHA-256 at install before moving a pack into place;
 rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
 Same-size payload corruption therefore remains an install/load-time concern.
@@ -44,11 +50,31 @@ the runtime's entry builder for both fields. Entries appear even without ticks;
 an entry with a campaign-file load error remains listed with `used: false` and
 its problem, using the id and displayed name supplied by that builder.
 
-In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
-row. It identifies the mission itself, independently of the campaign entry id;
-the campaign entry prefix is not part of this name. Several entries can use the
-same mission, so matching mission items are deduplicated within a source. The
-report does not add a separate campaign-to-mission association field.
+In `adds.missions`, `name` is `<world>/<number>`. It identifies the mission
+itself, independently of the campaign entry id; the campaign entry prefix is not
+part of this name. Several entries can use the same mission, so matching mission
+items are deduplicated within a source. The report does not add a separate
+campaign-to-mission association field.
+
+A campaign counts only when a start would keep it: every mission needs a world
+the game has or a valid `world=` row adds, that world's build script and the
+mission's own file. If one mission lacks something, the whole campaign has
+`used: false`, and `mod-campaign-invalid` names the first such mission. When a
+source has no complete campaign, the report also lists the missions in its own
+`world=` worlds: `zbd/<world>/readerm<number>.zbd`, 1 to 99 with no leading zero,
+for a world whose `<world>.gs` is a loose file in the mod. A script only in
+`interp.zbd` is enough for a campaign, but not for this list.
+
+A start reads one `interp.zbd` only, so the report looks in the first one that
+campaign's start would mount: its own mod's, then those of the campaigns it was
+copied from (`base=`), the mods these need (`needs=`), the mods ticked for that
+campaign in their order, the 1.2 patch and the game. A mod ticked only for Instant
+Action or another campaign does not affect it.
+
+A mission name the launcher could not show safely, or longer than 80 characters,
+is left out and never shortened. One `mod-mission-name-omitted` warning gives the
+number left out; what the game loads does not change. The full rules are under
+"Missions" in contract 3.
 
 Each pack's directory walk inspects at most 65,536 entries, counting directories
 as well as files (including `pack.json`). A larger tree is reported as unreadable
@@ -1479,11 +1505,18 @@ op=Operation 2 bases=3
 mission=c4 4 - c4m4
 mission=c4b 4 bases=3
 movie_end=c4win
+description=Rain on every world.
+picture=art/card.rgba
+author=Someone
 ```
 
 - `name=` (required) the campaign's name; `stock=default` the original's
   new-campaign stock (the only one for now); `movie_start=`, `movie_end=`
   fmv.zrd's names, each optional.
+- `description=`, `picture=`, `author=` the campaign's card in the chooser:
+  a line of text (300 bytes at most), a `.rgba` file in the mod (a safe
+  relative path, lowercase extension) and a name (80 bytes at most). Each
+  optional, each at most once, and no control character in any of them.
 - `op=<heading> [bases=N]` a heading over the missions after it; with
   `bases=` the field bases (0 to 3) are set to N at its first mission.
 - `mission=<world> <n> [briefing] [movie] [bases=N]` one mission in play
