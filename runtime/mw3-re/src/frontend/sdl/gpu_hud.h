@@ -81,6 +81,8 @@ class GpuHud final : public zrndr::DrawObserver {
   static constexpr size_t kDefaultMaxCachedResources = kMaxFrameResolvedRegions + 512;
   static constexpr uint64_t kDefaultMaxCachedResourceBytes = 256ULL * 1024 * 1024;
   static constexpr size_t kMaxReasonKeys = 32;
+  // Static comes and goes as heat moves, so its textures outlive a few seconds without any.
+  static constexpr uint64_t kStaticTextureIdleFrames = 600;
 
   struct FrameStats {
     uint64_t images{};
@@ -313,7 +315,14 @@ class GpuHud final : public zrndr::DrawObserver {
   void record_redundant(const std::string& key, const std::string& source, size_t binding,
                         size_t legacy_binding);
   void evict_old_resources();
-  void release_transient_resources();
+  // The texture for one panel's static this frame, holding `pixels` (width x height, RGBA8).
+  int static_texture(uint32_t width, uint32_t height, const std::vector<uint32_t> &pixels);
+  void release_idle_static_textures();
+  // The texture for a label's HD text. When the text changes at the same size, the label's
+  // earlier texture is refilled, for the reason static_textures_ gives: the mission timer and
+  // the radar's distance change often, the distance every frame while the radar has static.
+  int text_texture(const zimg::Texture *source,
+                   const std::shared_ptr<const platform::HudImage> &image);
   void remove_resolved_cache_entry(const platform::HudImage* image);
   struct StrokeVertex {
     float x, y, alpha;
@@ -384,8 +393,19 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<uint64_t, std::string> artwork_roots_;
   std::map<const platform::HudImage*, Resource> resources_;
   std::map<uint64_t, std::vector<std::shared_ptr<const platform::HudImage>>> resolved_cache_;
-  // Per-frame static overlay images; their textures are released when the next frame begins.
-  std::vector<const platform::HudImage*> transient_resources_;
+  // Panel static changes every frame, but its textures are kept and refilled: a new texture
+  // changes the HUD's reserved texture set, which makes the game thread wait for the render
+  // worker every frame (#1415). They stay out of resources_, so artwork eviction ignores them.
+  struct StaticTexture {
+      int texture;
+      uint32_t width, height;
+      uint64_t used; // the frame_ that last drew it
+  };
+  std::vector<StaticTexture> static_textures_;
+  std::vector<uint32_t> static_pixels_; // scratch: the overlay being built
+  // The image each label last drew. A weak pointer, because resources_ may evict the image: a
+  // plain address could then belong to a newer image, whose texture would be taken from it.
+  std::map<const zimg::Texture *, std::weak_ptr<const platform::HudImage>> last_text_images_;
   std::map<const zimg::Texture*, Source> sources_;
   std::map<const zimg::Texture*, SourceSnapshot> source_snapshots_;
   uint64_t source_reads_{};

@@ -206,12 +206,24 @@ class Recorder : public sdlfe::FrameRenderer {
     std::vector<uint32_t> copy(size_t(width) * height);
     std::memcpy(copy.data(), pixels, copy.size() * 4);
     image_records.push_back({width, height, copy});
+    last_upload = copy;
     images.push_back(std::move(copy));
     return int(images.size() - 1);
   }
   void release_texture(int32_t handle) override { released.push_back(handle); }
-  void update_texture(int32_t, int, int, const uint8_t*) override {
-    throw std::runtime_error("Unexpected texture update");
+  // Only panel static and HD labels (#1415) refill textures here; other updates are mistakes.
+  bool updates_allowed = false;
+  unsigned updates = 0;
+  std::vector<uint32_t> last_upload; // the newest pixels, from a create or an update
+  void update_texture(int32_t handle, int width, int height, const uint8_t *pixels) override {
+      if (!updates_allowed)
+          throw std::runtime_error("Unexpected texture update");
+      const auto &record = image_records.at(size_t(handle));
+      require(record.width == width && record.height == height, "Texture update changed its size");
+      last_upload.resize(size_t(width) * height);
+      std::memcpy(last_upload.data(), pixels, last_upload.size() * 4);
+      images.at(size_t(handle)) = last_upload;
+      ++updates;
   }
   void clear(bool, uint8_t, uint8_t, uint8_t) override {}
   void begin_scene() override {}
@@ -1462,6 +1474,7 @@ void drawing_checks() {
     require(!hud.finish(), "Pause combined blur discarded the CPU compatibility layer");
     baseline = shadow;
     zrndr::noise_table().assign(0x6401, 32);
+    recorder.updates_allowed = true;
     target(baseline);
     zrndr::line16(1, 1, 4, 1, 0xffff);
     zrndr::set_finish_target(baseline.data(), 8, 6, 16);
@@ -1487,14 +1500,13 @@ void drawing_checks() {
       for (size_t i = 0; i < table.size(); ++i) table[i] = (i % 2) ? 0 : 255;
       target(shadow);
       const auto before_static = shadow;
-      const size_t images_before = recorder.images.size();
+      const unsigned updates_before = recorder.updates;
       hud.begin(shadow.data(), 8, 6, 16, 18);
       zrndr::set_finish_target(shadow.data(), 8, 6, 16);
       zrndr::static_fill(nullptr, 0.5, 0x001f, 0x07e0, 0xf800, fixed_random);
-      require(hud.finish() && !hud.frame_stats().fallback &&
-                  recorder.images.size() == images_before + 1,
+      require(hud.finish() && !hud.frame_stats().fallback && recorder.updates == updates_before + 1,
               "Sparse damage static was not uploaded as one overlay image");
-      const auto& overlay = recorder.images.back();
+      const auto &overlay = recorder.last_upload;
       size_t transparent = 0, opaque = 0;
       bool colours_match = true;
       // static_fill(nullptr) covers [0, width-1) x [0, height-1): a 7 x 5 overlay.
@@ -1529,7 +1541,7 @@ void drawing_checks() {
         colours[size_t(row) * 8 + 1] = 0x07e0;
       }
       const auto saved_cover = zrndr::layer_cover();
-      const size_t images_before = recorder.images.size();
+      const unsigned updates_before = recorder.updates;
       target(shadow);
       hud.begin(shadow.data(), 8, 6, 16, 18);
       zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
@@ -1538,8 +1550,8 @@ void drawing_checks() {
       zrndr::layer_cover() = saved_cover;
       const uint32_t lo_opaque = platform::rgb565::to_rgba8(0x001f);
       require(hud.finish() && !hud.frame_stats().fallback &&
-                  recorder.images.size() == images_before + 1 && recorder.images.back()[0] == 0 &&
-                  recorder.images.back()[1] == lo_opaque && recorder.images.back()[2] == lo_opaque,
+                  recorder.updates == updates_before + 1 && recorder.last_upload[0] == 0 &&
+                  recorder.last_upload[1] == lo_opaque && recorder.last_upload[2] == lo_opaque,
               "Static overlay did not apply the coverage plane's rule");
     }
     {
@@ -1649,18 +1661,47 @@ void drawing_checks() {
       require(failing.draws.empty(), "Failed static overlay still emitted draws");
     }
     {
-      // Each static texture is used for one frame: it is released when the next frame begins,
-      // instead of staying in the long-lived artwork cache.
-      target(shadow);
-      hud.begin(shadow.data(), 8, 6, 16, 18);
-      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
-      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
-      require(hud.finish(), "Static overlay frame fell back");
-      const size_t released_before = recorder.released.size();
-      hud.begin(shadow.data(), 8, 6, 16, 18);
-      require(recorder.released.size() == released_before + 1,
-              "Last frame's static overlay texture was not released");
-      hud.cancel();
+        // #1415: a panel's static refills the same texture every frame. A new or released texture
+        // would change the HUD's reserved set and make the game wait for the render worker.
+        auto static_frame = [&](const std::vector<const int32_t *> &panels) {
+            target(shadow);
+            hud.begin(shadow.data(), 8, 6, 16, 18);
+            zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+            for (const int32_t *panel : panels)
+                zrndr::static_fill(panel, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+            recorder.draws.clear();
+            require(hud.finish(), "Static overlay frame fell back");
+            std::vector<int32_t> textures;
+            for (const auto &draw : recorder.draws)
+                if (draw.state.texture >= 0)
+                    textures.push_back(draw.state.texture);
+            return textures;
+        };
+        // Two panels of one size in a frame need a texture each, since draws are submitted last.
+        const int32_t left_panel[4] = {0, 0, 3, 2}, right_panel[4] = {4, 3, 7, 5};
+        const auto first_frame = static_frame({left_panel, right_panel});
+        require(first_frame.size() == 2 && first_frame[0] != first_frame[1],
+                "Two static panels of one size shared a texture in the same frame");
+        const size_t images_before = recorder.images.size();
+        const size_t released_before = recorder.released.size();
+        const unsigned updates_before = recorder.updates;
+        for (int frame = 0; frame < 5; ++frame)
+            require(static_frame({left_panel, right_panel}) == first_frame,
+                    "Panel static changed textures between frames");
+        require(recorder.images.size() == images_before &&
+                    recorder.released.size() == released_before &&
+                    recorder.updates == updates_before + 10,
+                "Panel static created or released textures instead of refilling them");
+        // Once no static has shown for a while, its textures are released.
+        for (int frame = 0; frame < 601; ++frame) {
+            hud.begin(shadow.data(), 8, 6, 16, 18);
+            hud.cancel();
+        }
+        require(
+            std::count(recorder.released.begin(), recorder.released.end(), first_frame[0]) == 1 &&
+                std::count(recorder.released.begin(), recorder.released.end(), first_frame[1]) == 1,
+            "Idle static textures were not released");
+        recorder.updates_allowed = false;
     }
     {
       // An RGB555 target is one the overlay cannot reproduce: it declines and the frame falls
@@ -3024,6 +3065,63 @@ void text_checks(const char* fonts) {
     require(recorder.draws.empty() && recorder.images.empty() && !zrndr::draw_observer(),
             "Menu text observation submitted GPU draws, allocated textures or left a stale observer");
     zrndr::target2d() = previous_target;
+  }
+  {
+      // #1415: a label whose text changes refills its texture, so the HUD's reserved texture set
+      // stays the same and the game does not wait for the render worker.
+      const auto previous_target = zrndr::target2d();
+      ztwod::Host &previous_host = ztwod::host();
+      ztwod::set_host(&host);
+      Recorder recorder;
+      recorder.updates_allowed = true;
+      sdlfe::HudOptions options;
+      options.mode = "core-critical";
+      std::array<uint16_t, 64 * 32> canvas{};
+      zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), 64, 32, 64 * 2, 6};
+      auto *label = host.image_new(64, 32);
+      label->flags |= zimg::kAlpha;
+      const auto label_dc = host.image_dc(label);
+      host.SelectObject(label_dc, font);
+      host.SetTextColor(label_dc, 0x0000ff);
+      host.SetBkMode(label_dc, 1);
+      {
+          sdlfe::GpuHud hud(recorder, options);
+          const auto draw_label = [&](const char *text) {
+              std::fill_n(static_cast<uint16_t *>(label->pixels), 64 * 32, uint16_t(0xf81f));
+              ztwod::Rect bounds{4, 4, 60, 24};
+              host.DrawTextA(label_dc, text, -1, &bounds, 0);
+              hud.begin(canvas.data(), 64, 32, 64 * 2, 96);
+              zrndr::blit16(label, 0, 0, 0xf81f, nullptr);
+              recorder.draws.clear();
+              require(hud.finish() && hud.frame_stats().text_hits == 1,
+                      "Label was not drawn as HD text");
+              return recorder.draws.back().state.texture;
+          };
+          const auto first = draw_label("1.30");
+          const auto first_pixels = recorder.last_upload;
+          require(draw_label("1.31") == first && recorder.updates == 1 &&
+                      recorder.images.size() == 1 && recorder.last_upload != first_pixels,
+                  "Changed label text did not refill its texture");
+          require(draw_label("1.31") == first && recorder.updates == 1,
+                  "Unchanged label text was uploaded again");
+          require(recorder.released.empty(), "Changed label text released a texture");
+
+          // Once the cache has evicted the label's texture, new text needs a new one.
+          hud.begin(canvas.data(), 64, 32, 64 * 2, 96);
+          hud.set_resource_cache_limits(0, 0);
+          hud.finish(); // false, because this frame drew nothing
+          require(hud.cached_resource_count() == 0 && recorder.released.size() == 1,
+                  "Label texture was not evicted");
+          hud.set_resource_cache_limits(16, 1024 * 1024);
+          draw_label("1.32");
+          require(recorder.updates == 1 && recorder.images.size() == 2,
+                  "Label refilled a texture that the cache had released");
+      }
+      require(recorder.released.size() == 2, "Label texture leaked or was released twice");
+      host.DeleteDC(label_dc);
+      host.texture_free(label);
+      ztwod::set_host(&previous_host);
+      zrndr::target2d() = previous_target;
   }
   {
     // HD text stands in for a label's own image, so that image is only needed once HD text stops.
