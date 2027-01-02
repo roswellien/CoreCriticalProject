@@ -349,10 +349,15 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
                             texture.pixels32.capacity() * sizeof(uint32_t);
   // A model drawn thousands of times shares one geometry (and one lit-normal array): charge each
   // distinct allocation once per packet, not once per draw.
-  std::unordered_set<const void *> counted_geometry, counted_lit_normals, counted_raw_fog,
-      counted_palettes, counted_alpha;
+  // This runs for every packet, several times a frame, so the tables are kept between calls.
+  // Each thread has its own, so two renderers can never share a table.
+  static thread_local PointerSet counted_geometry, counted_lit_normals, counted_raw_fog,
+      counted_palettes, counted_alpha, height_snapshots;
+  for (PointerSet *counted : {&counted_geometry, &counted_lit_normals, &counted_raw_fog,
+                              &counted_palettes, &counted_alpha, &height_snapshots})
+    counted->clear();
   for (const auto &draw : scene.draws) {
-    if (draw.native_alpha && counted_alpha.insert(draw.native_alpha.get()).second) {
+    if (draw.native_alpha && counted_alpha.insert(draw.native_alpha.get())) {
       const auto capacity = draw.native_alpha->input.capacity();
       if (capacity > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t))
         throw std::runtime_error("Native alpha packet byte count overflow");
@@ -363,26 +368,25 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
     }
     if (draw.model && draw.model->geometry) {
       const auto &geometry = *draw.model->geometry;
-      if (counted_geometry.insert(&geometry).second)
+      if (counted_geometry.insert(&geometry))
         terms.geometry += geometry.vertices.capacity() * sizeof(vk::ModelVertex) +
                           (geometry.indices.capacity() + geometry.bone_indices.capacity()) *
                               sizeof(uint32_t);
     }
-    if (draw.model && draw.model->skin && counted_palettes.insert(draw.model->skin.get()).second) {
+    if (draw.model && draw.model->skin && counted_palettes.insert(draw.model->skin.get())) {
       const auto &palette = *draw.model->skin;
       terms.geometry += sizeof(palette) +
           (palette.current.capacity() + palette.previous.capacity()) * sizeof(mw34::skinning::Bone);
     }
-    if (draw.lit_normals && counted_lit_normals.insert(draw.lit_normals.get()).second)
+    if (draw.lit_normals && counted_lit_normals.insert(draw.lit_normals.get()))
       terms.lit_normals += draw.lit_normals->capacity() * sizeof(std::array<float, 3>);
-    if (draw.raw_fog && counted_raw_fog.insert(draw.raw_fog.get()).second)
+    if (draw.raw_fog && counted_raw_fog.insert(draw.raw_fog.get()))
       terms.raw_fog += sizeof(*draw.raw_fog) +
                        draw.raw_fog->capacity() * sizeof(std::array<float, 4>);
   }
-  std::set<const mw34::materials::HeightBinding *> height_snapshots;
   for (const auto &draw : scene.draws) {
     const auto &binding = draw.height_binding;
-    if (binding && height_snapshots.insert(binding.get()).second) {
+    if (binding && height_snapshots.insert(binding.get())) {
       const auto metadata = mw34::materials::height_binding_metadata_bytes(*binding);
       if (metadata > std::numeric_limits<std::size_t>::max() - terms.height_metadata)
         throw std::runtime_error("Height snapshot byte count overflow");
@@ -415,10 +419,13 @@ static std::size_t packet_bytes(const vk::Scene &scene) {
   return checked_packet_total(packet_byte_terms(scene));
 }
 static std::uint64_t packet_height_bytes(const vk::Scene &scene) {
+  // Thousands of draws share a few bindings, and a repeated binding adds nothing to the
+  // total. So pass each on once: copying its shared_ptr for every draw was slow.
+  static thread_local PointerSet listed_bindings; // Kept between calls, one per thread.
+  listed_bindings.clear();
   std::vector<std::shared_ptr<const mw34::materials::HeightBinding>> bindings;
-  bindings.reserve(scene.draws.size());
   for (const auto &draw : scene.draws)
-    if (draw.height_binding)
+    if (draw.height_binding && listed_bindings.insert(draw.height_binding.get()))
       bindings.push_back(draw.height_binding);
   return mw34::materials::height_binding_bytes(bindings);
 }

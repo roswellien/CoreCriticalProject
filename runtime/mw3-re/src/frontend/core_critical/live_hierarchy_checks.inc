@@ -134,6 +134,46 @@ void check_live_hierarchy_cache() {
     expect(false, "Hierarchy differs after a failed update");
     cache.clear();
     expect(false, "Cleared hierarchy differs");
+
+    // The layout is kept over the scenes, whatever moves between them.
+    cache.start_scene();
+    place(torso);
+    expect(true, "Hierarchy of the scene before hid a moved part");
+    cache.start_scene();
+    zcls::node_set_name(arm, "rarm");
+    expect(false, "Hierarchy of the scene before hid a renamed part");
+    zcls::node_set_name(arm, "larm");
+    expect(false, "Hierarchy missed a renamed part");
+
+    // A part is destroyed between two scenes. The next part made may get its address.
+    const auto destroy = [](zcls::Node *parent, zcls::Node *node) {
+        require(zcls::node_remove_child(parent, node) == 0, "Hierarchy fixture failed");
+        zcls::tree_destroy(node);
+    };
+    auto *first_gun = add(arm, "lgun");
+    expect(false, "Hierarchy missed a new part");
+    destroy(arm, first_gun);
+    cache.start_scene();
+    auto *second_gun = add(arm, "lgun");
+    expect(second_gun == first_gun, "Hierarchy kept a destroyed part's place");
+    destroy(arm, second_gun);
+    cache.start_scene();
+    auto *third_gun = add(torso, "lgun");
+    expect(false, "Hierarchy kept a destroyed part's parent");
+    destroy(torso, third_gun);
+    cache.start_scene();
+    expect(false, "Hierarchy kept a destroyed part");
+
+    cache.resolve(root.get()).checks.push_back({&cache, false, false, true});
+    cache.start_scene();
+    require(cache.resolve(root.get()).checks.size() == 1,
+            "Hierarchy forgot a model check in the next scene");
+    for (std::uint64_t scene = 0; scene < lh::Cache::kScenesKept; ++scene)
+        cache.start_scene();
+    expect(true, "Hierarchy was forgotten too early");
+    for (std::uint64_t scene = 0; scene <= lh::Cache::kScenesKept; ++scene)
+        cache.start_scene();
+    expect(false, "Hierarchy of a mech that is no longer drawn was kept");
 }
 
 // The scope must put back the flags and rounding it found.

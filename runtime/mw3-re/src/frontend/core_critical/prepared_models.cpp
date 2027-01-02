@@ -384,7 +384,7 @@ sdlfe::CoreCriticalAssets sanitize_prepared_assets(sdlfe::CoreCriticalAssets ass
 void PreparedModels::reset_poses() const {
     for (const auto &model : models_)
         model.pose.reset();
-    hierarchies_->clear();
+    hierarchies_->start_scene();
 }
 
 PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
