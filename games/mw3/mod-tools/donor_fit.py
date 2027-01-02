@@ -1078,14 +1078,13 @@ def run_donor_fit(request_path, *, blender=None):
                 if result["hip_turn"] < 1:
                     warnings.append(f"Movement note: in {movement} the hips twist and tilt only "
                                     f"{result['hip_turn']:.0%} as far as the MW3 mech's, because they are wider.")
-                    lods = result["visual"]["lods"]
-                    worst = max(row["worst_slice_excess"] for lod in lods for row in lod["loop_slides"])
-                    allowance = max(lod["slice_slide_allowance"] for lod in lods)
-                    further = max((row["slide"]/row["mw3_slide"]-1 for lod in lods for row in lod["loop_slides"]
-                                   if row["mw3_slide"]), default=0.)
-                    warnings.append(f"Movement note: in {movement} a planted foot slides at most {worst:.2g} units "
-                                    f"further than the MW3 mech's in any few milliseconds ({allowance:.2g} allowed). "
-                                    f"Over the whole loop its slide differs by {further:+.3%} at most (+0.1% allowed).")
+                hanging = max(result["visual"]["hanging_feet"].values())
+                if hanging >= .01*target_height:
+                    warnings.append(f"Movement note: in {movement} a foot hangs up to {hanging:.2g} above the ground for "
+                                    "a moment where the MW3 mech's stands. The other foot carries the mech.")
+                if result["foot_place_change"]:
+                    warnings.append(f"Movement note: in {movement} a planted foot is moved by up to "
+                                    f"{result['foot_place_change']:.2g}, so that it doesn't slide further than the MW3 mech's.")
                 moved = result["foot_height_changes"].values()
                 if moved:
                     lowered, raised = (max(side[way] for side in moved) for way in ("lowered", "raised"))

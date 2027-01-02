@@ -230,7 +230,7 @@ class DonorGaitTests(unittest.TestCase):
             if stride_share > .97 or hip_drop < .03:
                 raise g.GaitError(gait, 'Ankle is unreachable.', distance=2.)
             return 'clip'
-        accept = lambda document, scale, stride_share, hip_turn: dict(accepted=True, failures=[])
+        accept = lambda document, scale, stride_share: dict(accepted=True, failures=[])
         with unittest.mock.patch.multiple(g, transfer=transfer, validate=lambda *a, **k: {}):
             failures = []
             document, report = g.fit_movement(None, dict(s0=1.), 'run', True, 1., failures, accept)
@@ -285,6 +285,11 @@ class DonorGaitTests(unittest.TestCase):
         g.check_follows_donor(tracks, donor_tracks, refs, 1., 1., 0., 'step', adjustment)
         with self.assertRaisesRegex(g.GaitError, "hip isn't turned"):
             g.check_follows_donor(tracks, donor_tracks, refs, 1., 1., 0., 'step')
+        # A foot that swivels is refused with less hip turn too.
+        tracks['lfoot'][1][1] = g.matrix_quat(g.quat_matrix(tracks['lfoot'][1][1])
+                                              @ g.quat_matrix([math.cos(.01), 0, math.sin(.01), 0]))
+        with self.assertRaisesRegex(g.GaitError, "lfoot isn't turned"):
+            g.check_follows_donor(tracks, donor_tracks, refs, 1., 1., 0., 'step', adjustment)
 
     def test_only_the_twist_and_side_tilt_of_the_hips_get_smaller(self):
         def turn(angles):
@@ -302,11 +307,26 @@ class DonorGaitTests(unittest.TestCase):
         heights = g.sole_heights_to_match(
             dict(first=0, places=places, stock=np.stack([mw3, mw3], 1), fitted=np.stack([own, digging], 1)),
             8, None, 10.)
-        # Down to the ground or to MW3's own sole, but never into the ground; high up nothing changes.
-        np.testing.assert_allclose(heights['l'][[0, 1, 2, 4, 6, 7]], [-.25, 0., -.1, 0., -.2, -.2], atol=1e-9)
+        # Down to the ground or to MW3's own sole, but never into the ground; high up
+        # only the gentle start of a lowering is left.
+        np.testing.assert_allclose(heights['l'][[0, 1, 2, 4, 6, 7]], [-.25, 0., -.1, -.0125, -.2, -.2125], atol=1e-9)
         self.assertTrue(-.1 < heights['l'][3] < 0)
         # A sole that digs in deeper than MW3's comes up to it. One that doesn't is left alone.
         np.testing.assert_allclose(heights['r'], [0, .1, 0, 0, 0, 0, 0, .3], atol=1e-9)
+        # A second look adds to what the first one changed.
+        same = dict(first=0, places=places, stock=np.stack([mw3, mw3], 1), fitted=np.stack([mw3, mw3], 1))
+        again = g.sole_heights_to_match(same, 8, heights, 10.)
+        for side in 'lr':
+            np.testing.assert_allclose(again[side], heights[side], atol=1e-9)
+
+    def test_lowering_a_foot_ends_gently_where_the_mw3_sole_digs_in(self):
+        places = np.arange(8)/8
+        mw3 = np.array([1., 1., .1, -.4, -.4, 0., 0., 1.])
+        own = np.array([1., 1., .5, 0., 0., 0., 0., 1.])
+        soles = dict(first=0, places=places, stock=np.stack([mw3, mw3], 1), fitted=np.stack([own, own], 1))
+        heights = g.sole_heights_to_match(soles, 8, None, 10.)['l']
+        # The keys beside the lowered one share the change, and the planted keys stay on the ground.
+        np.testing.assert_allclose(heights, [0, -.1, -.4, -.1, 0, 0, 0, 0], atol=1e-9)
 
     def test_sole_heights_follow_the_keys_when_the_loop_starts_elsewhere(self):
         places = np.arange(4)/4
@@ -330,6 +350,52 @@ class DonorGaitTests(unittest.TestCase):
             with self.assertRaisesRegex(g.GaitError, "foot isn't where"):
                 g.validate(document, motion, refs, 1., 'step', False, adjustment=other)
 
+    def test_a_foot_is_moved_over_the_ground_only_as_far_as_asked_and_allowed(self):
+        refs, motion = dict(authored_references(1.), height=10.), self.data['motion']
+        keys = motion['frame_count']
+        places = dict(l=np.zeros((keys, 2)), r=np.zeros((keys, 2)))
+        places['r'][1] = [.0005, -.001]
+        adjustment = g.Adjustment(foot_places=places)
+        document = g.transfer(motion, refs, 1., 'step', adjustment=adjustment)
+        g.validate(document, motion, refs, 1., 'step', False, adjustment=adjustment)
+        with self.assertRaisesRegex(g.GaitError, "foot isn't where"):
+            g.validate(document, motion, refs, 1., 'step', False)
+        places['r'][1] = [0., .0021]  # the limit is 0.0002 of the height
+        document = g.transfer(motion, refs, 1., 'step', adjustment=adjustment)
+        with self.assertRaisesRegex(g.GaitError, 'too far to stop sliding'):
+            g.validate(document, motion, refs, 1., 'step', False, adjustment=adjustment)
+
+    def test_a_raised_foot_must_not_float_while_the_mw3_foot_stands(self):
+        soles = dict(first=0, places=np.arange(4)/4, stock=np.array([[0, 0], [0, 0], [.5, 0], [0, 0.]]),
+                     fitted=np.array([[.1, .1], [.01, 0], [.6, 0], [0, 0.]]))
+        raised = dict(l=np.array([.1, .1, .1, 0]), r=np.zeros(4))
+        # The right foot wasn't raised, a hair is allowed, and the MW3 mech lifts its foot at key 2.
+        floating = g.raised_feet_that_float(soles, raised, 10.)
+        self.assertEqual([(row['side'], row['frame']) for row in floating], [(0, 0.)])
+
+    def test_sliding_feet_are_moved_once_the_legs_are_long_enough(self):
+        tried = []
+
+        def transfer(motion, refs, scale, gait, *, stride_share, hip_drop, adjustment):
+            tried.append((round(hip_drop, 2), bool(adjustment.foot_places)))
+            return adjustment, hip_drop
+
+        def check(clip, scale, stride_share):
+            adjustment, hip_drop = clip
+            failures = [] if adjustment.foot_places else [dict(check='stance_slip')]
+            if adjustment.foot_places and hip_drop < .02:
+                failures = [dict(check='reach_clamps'), dict(check='stance_slip')]
+            return dict(accepted=not failures, failures=failures, soles={}, ground_speed=0.,
+                        lods=[dict(stance_slip=[])])
+
+        places = dict(l=np.full((4, 2), .001), r=np.zeros((4, 2)))
+        with unittest.mock.patch.multiple(
+                g, transfer=transfer, validate=lambda *a, **k: {}, initialize=lambda *a, **k: None,
+                decode_motion=lambda *a: (None, None), foot_places_without_slides=lambda *a: places):
+            _, report = g.fit_movement(dict(frame_count=4), dict(s0=1., height=10.), 'limp', False, 1., [], check)
+        self.assertEqual(tried, [(0., False), (0., True), (.01, True), (.02, True)])
+        self.assertEqual((report['reduction'], report['foot_place_change']), (0, .001))
+
     def test_feet_are_moved_before_the_stride_is_shortened_and_the_hips_come_last(self):
         tried = []
         soles = dict(first=0, places=np.arange(4)/4, stock=np.zeros((4, 2)), fitted=np.full((4, 2), .1))
@@ -338,8 +404,8 @@ class DonorGaitTests(unittest.TestCase):
             tried.append((adjustment.hip_turn, round(1-stride_share, 2), bool(adjustment.foot_heights)))
             return adjustment
 
-        def accept_moved_feet_with_less_turn(adjustment, scale, stride_share, hip_turn):
-            good = bool(adjustment.foot_heights) and hip_turn < 1
+        def accept_moved_feet_with_less_turn(adjustment, scale, stride_share):
+            good = bool(adjustment.foot_heights) and adjustment.hip_turn < 1
             failures = [] if good else [dict(check='ground_support')]
             return dict(accepted=good, failures=failures, soles=dict(soles))
 
@@ -503,43 +569,47 @@ class DonorGaitTests(unittest.TestCase):
                         rows = [row for failure in report['failures'] if failure['check'] == 'stance_slip'
                                 for row in failure['frames']]
                         self.assertEqual({row['direction'] for row in rows},{direction})
-            def judge(move_foot, hip_turn):
+            def moved_sideways(distance):
                 moved = copy.deepcopy(fitted)
                 for part in moved['parts']:
                     if part['name'] in ('lfoot','rfoot'):
                         for i, frame in enumerate(part['frames']):
-                            move_foot(frame['translation'],i)
-                report = check_visual(project,moved,motions['step'],references,[scene]*2,1.,0.,'step',
-                                      hip_turn=hip_turn)
-                return report, {failure['check'] for failure in report['failures']}
-            def sway_of(distance):
-                def sway(translation, index):
-                    translation['x'] += distance*(index % 2)
-                return sway
-            def longer_by(share):
-                def longer(translation, index):
-                    translation['z'] *= 1+share
-                return longer
-            # The slice limit: find the sway that uses it up, then go just under and just over it.
-            measured, _ = judge(sway_of(.01),.5)
-            lod = measured['lods'][0]
-            self.assertAlmostEqual(lod['slice_slide_allowance'],.00005*project['target_height'])
-            slip = max(row['slip'] for row in lod['stance_slip'] if row['direction'] == 'sideways')
-            limit = min(row['allowed'] for row in lod['stance_slip'] if row['direction'] == 'sideways')
-            full_sway = .01*limit/slip
-            # Every slice under its limit, but the slices add up: still refused.
-            self.assertEqual(judge(sway_of(.97*full_sway),.5)[1],{'loop_slide'})
-            self.assertEqual(judge(sway_of(1.03*full_sway),.5)[1],{'loop_slide','stance_slip'})
-            # A movement that keeps MW3's full hip turn gets no allowance at all.
-            full_turn, checks = judge(sway_of(.97*full_sway),1.)
-            self.assertEqual(checks,{'stance_slip'})
-            self.assertEqual(full_turn['lods'][0]['slice_slide_allowance'],0)
-            # The limit over the whole loop: 0.1 % further than MW3's own slide.
-            self.assertEqual(judge(longer_by(.0009),.5)[1],set())
-            self.assertEqual(judge(longer_by(.0011),.5)[1],{'loop_slide'})
-            # Less hip turn doesn't let a visible skid through.
-            self.assertIn('stance_slip',judge(wider,.5)[1])
-            self.assertIn('stance_slip',judge(swaying,.5)[1])
+                            frame['translation']['x'] += distance*(i % 2)
+                return moved
+            def judge(document):
+                return check_visual(project,document,motions['step'],references,[scene]*2,1.,0.,'step')
+            # A hair too much slide goes away when the keys of the planted feet are moved a hair.
+            sway = 40*references['epsilon']
+            sliding = moved_sideways(sway)
+            report = judge(sliding)
+            self.assertEqual({failure['check'] for failure in report['failures']},{'stance_slip'})
+            tracks, _ = g.decode_motion(sliding,'step')
+            places = g.foot_places_without_slides(g.initialize(sliding,'step',speed=0.),tracks,
+                                                  report['lods'][0]['stance_slip'],None)
+            corrected = copy.deepcopy(sliding)
+            for part in corrected['parts']:
+                if part['name'] in ('lfoot','rfoot'):
+                    for frame, (x, z) in zip(part['frames'],places[part['name'][0]]):
+                        frame['translation']['x'] += float(x)
+                        frame['translation']['z'] += float(z)
+            self.assertEqual(judge(corrected)['failures'],[])
+            self.assertLessEqual(max(np.abs(side).max() for side in places.values()),sway)
+            # Without a moved start of the loop, nothing is added to the limit of any slide.
+            for row in result['movements']['walk']['visual']['lods'][0]['stance_slip']:
+                self.assertLessEqual(row['allowed'],row['stock']*references['s0']+references['epsilon']+1e-9)
+            # Where a sole is too low or high is measured on both models.
+            lower = copy.deepcopy(scene)
+            for foot in lower['objects'][:2]:
+                for point in foot['vertices']:
+                    point['position'][2] -= .004
+            soles = check_visual(project,fitted,motions['step'],references,[scene,lower],1.,0.,'step')['soles']
+            close = check_visual(project,fitted,motions['step'],references,[scene,scene],1.,0.,'step')['soles']
+            np.testing.assert_allclose(soles['fitted'],close['fitted']-.004,atol=1e-6)
+            # A foot that hangs while the other one carries the mech is reported.
+            one_up = copy.deepcopy(fitted)
+            next(part for part in one_up['parts'] if part['name'] == 'rfoot')['frames'][0]['translation']['y'] += .1
+            self.assertEqual(judge(fitted)['hanging_feet']['l'],judge(one_up)['hanging_feet']['l'])
+            self.assertAlmostEqual(judge(one_up)['hanging_feet']['r'],.1,delta=.02)
             def with_feet_moved(height, feet):
                 moved = copy.deepcopy(scene)
                 for foot in moved['objects'][:feet]:

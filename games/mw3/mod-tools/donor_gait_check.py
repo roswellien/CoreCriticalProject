@@ -237,28 +237,6 @@ HOVER_TOLERANCE = 0.0002
 LIFT_OFF_WINDOW = 0.025
 LIFT_OFF_TOLERANCE = 0.0025
 
-# The game moves a foot evenly from one animation key to the next. Hips that turn less than the
-# MW3 mech's take another path between the same two keys, so a planted foot is a hair ahead of or
-# behind MW3's in some slices of a few milliseconds and makes it up in others. Such a movement may
-# slide this much further in one slice, as a share of the mech's height...
-LESS_HIP_TURN_SLICE_SLIDE = 0.00005
-# ...but over the whole loop each foot may hardly slide further than the MW3 mech's.
-LESS_HIP_TURN_LOOP_SLIDE = 1.001
-
-
-def loop_slides(rows):
-    """Each planted foot's slide over the whole loop beside the MW3 mech's at the same size."""
-    totals = {}
-    for row in rows:
-        total = totals.setdefault((row["side"], row["direction"]), dict(
-            side=row["side"], direction=row["direction"], slide=0., mw3_slide=0., worst_slice_excess=0.))
-        total["slide"] += row["slip"]
-        total["mw3_slide"] += row["mw3_at_this_size"]
-        total["worst_slice_excess"] = max(total["worst_slice_excess"], row["slip"]-row["allowed_without_hips"])
-    for total in totals.values():
-        total["allowed"] = total["mw3_slide"]*LESS_HIP_TURN_LOOP_SLIDE
-    return list(totals.values())
-
 
 def nearby_lift(places, lowest_soles, index):
     """How far the MW3 mech's feet are off the ground around this place in the loop, or 0."""
@@ -278,10 +256,9 @@ def start_shift_allowance(shift, key_count, first_place, last_place):
     return shift*key_count*(last_place-first_place) if near_start else 0.
 
 
-def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait, stride_share=1., hip_turn=1.):
+def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait, stride_share=1.):
     """Judge one fitted movement on both models. `scale` is the size of the stride; a stride
-    shortened by `stride_share` leaves the sideways movement at the mech's full size.
-    `hip_turn` is the share of the MW3 hips' twist and side tilt that the movement keeps."""
+    shortened by `stride_share` leaves the sideways movement at the mech's full size."""
     speed = (13. if gait == 'limp' else refs.get('ground_speed', 10.)) if gait in MOVING else 0.
     target = initialize(document, gait, speed=speed)
     stock = initialize(donor_document, gait, speed=speed)
@@ -441,13 +418,9 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 if prefix == "l" and direction == "along":
                                     allowed += start_shift_allowance(start_shift, key_count,
                                                                      places[i-1], places[i])
-                                allowed_without_hips = allowed
-                                if hip_turn < 1:
-                                    allowed += LESS_HIP_TURN_SLICE_SLIDE*project["target_height"]
                                 row = dict(frame=60*time/float(duration), side=prefix, direction=direction,
                                            slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
-                                           allowed_without_hips=float(allowed_without_hips),
-                                           mw3_at_this_size=float(size*stock_slip),
+                                           previous_frame=60*times[i-1]/float(duration),
                                            hip_travel=float(hip_t), ankle_change=float(ankle_change[column]),
                                            elapsed_seconds=(time-times[i-1])/target["mult"])
                                 slip.append(row)
@@ -456,18 +429,14 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                 previous_wd = wd
             if slip_failures:
                 failures.append(dict(lod=lod, check="stance_slip", frames=slip_failures))
-        slides = loop_slides(slip) if hip_turn < 1 else []
-        too_far = [row for row in slides if row["slide"] > row["allowed"]]
-        if too_far:
-            failures.append(dict(lod=lod, check="loop_slide", frames=too_far))
         lod_reports.append(dict(lod=lod, reach_clamps=sum(row["clamps"] for row in clamp_frames),
                                 clamp_frames=clamp_frames, gaps=gaps, length_change=length_change,
                                 minimum_sole=low.min(axis=0).tolist(), maximum_support=float(np.min(low, axis=1).max()),
-                                standing_height=float(full_height), knee_errors=bends, stance_slip=slip,
-                                slice_slide_allowance=(LESS_HIP_TURN_SLICE_SLIDE*project["target_height"]
-                                                       if hip_turn < 1 else 0.),
-                                loop_slides=slides))
-    return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
+                                standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
+    # A foot may hang a little above the ground while the MW3 mech's stands, if the other foot
+    # carries the mech. That isn't refused, but people should know about it.
+    hanging = np.where(stock_low <= 0, lowest_soles, 0.).max(axis=0)
+    return dict(accepted=not failures, hanging_feet=dict(zip("lr", np.maximum(0., hanging).tolist())), hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
                 ground_speed=speed, maximum_ground_velocity=velocity_peak,
                 loop_seconds=float(duration)/target['mult'],
                 stock_loop_seconds=float(stock['duration'])/stock['mult'],

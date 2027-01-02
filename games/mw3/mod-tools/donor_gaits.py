@@ -388,11 +388,13 @@ def keep_loop_start(donor_foot, foot, gait):
 class Adjustment:
     """What a movement needs on top of MW3's own, because the import is built differently.
 
-    `hip_turn` is the share of the hips' twist and sideways tilt that is kept. `foot_heights` gives, for "l" and "r",
-    how much higher (or, below zero, lower) each key puts the foot than MW3's movement would.
+    `hip_turn` is the share of the hips' twist and sideways tilt that is kept. `foot_heights` gives,
+    for "l" and "r", how much higher (or, below zero, lower) each key puts the foot than MW3's
+    movement would. `foot_places` gives the same for its place on the ground: sideways and along.
     """
     hip_turn: float = 1.
     foot_heights: dict | None = None
+    foot_places: dict | None = None
 
 
 NO_ADJUSTMENT = Adjustment()
@@ -442,6 +444,8 @@ def height_change_at(heights, time, duration):
 # as shares of the mech's height. Further up the change fades out, so the swing stays as it is.
 SOLE_NEAR_GROUND = .02
 SOLE_OFF_GROUND = .06
+# A raised foot may be this far above the ground while the MW3 mech's stands.
+RAISED_FOOT_LIMIT = .0025
 
 
 def sole_heights_to_match(soles, key_count, earlier, height):
@@ -459,8 +463,99 @@ def sole_heights_to_match(soles, key_count, earlier, height):
         too_high = near_ground*np.maximum(0, own-np.maximum(mw3, 0))
         too_deep = np.maximum(0, np.minimum(mw3, 0)-own)
         before = earlier[name] if earlier else np.zeros(key_count)
-        heights[name] = before-too_high+too_deep
+        # Begin and end a lowering gently, or the foot changes its speed with a jerk. It may only
+        # go deeper where that keeps the sole above the ground or above the MW3 mech's own sole.
+        gentle = -(np.roll(too_high, 1)+2*too_high+np.roll(too_high, -1))/4
+        deepest = np.minimum(0, np.minimum(mw3, 0)-own)
+        heights[name] = before+np.minimum(-too_high, np.maximum(gentle, deepest))+too_deep
     return heights
+
+
+# Keys of a planted foot may be moved over the ground by this share of the mech's height, which is
+# under two millimetres for the tallest mechs.
+FOOT_PLACE_LIMIT = .0002
+
+
+def _key_shares(time, duration, first, key_count):
+    """How much each key of the clip counts in the pose that the game plays at `time`.
+
+    The game first turns every clip into 60 keys that begin at key `first`, and plays those.
+    """
+    shares = np.zeros(key_count)
+    before, after, fraction = phase(time, duration, 60)
+    for played_key, played_share in ((before, 1-float(fraction)), (after, float(fraction))):
+        one, two, between = phase(float(duration)/60*played_key, duration, key_count)
+        shares[(one+first) % key_count] += played_share*(1-float(between))
+        shares[(two+first) % key_count] += played_share*float(between)
+    return shares
+
+
+def foot_places_without_slides(native, tracks, slides, earlier):
+    """Move the keys of planted feet a hair, so that no foot slides further than the MW3 mech's.
+
+    The game moves a foot in a straight line between two keys while the hips turn. Hips that turn
+    less than the MW3 mech's therefore bend the foot's path a little differently, although each key
+    is at the right place. A slide depends linearly on the places of the keys around it, so
+    the slide that is furthest over its limit is brought back by the smallest possible moves, until
+    none is left. `slides` holds the measured slides of the unfinished movement. Returns the new
+    places, or None if there is no answer.
+    """
+    duration, key_count = native["duration"], len(tracks["hip"][0])
+    hip_turns = [quat_matrix(turn)[:3, :3] for turn in tracks["hip"][1]]
+    places = {}
+    for side in "lr":
+        weights, distances, limits = [], [], []
+        start = earlier[side].ravel() if earlier else np.zeros(2*key_count)
+        for row in slides:
+            if row["side"] != side:
+                continue
+            weight = np.zeros((key_count, 2))
+            # A slide is the difference between the foot's place at its end and at its begin.
+            for frame, sign in ((row["frame"], 1), (row["previous_frame"], -1)):
+                time = frame*float(duration)/60
+                hips = pose(*sample(native["tracks"]["hip"], time, duration), zero_travel=True)[:3, :3]
+                for key, share in enumerate(_key_shares(time, duration, native["first"], key_count)):
+                    if share:
+                        over_ground = hips @ hip_turns[key].T
+                        # The checks measure forwards along +Z and sideways along -X.
+                        direction = over_ground[2] if row["direction"] == "along" else -over_ground[0]
+                        weight[key] += sign*share*direction[[0, 2]]
+            weight = weight.ravel()
+            if weight @ weight < 1e-12:
+                continue
+            weights.append(weight)
+            distances.append(row["hip_travel"]+row["ankle_change"]-weight @ start)
+            # Stay a little under the limit, because the keys are stored with limited precision.
+            limits.append(max(0., row["allowed"]-3e-6))
+        moved = start.copy()
+        if weights:
+            weights, distances, limits = np.array(weights), np.array(distances), np.array(limits)
+            lengths = np.sqrt((weights*weights).sum(axis=1))
+            for _ in range(5000):
+                slide = weights @ moved+distances
+                excess = (np.abs(slide)-limits)/lengths
+                worst = int(np.argmax(excess))
+                if excess[worst] <= 1e-7:
+                    break
+                moved -= weights[worst]/lengths[worst]*np.sign(slide[worst])*excess[worst]
+            else:
+                return None
+        places[side] = moved.reshape(key_count, 2)
+    return places
+
+
+def raised_feet_that_float(soles, heights, height):
+    """The moments where a foot that was raised hangs in the air while the MW3 mech's stands."""
+    floating = []
+    key_count = len(heights["l"])
+    for side, name in enumerate("lr"):
+        raised = np.interp(soles["places"], ((np.arange(key_count)-soles["first"]) % key_count)/key_count,
+                           heights[name], period=1.)
+        off_ground = np.asarray(soles["fitted"])[:, side]
+        floats = ((raised > 0) & (np.asarray(soles["stock"])[:, side] <= 0) & (off_ground > RAISED_FOOT_LIMIT*height))
+        floating.extend(dict(check="raised_foot_floats", side=side, frame=60*float(soles["places"][i]),
+                             error=float(off_ground[i])) for i in np.flatnonzero(floats))
+    return floating
 
 
 def foot_path_errors(tracks, donor_tracks, refs, scale, stride_share, adjustment=NO_ADJUSTMENT):
@@ -485,6 +580,8 @@ def foot_path_errors(tracks, donor_tracks, refs, scale, stride_share, adjustment
         expected = size*movement(refs["donor"][0], donor_tracks, name)
         if adjustment.foot_heights:
             expected[:, 1] += adjustment.foot_heights[side]
+        if adjustment.foot_places:
+            expected[:, [0, 2]] += adjustment.foot_places[side]
         errors[side] = movement(refs["target"][0], tracks, name)-expected
     return errors
 
@@ -513,6 +610,10 @@ def check_follows_donor(tracks, donor_tracks, refs, scale, stride_share, hip_dro
     without_toes = {name for name in donor_tracks if "toe" not in name}
     require(without_toes <= tracks.keys() <= donor_tracks.keys(),
             "The movement moves other parts than on the MW3 mech.", gait)
+    if adjustment.foot_places:
+        furthest = max(float(np.abs(places).max()) for places in adjustment.foot_places.values())
+        require(furthest <= FOOT_PLACE_LIMIT*refs["height"],
+                "The feet would have to move too far to stop sliding.", gait, distance_moved=furthest)
     donor_hips, hips = donor_tracks["hip"][0], tracks["hip"][0]
     require(len(hips) == len(donor_hips), "The movement has another number of keys.", gait)
 
@@ -615,6 +716,8 @@ def transfer(document, refs, scale, gait, *, stride_share=1., hip_drop=0., adjus
             wt[:3] += np.array([scale, scale, stride_scale])*(wd[:3]-gd0[:3])
             if adjustment.foot_heights:
                 wt[1] += adjustment.foot_heights[side][i]
+            if adjustment.foot_places:
+                wt[[0, 2]] += adjustment.foot_places[side][i]
             output[name][0][i] = (np.linalg.inv(pt) @ wt)[:3]
     if gait in MOVING:
         keep_loop_start(source["lfoot"][0], output["lfoot"][0], gait)
@@ -803,8 +906,8 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
 
     The legs are never stretched. If they are too short, the body is carried a little lower,
     by at most a tenth of the hip height. If a sole then leaves the ground or digs in where the
-    MW3 mech's doesn't, that foot alone is moved up or down. If that isn't enough, the stride gets
-    shorter. Wide hips turn less only if the movement can't be fitted with the MW3 mech's full turn.
+    MW3 mech's doesn't, that foot alone is moved up or down. If a planted foot slides further than
+    the MW3 mech's, its keys are moved a hair. If that isn't enough, the stride gets shorter. Wide hips turn less only if the movement can't be fitted with the MW3 mech's full turn.
     """
     for narrower in (False, True):
         # A standing mech's hips don't turn.
@@ -816,28 +919,45 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
         for reduction in range(11):
             stride_share = 1-.05*reduction
             adjustment = Adjustment(hip_turn)
-            for refinement in range(1+SOLE_REFINEMENTS):
-                fitted, soles = _lower_body_until_legs_reach(
+            refinements = dict(heights=0, places=0)
+            while True:
+                fitted, refused = _lower_body_until_legs_reach(
                     motion, refs, gait, chicken, hip_height, failures, check_visual,
                     stride_share, adjustment)
                 if fitted is not None:
                     return fitted
-                if soles is None or gait == "stand":
+                if refused is None or gait == "stand":
                     break
-                heights = sole_heights_to_match(soles, motion["frame_count"],
-                                                adjustment.foot_heights, refs["height"])
-                adjustment = replace(adjustment, foot_heights=heights)
+                document, visual = refused
+                checks = {row["check"] for row in visual["failures"]}
+                if checks & SOLE_CHECKS and refinements["heights"] < FOOT_REFINEMENTS:
+                    refinements["heights"] += 1
+                    heights = sole_heights_to_match(visual["soles"], motion["frame_count"],
+                                                    adjustment.foot_heights, refs["height"])
+                    adjustment = replace(adjustment, foot_heights=heights)
+                elif checks == {"stance_slip"} and refinements["places"] < FOOT_REFINEMENTS:
+                    refinements["places"] += 1
+                    # Both models have the same pivots, so their feet slide the same.
+                    places = foot_places_without_slides(
+                        initialize(document, gait, speed=visual["ground_speed"]),
+                        decode_motion(document, gait)[0], visual["lods"][0]["stance_slip"],
+                        adjustment.foot_places)
+                    if places is None:
+                        break
+                    adjustment = replace(adjustment, foot_places=places)
+                else:
+                    break
     return None
 
 
-# Moving a foot changes where its sole is between the keys too, so the heights are measured again.
-SOLE_REFINEMENTS = 3
+# A moved foot is somewhere else between the keys too, so the result is measured again.
+FOOT_REFINEMENTS = 3
 SOLE_CHECKS = {"ground_support", "sole_penetration"}
 
 
 def _lower_body_until_legs_reach(motion, refs, gait, chicken, hip_height, failures, check_visual,
                                  stride_share, adjustment):
-    """Returns (fitted movement, None), or (None, sole heights) if the soles are at fault."""
+    """Returns (fitted movement, None), or (None, (clip, its visual check)) if that check refused it."""
     scale = refs["s0"]
     for percent in range(11):
         # A standing mech must keep its height, or it would sink when it stops.
@@ -845,26 +965,38 @@ def _lower_body_until_legs_reach(motion, refs, gait, chicken, hip_height, failur
             break
         hip_drop = percent/100*hip_height
         attempt = dict(scale=scale, hip_drop=hip_drop, reduction=1-stride_share,
-                       hip_turn=adjustment.hip_turn, feet_moved=bool(adjustment.foot_heights))
+                       hip_turn=adjustment.hip_turn, feet_raised_or_lowered=bool(adjustment.foot_heights),
+                       feet_moved_over_ground=bool(adjustment.foot_places))
+        refused = None
         try:
             document = transfer(motion, refs, scale, gait, stride_share=stride_share,
                                 hip_drop=hip_drop, adjustment=adjustment)
             report = validate(document, motion, refs, scale, gait, chicken, stride_share=stride_share,
                               hip_drop=hip_drop, adjustment=adjustment)
-            visual = check_visual(document, scale*stride_share, stride_share, adjustment.hip_turn)
-            soles = visual.pop("soles", None)
-            if visual["accepted"]:
+            visual = check_visual(document, scale*stride_share, stride_share)
+            if adjustment.foot_heights:
+                visual["failures"].extend(raised_feet_that_float(visual["soles"], adjustment.foot_heights, refs["height"]))
+            if not visual["failures"]:
+                visual.pop("soles", None)
                 moved = {side: dict(raised=max(0., float(heights.max())), lowered=max(0., -float(heights.min())))
                          for side, heights in (adjustment.foot_heights or {}).items()}
-                return (document, dict(report, **attempt, foot_height_changes=moved, visual=visual)), None
+                largest_move = max((float(np.abs(places).max()) for places in (adjustment.foot_places or {}).values()),
+                                   default=0.)
+                return (document, dict(report, **attempt, foot_height_changes=moved,
+                                       foot_place_change=largest_move, visual=visual)), None
             error = GaitError(gait, "Visual gait check failed.", failures=visual["failures"])
+            refused = document, visual
         except GaitError as refusal:
-            error, soles = refusal, None
+            error = refusal
         failures.append({**attempt, **error.record})
         checks = {row["check"] for row in error.record.get("failures", ())}
-        if "distance" in error.record or checks == {"reach_clamps"}:
+        # A leg that can't reach also drags its planted foot, and a moved foot needs a little more
+        # reach. So look at the slides of an adjusted movement only once its legs are long enough.
+        adjusted = adjustment != NO_ADJUSTMENT
+        only_out_of_reach = checks == {"reach_clamps"} or (adjusted and checks == {"reach_clamps", "stance_slip"})
+        if "distance" in error.record or only_out_of_reach:
             continue
-        return None, soles if checks & SOLE_CHECKS else None
+        return None, refused
     return None, None
 
 
@@ -923,15 +1055,16 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
     hip_height = abs(project["rig"]["bones"][0]["rest"][11])
     for gait in gaits:
         fitted = fit_movement(motions[gait], refs, gait, chicken, hip_height, failures,
-                              lambda document, scale, stride_share, hip_turn: check_visual(
+                              lambda document, scale, stride_share: check_visual(
                                   project, document, motions[gait], refs, scenes, scale, 0., gait,
-                                  stride_share, hip_turn))
+                                  stride_share))
         if fitted is None:
             break
         generated[gait], reports[gait] = fitted
     accepted = None
     if len(generated) == len(gaits):
-        changed = any(row["hip_drop"] or row["reduction"] for row in reports.values())
+        changed = any(row["hip_drop"] or row["reduction"] or row["hip_turn"] < 1 or row["foot_height_changes"]
+                      or row["foot_place_change"] for row in reports.values())
         accepted = dict(version=1, accepted=True, s0=refs["s0"], confirmation_required=changed,
                         movements=reports, attempts=failures, complete=tuple(gaits) == GAITS,
                         transitions=transitions, left_out=left_out)
