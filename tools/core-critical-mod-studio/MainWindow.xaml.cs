@@ -17,13 +17,19 @@ public partial class MainWindow : Window
         InitializeComponent();
         PickFolder = ShowFolderPicker;
         AskToSaveChanges = ShowSaveQuestion;
+        AskNewProject = () =>
+        {
+            var dialog = new NewProjectWindow { Owner = this };
+            return dialog.ShowDialog() == true ? dialog.Options : null;
+        };
         MechEditor.BusyChanged += () => ProjectMenu.IsEnabled = !MechEditor.IsBusy;
         MechEditor.ProjectOpened += ShowProjectTitle;
     }
 
-    // Checks replace these two dialogs, which would otherwise wait for a person.
+    // Checks replace these dialogs, which would otherwise wait for a person.
     internal Func<string, string?> PickFolder { get; set; }
     internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
+    internal Func<NewProjectOptions?> AskNewProject { get; set; }
 
     private void MinimizeWindow(object sender, RoutedEventArgs e) =>
         WindowState = WindowState.Minimized;
@@ -53,9 +59,14 @@ public partial class MainWindow : Window
         MechEditor.StartViewer();
     }
 
-    private async void NewMechProject(object sender, RoutedEventArgs e) =>
+    private async void NewMechProject(object sender, RoutedEventArgs e)
+    {
+        if (MechEditor.IsBusy || !ConfirmDiscard()) return;
+        var options = AskNewProject();
+        if (options is null) return;
         await ReplaceProjectAsync("Choose an empty folder for the new project",
-            (folder, layout) => MechProject.Create(folder, layout.TemplatePath, layout.InstallRoot));
+            (folder, layout) => options.Create(folder, layout), askToSave: false);
+    }
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
         await ReplaceProjectAsync("Open a mech project folder",
@@ -64,9 +75,9 @@ public partial class MainWindow : Window
     // The current project stays open, with its edits, until its replacement has been read.
     // Changes are offered for saving first because the user may reopen the same folder.
     private async Task ReplaceProjectAsync(
-        string pickerTitle, Func<string, ModStudioLayout, MechProject> readProject)
+        string pickerTitle, Func<string, ModStudioLayout, MechProject> readProject, bool askToSave = true)
     {
-        if (MechEditor.IsBusy || !ConfirmDiscard()) return;
+        if (MechEditor.IsBusy || (askToSave && !ConfirmDiscard())) return;
         var folder = PickFolder(pickerTitle);
         if (folder is null) return;
         try
