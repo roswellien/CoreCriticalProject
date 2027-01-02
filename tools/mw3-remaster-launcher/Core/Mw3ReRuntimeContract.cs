@@ -85,6 +85,9 @@ public sealed class Mw3ReRuntimeContract
     /// <summary>The runtime takes <c>--cc-night-visibility LEVEL</c> (#1283).</summary>
     public bool SupportsNightVisibility => Capabilities.TryGetValue("night-visibility", out var versions) &&
         versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-ammo-multiplier 0.5|1|1.5|2|3</c> (#1446).</summary>
+    public bool SupportsAmmoMultiplier =>
+        Capabilities.TryGetValue("ammo-multiplier", out var versions) && versions.Contains(1);
     /// <summary>The runtime takes <c>--cc-upscaler off|fsr</c> and FSR's options (#869).</summary>
     public bool SupportsFsrUpscaling =>
         Capabilities.TryGetValue("fsr-upscaling", out var versions) &&

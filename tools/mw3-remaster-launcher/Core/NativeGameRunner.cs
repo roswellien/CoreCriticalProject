@@ -463,6 +463,9 @@ public sealed class NativeGameRunner
                 SupportsPerformanceMonitor = contract.SupportsPerformanceMonitor,
                 NightVisibility = settings.NightVisibility,
                 SupportsNightVisibility = contract.SupportsNightVisibility,
+                // An unknown saved value plays at 1x instead of stopping the launch (#1446).
+                AmmoMultiplier = GraphicsPreferences.SavedAmmoMultiplier(settings),
+                SupportsAmmoMultiplier = contract.SupportsAmmoMultiplier,
                 DaytimeLighting = settings.DaytimeLighting && settings.DynamicLighting,
                 SupportsDaytimeLighting = contract.SupportsDaytimeLighting,
                 Upscaler = upscaling.Upscaler,

@@ -284,6 +284,7 @@ static class NativeRuntimeLayoutChecks
             CheckMissileExhaustProjection(root, descriptor);
             CheckPerformanceMonitorProjection(root, descriptor);
             CheckNightVisibilityProjection(root, descriptor);
+            CheckAmmoMultiplierProjection(root, descriptor);
             CheckDaytimeLightingProjection(root, descriptor);
             CheckUpscalingProjection(root, descriptor);
             CheckOptionalEffectsContractAndProjection(root, descriptor);
@@ -1404,6 +1405,57 @@ static class NativeRuntimeLayoutChecks
                         .Any(item => item!["feature"]!.GetValue<string>() == "night_visibility");
                     if (reported != (level != "off" && !supported))
                         throw new Exception("A missing Night Visibility setting was not reported to the player.");
+                }
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #1446: the saved ammo multiplier reaches a runtime that declares it. An older runtime never
+    /// gets the unknown option, and the launch says why the setting is missing.
+    /// </summary>
+    private static void CheckAmmoMultiplierProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("ammo-multiplier");
+                else candidate["capabilities"]!["ammo-multiplier"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsAmmoMultiplier != supported)
+                    throw new Exception("Ammo multiplier capability version was not respected.");
+                foreach (var multiplier in new[] { "0.5", "1", "1.5", "2", "3" })
+                {
+                    var settings = new LauncherSettings { AmmoMultiplier = multiplier };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "ammo-multiplier-data")),
+                        "ammo-multiplier-test");
+                    // The fields are sent when the value is not the default or the runtime has it.
+                    var previewNode = JsonNode.Parse(json)!["preview"]!.AsObject();
+                    var fieldsSent = previewNode.ContainsKey("ammo_multiplier");
+                    if (fieldsSent != (multiplier != "1" || supported))
+                        throw new Exception("Ammo request fields did not follow the setting.");
+                    if (fieldsSent &&
+                        (previewNode["ammo_multiplier"]!.GetValue<string>() != multiplier ||
+                         previewNode["supports_ammo_multiplier"]!.GetValue<bool>() != supported))
+                        throw new Exception("Ammo multiplier request fields carried wrong values.");
+                    var plan = RunMw3RePlanner(json);
+                    var argv = plan["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
+                    var flag = argv.IndexOf("--cc-ammo-multiplier");
+                    if ((flag >= 0) != supported || (supported && argv[flag + 1] != multiplier))
+                        throw new Exception("Ammo argv did not follow the setting and runtime.");
+                    var reported = plan["skipped_features"]!.AsArray()
+                        .Any(item => item!["feature"]!.GetValue<string>() == "ammo_multiplier");
+                    if (reported != (multiplier != "1" && !supported))
+                        throw new Exception("A missing Ammo setting was not reported.");
                 }
             }
         }

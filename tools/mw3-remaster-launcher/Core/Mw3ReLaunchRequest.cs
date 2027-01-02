@@ -75,6 +75,9 @@ public sealed record Mw3RePreviewOptions
     public bool SupportsPerformanceMonitor { get; init; }
     public string NightVisibility { get; init; } = "off";
     public bool SupportsNightVisibility { get; init; }
+    /// <summary>#1446: campaign ammo multiplier; "1" keeps the original counts.</summary>
+    public string AmmoMultiplier { get; init; } = "1";
+    public bool SupportsAmmoMultiplier { get; init; }
     public bool DaytimeLighting { get; init; }
     public bool SupportsDaytimeLighting { get; init; }
     /// <summary>Which upscaler draws the world: "off" or "fsr" (#869).</summary>
@@ -227,6 +230,11 @@ public static class Mw3ReLaunchRequest
         {
             previewNode["night_visibility"] = preview.NightVisibility;
             previewNode["supports_night_visibility"] = preview.SupportsNightVisibility;
+        }
+        if (preview.AmmoMultiplier != "1" || preview.SupportsAmmoMultiplier)
+        {
+            previewNode["ammo_multiplier"] = preview.AmmoMultiplier;
+            previewNode["supports_ammo_multiplier"] = preview.SupportsAmmoMultiplier;
         }
         if (preview.DaytimeLighting || preview.SupportsDaytimeLighting)
         {
