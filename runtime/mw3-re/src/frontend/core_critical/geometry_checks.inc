@@ -1327,6 +1327,31 @@ std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window
     }
     context.damage_tint_rgb[1] = 0.f;
     context.damage_tint_weight = 0.f;
+    if (!cpu_reference) {
+        auto growth_renderer = make_check_renderer(window, backend, {}, options);
+        growth_renderer->set_viewport(0, 0, 32, 32);
+        growth_renderer->begin_scene();
+        const auto before = growth_renderer->geometry_statistics();
+        auto storage = growth_renderer->scene_binding_statistics();
+        unsigned draw_reallocations = 0, order_reallocations = 0;
+        for (unsigned i = 0; i < 1024; ++i) {
+            require(growth_renderer->submit_model_geometry(source, context, {material}, {}) ==
+                        cc::geometry::Submission::submitted,
+                    "Opaque repeated submission refused");
+            const auto next = growth_renderer->scene_binding_statistics();
+            draw_reallocations += next.draw_capacity != storage.draw_capacity;
+            order_reallocations += next.order_capacity != storage.order_capacity;
+            storage = next;
+        }
+        const auto after = growth_renderer->geometry_statistics();
+        require(after.direct_model_draws == before.direct_model_draws + 1024 &&
+                    after.staged_model_draws == before.staged_model_draws &&
+                    draw_reallocations <= 24 && order_reallocations <= 24,
+                "Opaque models staged draws or grew scene storage linearly");
+        growth_renderer->end_scene();
+        std::printf("Opaque direct path: 1024 submissions, %u/%u draw/order reallocations\n",
+                    draw_reallocations, order_reallocations);
+    }
     const auto frame = [&](const cc::geometry::Fog &fog = cc::geometry::Fog{}) {
         renderer->begin_scene();
         renderer->clear(true, 0, 0, 0);
@@ -2401,4 +2426,716 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
         strict->end_scene();
     }
     std::printf("Real-backend GPU screen-2D pixel identity, batching, fallback and strict checks pass\n");
+}
+
+// Independent TL draws supply their own state. This compares the production
+// GPU range/queue adapter against a separately authored CPU route, so a shared
+// wrong alpha/depth state cannot make both sides pass.
+void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend,
+                              bool versions_only = false) {
+    auto *previous = zvid::render3d();
+    int original_width{}, original_height{};
+    SDL_GetWindowSize(window, &original_width, &original_height);
+    struct Restore {
+        platform::Render3D *previous;
+        SDL_Window *window;
+        int width, height;
+        ~Restore() {
+            zvid::set_render3d(previous);
+            SDL_SetWindowSize(window, width, height);
+            SDL_PumpEvents();
+        }
+    } restore{previous, window, original_width, original_height};
+    if (!versions_only)
+    for (bool lighting_on : {false, true})
+        for (unsigned extent : {32U, 64U})
+            for (uint32_t colour : {0xffffffffU, 0xffa16f35U})
+                for (unsigned alpha : {0U, 85U, 255U}) {
+                    std::array<std::vector<uint32_t>, 2> images;
+                    for (unsigned gpu = 0; gpu < 2; ++gpu) {
+                        sdlfe::CoreCriticalAssets options;
+                        options.geometry = "partial";
+                        if (lighting_on) {
+                            options.lighting = "normal";
+                            options.dynamic_lighting_explicit = true;
+                            options.dynamic_lighting = true;
+                        }
+                        SDL_SetWindowSize(window, 32, 32);
+                        SDL_PumpEvents();
+                        auto renderer = make_check_renderer(window, backend, {}, options);
+                        renderer->set_viewport(0, 0, 32, 32);
+                        zvid::set_render3d(renderer.get());
+                        renderer->begin_scene();
+                        renderer->clear(true, 0, 0, 255);
+                        const uint8_t texel[]{255, 0, 0, uint8_t(alpha)};
+                        mw34::materials::set_active_surface_key({1, 1, 0, 0x598a8});
+                        const auto handle = renderer->create_texture(1, 1, texel, 0);
+                        mw34::materials::clear_active_surface_key();
+                        const float positions[]{-1, -1, 2, 1, -1, 2, 1, 1, 2, -1, 1, 2};
+                        const uint32_t indices[]{3, 2, 1, 0};
+                        const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
+                        auto resource = cc::geometry::register_resource(
+                            positions, 4, nullptr, 0, {{4, indices, nullptr, uv, false, true}});
+                        std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+                        platform::ModelDrawContext context;
+                        context.model_to_camera = context.model_to_world = matrix.data();
+                        context.ordinary = true;
+                        context.static_scenery = true; // Alpha must still remain reactive.
+                        context.near_z = context.clip_near = 1;
+                        context.far_z = 10;
+                        context.fx_near = context.fy_near = 16;
+                        const unsigned offset = extent == 64 ? 34 : 0;
+                        context.cx = context.cy = float(16 + offset);
+                        int32_t key;
+                        const float depth = .5f;
+                        std::memcpy(&key, &depth, 4);
+                        const std::vector<cc::geometry::TransparentPiece> pieces{{0, 0, 6, 4, key}};
+                        context.transparent_pieces = &pieces;
+                        cc::geometry::Material material;
+                        material.texture = handle;
+                        material.transparent = true;
+                        material.color = colour;
+                        if (gpu) {
+                            auto &queue = zvid::transparent_queue();
+                            auto cut_pieces = pieces;
+                            cut_pieces[0].native_colour_clip = true;
+                            auto cut_context = context;
+                            cut_context.transparent_pieces = &cut_pieces;
+                            const auto before_cut = renderer->scene_binding_statistics();
+                            require(
+                                renderer->submit_model_geometry(resource, cut_context, {material},
+                                                                {}) ==
+                                        cc::geometry::Submission::unsupported &&
+                                    renderer->last_model_submission_refusal() ==
+                                        cc::geometry::CpuReason::transparent_native_colour_clip &&
+                                    renderer->scene_binding_statistics().draws ==
+                                        before_cut.draws &&
+                                    queue.count == 0,
+                                "Native colour cut escaped backend atomic refusal");
+                            queue.count = zvid::TransparentQueue::kMaxPolys;
+                            const auto before = renderer->scene_binding_statistics();
+                            auto mixed_resource = cc::geometry::register_resource(
+                                positions, 4, nullptr, 0,
+                                {{4, indices, nullptr, uv, false, true},
+                                 {4, indices, nullptr, uv, false, true}});
+                            auto mixed_pieces = pieces;
+                            mixed_pieces.front().polygon = 1;
+                            mixed_pieces.front().first = mixed_resource->ranges.back().first;
+                            auto mixed_context = context;
+                            mixed_context.transparent_pieces = &mixed_pieces;
+                            auto opaque_material = material;
+                            opaque_material.transparent = false;
+                            require(
+                                renderer->submit_model_geometry(mixed_resource, mixed_context,
+                                                                {opaque_material, material}, {}) ==
+                                        cc::geometry::Submission::unsupported &&
+                                    renderer->last_model_submission_refusal() ==
+                                        cc::geometry::CpuReason::transparent_queue_capacity &&
+                                    renderer->scene_binding_statistics().draws == before.draws &&
+                                    renderer->scene_binding_statistics().commands ==
+                                        before.commands &&
+                                    queue.count == zvid::TransparentQueue::kMaxPolys,
+                                "Full sorted queue committed the opaque part of a mixed model");
+                            require(renderer->submit_model_geometry(resource, context, {material},
+                                                                    {}) ==
+                                            cc::geometry::Submission::unsupported &&
+                                        renderer->last_model_submission_refusal() ==
+                                            cc::geometry::CpuReason::transparent_queue_capacity &&
+                                        renderer->scene_binding_statistics().draws ==
+                                            before.draws &&
+                                        queue.count == zvid::TransparentQueue::kMaxPolys,
+                                    "Alpha backend refused after partial scene or queue insertion");
+                            queue.count = 0;
+                            require(renderer->submit_model_geometry(resource, context, {material},
+                                                                    {}) ==
+                                            cc::geometry::Submission::submitted &&
+                                        queue.count == 1 && queue.vertex_count == 4,
+                                    "Alpha production range did not enter the native queue");
+                            require(renderer->geometry_statistics().transparent_gpu_pieces == 0,
+                                    "Queued alpha was counted as emitted before native flush");
+                            const auto snapshots =
+                                renderer->geometry_statistics().transparent_texture_snapshots;
+                            require(snapshots == 1, "First sorted texture snapshot was not unique");
+                            // Retire every warmup lease. An unchanged texture must
+                            // still reuse its immutable snapshot next frame.
+                            zvid::flush_transparent();
+                            renderer->drain();
+                            renderer->clear(true, 0, 0, 255);
+                            require(renderer->submit_model_geometry(resource, context, {material},
+                                                                    {}) ==
+                                            cc::geometry::Submission::submitted &&
+                                        queue.count == 1 && queue.vertex_count == 4 &&
+                                        renderer->geometry_statistics().transparent_texture_snapshots ==
+                                            snapshots,
+                                    "Sorted texture snapshot was copied again after lease retirement");
+                            // Force a real Scene flush and release before native queue emission.
+                            // The packet must own both its geometry and original texture version.
+                            std::vector<uint32_t> interim;
+                            int w{}, h{};
+                            require(renderer->read_back(&interim, &w, &h),
+                                    "Alpha lifetime fixture could not flush");
+                            if (lighting_on) {
+                                using Hook = cc_mw3_re::testing::RigidCaptureTestHook;
+                                auto opaque_material = material;
+                                opaque_material.transparent = false;
+                                (void)Hook::native_geometry_admissions(
+                                    *renderer, resource, context, {opaque_material});
+                                require(Hook::texture_cache_state(*renderer, handle) ==
+                                            std::array<bool, 2>{true, true},
+                                        "Sorted snapshot and remembered surface were not both live");
+                                // The queued draw must retain the old red texture while a real
+                                // update discards both caches of the slot's published content.
+                                const uint8_t updated[]{0, 255, 0, uint8_t(alpha)};
+                                renderer->update_texture(handle, 1, 1, updated);
+                                require(Hook::texture_cache_state(*renderer, handle) ==
+                                            std::array<bool, 2>{false, false},
+                                        "Texture update retained a surface answer or sorted snapshot");
+                            }
+                            renderer->release_texture(handle);
+                            resource.reset();
+                            renderer->flush();
+                            SDL_SetWindowSize(window, int(extent), int(extent));
+                            SDL_PumpEvents();
+                            renderer->set_viewport(0, 0, int(extent), int(extent));
+                            renderer->clear(true, 0, 0, 255);
+                            // A nearer opaque occluder must survive alpha drawn later.
+                            platform::DrawState foreground;
+                            quad(*renderer, 18 + offset, 22 + offset, .75f, 0xff00ffff, foreground);
+                            zvid::flush_transparent();
+                            require(queue.count == 0 && queue.vertex_count == 0,
+                                    "Alpha intermediate flush retained its queue");
+                        } else {
+                            renderer->flush();
+                            SDL_SetWindowSize(window, int(extent), int(extent));
+                            SDL_PumpEvents();
+                            renderer->set_viewport(0, 0, int(extent), int(extent));
+                            renderer->clear(true, 0, 0, 255);
+                            // A nearer opaque occluder must survive alpha drawn later.
+                            platform::DrawState foreground;
+                            quad(*renderer, 18 + offset, 22 + offset, .75f, 0xff00ffff, foreground);
+                            const float shift = float(offset);
+                            const platform::TLVertex vertices[]{
+                                {8 + shift, 8 + shift, .5f, .5f, colour, 0xff000000, 0, 0},
+                                {24 + shift, 8 + shift, .5f, .5f, colour, 0xff000000, 1, 0},
+                                {24 + shift, 24 + shift, .5f, .5f, colour, 0xff000000, 1, 1},
+                                {8 + shift, 24 + shift, .5f, .5f, colour, 0xff000000, 0, 1}};
+                            platform::DrawState state;
+                            state.texture = handle;
+                            state.blend = state.alpha_modulate = true;
+                            state.depth_write = false;
+                            state.queue = platform::DrawQueue::Transparent;
+                            renderer->draw(platform::Primitive::kFan, vertices, 4, state);
+                        }
+                        // A later opaque surface behind the alpha proves it never wrote depth.
+                        platform::DrawState opaque;
+                        quad(*renderer, 12 + offset, 20 + offset, .25f, 0xff00ff00, opaque);
+                        renderer->end_scene();
+                        int width{}, height{};
+                        require(renderer->read_back(&images[gpu], &width, &height) &&
+                                    width == int(extent) && height == int(extent),
+                                "Alpha pixel fixture lost output extent");
+                        require(images[gpu][(16 + offset) * extent + 16 + offset] == 0xff00ff00,
+                                "Sorted model alpha wrote depth or disabled reversed-Z testing");
+                        require(images[gpu][(19 + offset) * extent + 19 + offset] == 0xff00ffff,
+                                "Sorted model alpha ignored the nearer opaque occluder's depth");
+                        require(renderer->geometry_statistics().transparent_gpu_pieces == gpu * 2,
+                                "Type-4 GPU emission counter confused native CPU and GPU draws");
+                        const auto witness = images[gpu][(10 + offset) * extent + 10 + offset];
+                        require(
+                            alpha == 0     ? (witness & 0xffffff) == 0xff
+                            : alpha == 255 ? (witness & 0xffffff) == (colour & 0xff0000)
+                                           : ((witness >> 16) & 255) > 0 && (witness & 255) > 0,
+                            "Alpha zero/full/fractional texel lost its native blended coverage");
+                        zvid::set_render3d(nullptr);
+                    }
+                    if (images[0] != images[1]) {
+                        const auto mismatch =
+                            std::mismatch(images[0].begin(), images[0].end(), images[1].begin());
+                        const auto pixel = std::size_t(mismatch.first - images[0].begin());
+                        std::fprintf(
+                            stderr,
+                            "Sorted alpha parity: lighting=%u alpha=%u extent=%u pixel=(%zu,%zu) "
+                            "CPU=%08x GPU=%08x\n",
+                            unsigned(lighting_on), alpha, extent, pixel % extent, pixel / extent,
+                            *mismatch.first, *mismatch.second);
+                    }
+                    require(images[0] == images[1], "Sorted GPU alpha differs from the independent "
+                                                    "CPU route at an exact pixel");
+                }
+    for (bool reuse_handle : {false, true}) {
+        std::array<std::vector<uint32_t>, 2> version_images;
+        for (unsigned gpu = 0; gpu < 2; ++gpu) {
+            sdlfe::CoreCriticalAssets options;
+            options.geometry = "partial";
+            SDL_SetWindowSize(window, 32, 32);
+            SDL_PumpEvents();
+            auto renderer = make_check_renderer(window, backend, {}, options);
+            renderer->set_viewport(0, 0, 32, 32);
+            zvid::set_render3d(renderer.get());
+            renderer->begin_scene();
+            renderer->clear(true, 0, 0, 255);
+            const uint8_t red[]{255, 0, 0, 255};
+            const uint8_t green[]{0, 255, 0, 255, 0, 255, 0, 255,
+                                  0, 255, 0, 255, 0, 255, 0, 255};
+            const auto red_handle = renderer->create_texture(1, 1, red, 0);
+            const float positions[]{-.5f, -.5f, 2, .5f, -.5f, 2, .5f, .5f, 2, -.5f, .5f, 2};
+            const uint32_t indices[]{3, 2, 1, 0};
+            const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
+            auto resource = cc::geometry::register_resource(
+                positions, 4, nullptr, 0, {{4, indices, nullptr, uv, false, true}});
+            std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+            platform::ModelDrawContext context;
+            context.model_to_camera = context.model_to_world = matrix.data();
+            context.ordinary = true;
+            context.near_z = context.clip_near = 1;
+            context.far_z = 10;
+            context.fx_near = context.fy_near = context.cy = 16;
+            const std::vector<cc::geometry::TransparentPiece> pieces{{0, 0, 6, 4, 0x3f000000}};
+            context.transparent_pieces = &pieces;
+            cc::geometry::Material material;
+            material.texture = red_handle;
+            material.transparent = true;
+            material.color = 0xffffffff;
+            const auto emit = [&](int handle, float centre) {
+                if (gpu) {
+                    context.cx = centre;
+                    material.texture = handle;
+                    require(renderer->submit_model_geometry(resource, context, {material}, {}) ==
+                                cc::geometry::Submission::submitted,
+                            "Retained texture version did not queue");
+                } else {
+                    const platform::TLVertex vertices[]{
+                        {centre - 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 0, 0},
+                        {centre + 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 1, 0},
+                        {centre + 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 1, 1},
+                        {centre - 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 0, 1}};
+                    platform::DrawState draw;
+                    draw.texture = handle;
+                    draw.blend = draw.alpha_modulate = true;
+                    draw.depth_write = false;
+                    draw.queue = platform::DrawQueue::Transparent;
+                    renderer->draw(platform::Primitive::kFan, vertices, 4, draw);
+                }
+            };
+            emit(red_handle, 8);
+            int green_handle;
+            if (!gpu) {
+                green_handle = renderer->create_texture(reuse_handle ? 2 : 1,
+                                                       reuse_handle ? 2 : 1, green, 0);
+            } else if (reuse_handle) {
+                renderer->release_texture(red_handle);
+                green_handle = renderer->create_texture(2, 2, green, 0);
+                require(green_handle == red_handle, "Texture reuse witness did not reuse its slot");
+            } else {
+                renderer->update_texture(red_handle, 1, 1, green);
+                green_handle = red_handle;
+            }
+            emit(green_handle, 24);
+            if (gpu) {
+                require(zvid::transparent_queue().count == 2,
+                        "Texture update prematurely flushed the native queue");
+                zvid::flush_transparent();
+            }
+            renderer->end_scene();
+            int width{}, height{};
+            require(renderer->read_back(&version_images[gpu], &width, &height) &&
+                        width == 32 && height == 32 &&
+                        version_images[gpu][16 * 32 + 8] == 0xffff0000 &&
+                        version_images[gpu][16 * 32 + 24] == 0xff00ff00,
+                    "One native flush aliased retained red/green texture versions");
+            zvid::set_render3d(nullptr);
+        }
+        require(version_images[0] == version_images[1],
+                "Retained texture versions differ from independent exact TL pixels");
+    }
+    {
+        // A queued piece drawn into a scene that started after it was queued, then its texture
+        // changes and an ordinary draw uses the new version.
+        sdlfe::CoreCriticalAssets options;
+        options.geometry = "partial";
+        auto renderer = make_check_renderer(window, backend, {}, options);
+        renderer->set_viewport(0, 0, 32, 32);
+        zvid::set_render3d(renderer.get());
+        renderer->begin_scene();
+        renderer->clear(true, 0, 0, 255);
+        const uint8_t red[]{255, 0, 0, 255};
+        const uint8_t green[]{0, 255, 0, 255};
+        const auto handle = renderer->create_texture(1, 1, red, 0);
+        const auto other = renderer->create_texture(1, 1, red, 0);
+        const auto draw_quad = [&](int texture, float centre) {
+            const platform::TLVertex vertices[]{
+                {centre - 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 0, 0},
+                {centre + 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 1, 0},
+                {centre + 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 1, 1},
+                {centre - 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 0, 1}};
+            platform::DrawState draw;
+            draw.texture = texture;
+            draw.blend = draw.alpha_modulate = true;
+            draw.depth_write = false;
+            draw.queue = platform::DrawQueue::Transparent;
+            renderer->draw(platform::Primitive::kFan, vertices, 4, draw);
+        };
+        const float positions[]{-.5f, -.5f, 2, .5f, -.5f, 2, .5f, .5f, 2, -.5f, .5f, 2};
+        const uint32_t indices[]{3, 2, 1, 0};
+        const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
+        auto resource = cc::geometry::register_resource(positions, 4, nullptr, 0,
+                                                        {{4, indices, nullptr, uv, false, true}});
+        std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        platform::ModelDrawContext context;
+        context.model_to_camera = context.model_to_world = matrix.data();
+        context.ordinary = true;
+        context.near_z = context.clip_near = 1;
+        context.far_z = 10;
+        context.fx_near = context.fy_near = context.cy = 16;
+        context.cx = 8;
+        const std::vector<cc::geometry::TransparentPiece> pieces{{0, 0, 6, 4, 0x3f000000}};
+        context.transparent_pieces = &pieces;
+        cc::geometry::Material material;
+        material.texture = handle;
+        material.transparent = true;
+        material.color = 0xffffffff;
+        require(renderer->submit_model_geometry(resource, context, {material}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Texture change witness did not queue its model");
+        draw_quad(other, 24);
+        renderer->update_texture(other, 1, 1, red); // starts a new scene
+        zvid::flush_transparent();
+        renderer->update_texture(handle, 1, 1, green);
+        draw_quad(handle, 24);
+        renderer->end_scene();
+        std::vector<uint32_t> image;
+        int width{}, height{};
+        require(renderer->read_back(&image, &width, &height) && width == 32 && height == 32 &&
+                    image[16 * 32 + 8] == 0xffff0000 && image[16 * 32 + 24] == 0xff00ff00,
+                "A texture change after a queued piece was drawn changed that piece");
+        zvid::set_render3d(nullptr);
+    }
+    std::puts("Retained texture versions: red/update/green and differently sized handle reuse exact");
+    if (!versions_only)
+    std::puts("Sorted model alpha: exact independent CPU pixels, 0/85/255 texels, queue capacity "
+              "and flush ownership passed; persistent texture snapshot reuse after lease retirement");
+}
+
+// The oracle is the real native draw table and queue, not emit_reference_geometry.
+// Explicit packed values on the GPU side independently exercise its byte contract.
+// Real model admission separately refuses lighting/fog/varying source attributes
+// that the early boundary cannot prove (test_geometry_handoff.cpp).
+void check_native_transparent_colours(SDL_Window *window, sdlfe::RendererBackend backend) {
+    auto *previous = zvid::render3d();
+    const auto buffers = zvid::draw_buffers();
+    const auto device = zvid::device_state();
+    const auto state = zvid::draw_state();
+    const auto point = zvid::point_light();
+    const auto fixes = zfix::options();
+    struct Restore {
+        std::function<void()> apply;
+        ~Restore() { apply(); }
+    } restore{[&] {
+        zvid::set_render3d(previous);
+        zvid::draw_buffers() = buffers;
+        zvid::device_state() = device;
+        zvid::draw_state() = state;
+        zvid::point_light() = point;
+        zfix::options() = fixes;
+    }};
+    enum class Variant { textured, lit, vertex_lit, white, projected };
+    const char *names[]{"textured", "textured-lit", "textured-vertex-lit", "textured-white",
+                        "projected"};
+    const float positions[]{-1, -1, 2, 1, -1, 2, 1, 1, 2, -1, 1, 2};
+    const uint32_t indices[]{3, 2, 1, 0};
+    const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
+    const auto resource = cc::geometry::register_resource(positions, 4, nullptr, 0,
+                                                          {{4, indices, nullptr, uv, false, true}});
+    std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    platform::ModelDrawContext context;
+    context.model_to_camera = context.model_to_world = matrix.data();
+    context.ordinary = true;
+    context.near_z = context.clip_near = 1;
+    context.far_z = 10;
+    context.fx_near = context.fy_near = context.cx = context.cy = 16;
+    const std::vector<cc::geometry::TransparentPiece> pieces{
+        {0, 0, 6, 4, std::bit_cast<int32_t>(.5f)}};
+    context.transparent_pieces = &pieces;
+    for (auto variant :
+         {Variant::textured, Variant::lit, Variant::vertex_lit, Variant::white, Variant::projected})
+        for (bool fogged : {false, true})
+            for (bool precision53 : {false, true})
+                for (bool coloured_point : {false, true})
+                    for (bool varying : {false, true}) {
+                        zfix::options().fpu53 = precision53;
+                        const uint32_t flags = uint32_t(fogged) | (coloured_point ? 4U : 0U);
+                        // Fractions distinguish truncation, +0.5 rounding, magic rounding,
+                        // clamping and opacity. A white source would hide the old defect.
+                        zvid::WorkRecord work[4]{};
+                        float projected[12];
+                        for (unsigned i = 0; i < 4; ++i) {
+                            work[i].darkness = .25f;
+                            work[i].point = .5f;
+                            work[i].fog = .375f;
+                            work[i].color[0] = 96.25f;
+                            work[i].color[1] = 160.75f;
+                            work[i].color[2] = 224.5f;
+                            projected[3 * i] = .5f;
+                            projected[3 * i + 1] = .75f;
+                            projected[3 * i + 2] = 1.25f;
+                            if (varying) {
+                                work[i].darkness = .125f * float(i + 1);
+                                work[i].fog = .125f * float(i + 1);
+                                work[i].color[0] += float(i * 11);
+                                work[i].color[1] -= float(i * 7);
+                            }
+                        }
+                        zvid::point_light().color[0] = 64;
+                        zvid::point_light().color[1] = 128;
+                        zvid::point_light().color[2] = 192;
+                        std::array<uint32_t, 4> diffuse{};
+                        std::array<uint32_t, 4> specular{};
+                        const bool uses_fog =
+                            fogged && variant != Variant::white && variant != Variant::textured;
+                        for (unsigned i = 0; i < 4; ++i) {
+                            diffuse[i] = (variant == Variant::projected ? 128U : 127U) << 24;
+                            specular[i] = uses_fog
+                                              ? uint32_t(int(255.5f - work[i].fog * 255.f)) << 24
+                                              : 0xff000000;
+                            for (unsigned channel = 0; channel < 3; ++channel) {
+                                float value = work[i].color[channel];
+                                bool magic = false;
+                                if (variant == Variant::white) {
+                                    value = 255;
+                                } else if (variant == Variant::projected && coloured_point) {
+                                    value = value * projected[3 * i + channel];
+                                    magic = true;
+                                } else if (variant == Variant::lit ||
+                                           variant == Variant::vertex_lit) {
+                                    float scale =
+                                        1.f - work[variant == Variant::lit ? 0 : i].darkness;
+                                    if (coloured_point) {
+                                        const float intensity = .5f * (1.f / 255.f);
+                                        scale =
+                                            intensity * zvid::point_light().color[channel] + scale;
+                                        magic = true;
+                                    }
+                                    value = scale * value;
+                                }
+                                const float shifted = value + .5f;
+                                int packed =
+                                    magic ? (precision53 ? int(std::nearbyint(double(shifted))) : 0)
+                                          : int(shifted);
+                                if (magic)
+                                    packed = std::clamp(packed, 0, 255);
+                                diffuse[i] |= uint32_t(packed) << (16 - 8 * channel);
+                            }
+                        }
+                        const bool cpu_fallback = varying && variant != Variant::white;
+                        const auto reason =
+                            variant == Variant::textured
+                                ? cc::geometry::CpuReason::transparent_vertex_colour
+                                : cc::geometry::CpuReason::transparent_native_lighting;
+                        std::array<std::vector<uint32_t>, 2> images;
+                        for (unsigned gpu = 0; gpu < 2; ++gpu) {
+                            sdlfe::CoreCriticalAssets options;
+                            options.geometry = gpu ? "partial" : "cpu-reference";
+                            options.lighting = "normal";
+                            options.dynamic_lighting_explicit = options.dynamic_lighting = true;
+                            auto renderer = make_check_renderer(window, backend, {}, options);
+                            renderer->set_viewport(0, 0, 32, 32);
+                            zvid::set_render3d(renderer.get());
+                            zvid::device_state() = {};
+                            zvid::device_state().primitive = 6;
+                            zvid::draw_state() = {};
+                            zvid::draw_state().fog = true;
+                            renderer->set_fog_color(17, 89, 203);
+                            renderer->begin_scene();
+                            renderer->clear(true, 0, 0, 255);
+                            const uint8_t texel[]{255, 255, 255, 85};
+                            zvid::D3DTexture texture{renderer->create_texture(1, 1, texel, 0), 4, 1,
+                                                     1};
+                            if (gpu && !cpu_fallback) {
+                                cc::geometry::Material material;
+                                material.texture = texture.handle;
+                                material.transparent = true;
+                                material.color = diffuse[0];
+                                material.specular = specular[0];
+                                material.native_fog = uses_fog;
+                                cc::geometry::Fog fog;
+                                fog.color = {17.f / 255, 89.f / 255, 203.f / 255};
+                                require(renderer->submit_model_geometry(resource, context,
+                                                                        {material}, fog) ==
+                                                cc::geometry::Submission::submitted &&
+                                            zvid::transparent_queue().count == 1,
+                                        "Native packed transparent GPU packet did not queue");
+                            } else {
+                                std::optional<zvid::CpuDrawDiagnosticScope> diagnostic;
+                                if (cpu_fallback) {
+                                    const auto name_id = renderer->note_cpu_model_geometry(
+                                        reason, names[unsigned(variant)], {});
+                                    diagnostic.emplace(
+                                        platform::CpuDrawDiagnostic{reason, name_id});
+                                }
+                                platform::TLVertex vertices[]{{8, 8, .5f, .5f, 0, 0, 0, 0},
+                                                              {24, 8, .5f, .5f, 0, 0, 1, 0},
+                                                              {24, 24, .5f, .5f, 0, 0, 1, 1},
+                                                              {8, 24, .5f, .5f, 0, 0, 0, 1}};
+                                zvid::draw_buffers() = {vertices, work, nullptr};
+                                switch (variant) {
+                                case Variant::textured:
+                                    zvid::draw_textured(4, &texture, .5f, 0);
+                                    break;
+                                case Variant::lit:
+                                    zvid::draw_textured_lit(flags, 4, &texture, 0, .5f, 0);
+                                    break;
+                                case Variant::vertex_lit:
+                                    zvid::draw_textured_vertex_lit(flags, 4, &texture, .5f, 0);
+                                    break;
+                                case Variant::white:
+                                    zvid::draw_textured_white(4, &texture, 0, .5f, 0);
+                                    break;
+                                case Variant::projected:
+                                    zvid::draw_projected(coloured_point ? projected : nullptr,
+                                                         flags, 4, &texture, 0, .5f, 0);
+                                    break;
+                                }
+                                require(zvid::transparent_queue().count == 1,
+                                        "Native draw-table variant did not queue type 4");
+                                for (unsigned i = 0; i < 4; ++i)
+                                    require(vertices[i].diffuse == diffuse[i] &&
+                                                vertices[i].specular == specular[i],
+                                            "Native draw-table packed colour/fog differed from "
+                                            "independent arithmetic");
+                                zvid::draw_buffers() = buffers;
+                            }
+                            zvid::flush_transparent();
+                            renderer->end_scene();
+                            int width{}, height{};
+                            require(renderer->read_back(&images[gpu], &width, &height) &&
+                                        width == 32 && height == 32,
+                                    "Native transparent variant lost its pixel fixture extent");
+                            if (!gpu || cpu_fallback)
+                                require(renderer->geometry_statistics()
+                                                .cpu_census
+                                                .at(cpu_fallback ? reason
+                                                                 : cc::geometry::CpuReason::
+                                                                       unlabelled_transparent)
+                                                .draws == 1,
+                                        "Native draw-table fallback escaped the CPU census");
+                            require(renderer->geometry_statistics().transparent_gpu_pieces ==
+                                        unsigned(gpu && !cpu_fallback),
+                                    "Native variant counter claimed CPU fallback as GPU emission");
+                            zvid::set_render3d(nullptr);
+                        }
+                        if (images[0] != images[1])
+                            std::fprintf(
+                                stderr,
+                                "Native alpha variant=%s fog=%u fpu53=%u point=%u varying=%u\n",
+                                names[unsigned(variant)], unsigned(fogged), unsigned(precision53),
+                                unsigned(coloured_point), unsigned(varying));
+                        require(images[0] == images[1], "Native draw-table/GPU packed transparent "
+                                                        "pixels differed (zero tolerance)");
+                    }
+    std::puts("Native alpha: all five draw-table variants, lighting enabled, fog off/on, point "
+              "off/on, fpu24/53, uniform GPU and counted varying CPU: exact pixels passed");
+}
+
+void check_native_alpha_arithmetic(SDL_Window *window, sdlfe::RendererBackend backend) {
+    sdlfe::CoreCriticalAssets options;
+    options.geometry = "partial";
+    auto renderer = make_check_renderer(window, backend, {}, options);
+    std::vector<std::uint32_t> words(4);
+    words[0] = 5985;
+    const auto add = [&](float x, float y) {
+        words.push_back(std::bit_cast<std::uint32_t>(x));
+        words.push_back(std::bit_cast<std::uint32_t>(y));
+        words.resize(words.size() + 6);
+        ++words[1];
+    };
+    for (float x : {0.f, -0.f, 1.f, -1.f, .5f, 126.5f, std::numeric_limits<float>::min(),
+                    std::numeric_limits<float>::denorm_min(), std::nextafter(1.f, 0.f),
+                    std::nextafter(1.f, 2.f)})
+        for (float y : {1.f, -1.f, 2.f, 853.f, 16777215.f})
+            add(x, y);
+    add(std::bit_cast<float>(0x3fa4573bu), std::bit_cast<float>(0x3fa3393eu));
+    std::uint32_t random = 5984;
+    const auto next = [&] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    for (unsigned i = 0; i < 50000; ++i) {
+        const float x =
+            std::bit_cast<float>((next() & 0x807fffffu) | ((60u + next() % 130u) << 23));
+        const float y =
+            std::bit_cast<float>((next() & 0x807fffffu) | ((60u + next() % 130u) << 23));
+        if (std::isfinite(x / y))
+            add(x, y);
+    }
+    require(renderer->compute_native_alpha(words),
+            "Native alpha exact arithmetic device contract unavailable");
+    require(words[2] == 0, "Native alpha exact arithmetic refused a finite qualification row");
+    for (unsigned i = 0; i < words[1]; ++i) {
+        const unsigned p = 4 + 8 * i;
+        const float x = std::bit_cast<float>(words[p]), y = std::bit_cast<float>(words[p + 1]);
+        volatile float quotient = x / y;
+        const float root = std::sqrt(std::abs(x));
+        volatile double xx = double(x) * double(x), zz = double(y) * double(y);
+        volatile double sum = xx + zz;
+        const float hypot = float(std::sqrt(sum));
+        if (words[p + 2] != std::bit_cast<std::uint32_t>(float(quotient)) ||
+            words[p + 3] != std::bit_cast<std::uint32_t>(root) ||
+            words[p + 4] != std::bit_cast<std::uint32_t>(hypot))
+            std::fprintf(
+                stderr,
+                "Native alpha arithmetic row %u x=%a y=%a div=%a/%a sqrt=%a/%a hypot=%a/%a\n", i, x,
+                y, std::bit_cast<float>(words[p + 2]), float(quotient),
+                std::bit_cast<float>(words[p + 3]), root, std::bit_cast<float>(words[p + 4]),
+                hypot);
+        require(words[p + 2] == std::bit_cast<std::uint32_t>(float(quotient)),
+                "Native alpha integer divide differs");
+        require(words[p + 3] == std::bit_cast<std::uint32_t>(root),
+                "Native alpha integer sqrt32 differs");
+        require(words[p + 4] == std::bit_cast<std::uint32_t>(hypot),
+                "Native alpha binary64 hypot differs");
+        const auto rootBits = std::uint64_t(words[p + 5]) | (std::uint64_t(words[p + 6]) << 32);
+        require(rootBits == std::bit_cast<std::uint64_t>(std::sqrt(sum)),
+                "Native alpha binary64 root differs before float conversion");
+    }
+    std::printf("Native alpha integer division/sqrt32 and binary64 hypot: %u exact rows\n",
+                words[1]);
+    words.assign(4, 0);
+    words[0] = 5986;
+    const auto add64 = [&](double x, double y) {
+        volatile double quotient = x / y;
+        if (!std::isfinite(quotient))
+            return;
+        const auto xb = std::bit_cast<uint64_t>(x), yb = std::bit_cast<uint64_t>(y);
+        words.insert(words.end(), {uint32_t(xb), uint32_t(xb >> 32), uint32_t(yb),
+                                   uint32_t(yb >> 32), 0, 0, 0, 0});
+        ++words[1];
+    };
+    for (double x : {0., -0., 1., -1., 126.5, std::numeric_limits<double>::min(),
+                     std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::max(),
+                     std::nextafter(1., 0.), std::nextafter(1., 2.)})
+        for (double y : {1., -1., 2., 3., 853., std::numeric_limits<double>::min(),
+                         std::numeric_limits<double>::max()})
+            add64(x, y);
+    for (unsigned i = 0; i < 50000; ++i) {
+        const auto xb = uint64_t(next()) | (uint64_t(next()) << 32);
+        const auto yb = uint64_t(next()) | (uint64_t(next()) << 32);
+        const double x = std::bit_cast<double>((xb & 0x800fffffffffffffULL) |
+                                               (uint64_t(1 + next() % 2046) << 52));
+        const double y = std::bit_cast<double>((yb & 0x800fffffffffffffULL) |
+                                               (uint64_t(1 + next() % 2046) << 52));
+        add64(x, y);
+    }
+    require(renderer->compute_native_alpha(words) && !words[2],
+            "Native alpha binary64 division refused a finite row");
+    for (unsigned i = 0; i < words[1]; ++i) {
+        const auto p = 4 + i * 8;
+        const double x = std::bit_cast<double>(uint64_t(words[p]) | (uint64_t(words[p + 1]) << 32));
+        const double y =
+            std::bit_cast<double>(uint64_t(words[p + 2]) | (uint64_t(words[p + 3]) << 32));
+        volatile double quotient = x / y;
+        require((uint64_t(words[p + 4]) | (uint64_t(words[p + 5]) << 32)) ==
+                    std::bit_cast<uint64_t>(double(quotient)),
+                "Native alpha binary64 integer division differs");
+    }
+    std::printf("Native alpha binary64 integer division: %u exact rows\n", words[1]);
 }

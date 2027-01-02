@@ -117,6 +117,8 @@ struct RigidCaptureTestHook {
                                  std::uint64_t version);
     static void set_slot_group_epoch(VulkanFrameRenderer &renderer, int handle,
                                      std::uint64_t epoch);
+    // Snapshot presence and a remembered normal answer for one published texture.
+    static std::array<bool, 2> texture_cache_state(VulkanFrameRenderer &renderer, int handle);
     static void set_slot_pixels(VulkanFrameRenderer &renderer, int handle,
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels);

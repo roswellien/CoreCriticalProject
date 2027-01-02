@@ -367,9 +367,13 @@ struct alignas(16) Uniform {
   // clock (seconds, wrapped), and w = 1 when the wet layer is on for this draw
   // (2 on a mech, which moves). Zero leaves the draw as before.
   std::array<float, 4> wet{};
+  // Appended std140 vec4 (#1293): how far the camera was moved to draw this repeated map block
+  // (platform::ProducerView::wrap_offset), xyz in world units; w unused. Zero on the map itself.
+  std::array<float, 4> wrap_offset{};
 };
-static_assert(sizeof(Uniform) == 1104 && alignof(Uniform) == 16);
+static_assert(sizeof(Uniform) == 1120 && alignof(Uniform) == 16);
 static_assert(offsetof(Uniform, wet) == 1088);
+static_assert(offsetof(Uniform, wrap_offset) == 1104);
 static_assert(offsetof(Uniform, pom_params) == 992);
 static_assert(offsetof(Uniform, pom_uv) == 1008);
 static_assert(offsetof(Uniform, pom_atlas) == 1024);

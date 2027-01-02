@@ -292,6 +292,12 @@ bool data_is_12() {
 // As a new process: the last test's game forgotten (mech3/new_game.h).
 void reset_process_state() {
   crt::rand_fixed_seed() = 1u;  // the clock seeds the game's rand: a fixed seed makes the runs repeat
+  // A test that starts a network game must end it (mech3::net_end) while its world still stands.
+  // Most tests also call this last, so the one that forgot fails here; one that does not call it
+  // fails the next test that does. Its game is ended so that later tests do not fail too (#1227).
+  const bool network_game_left_running = mech3::program_net_running();
+  EXPECT(!network_game_left_running);
+  if (network_game_left_running) end_leaked_network_game();
   mech3::forget_closed_game();
 }
 
@@ -14362,6 +14368,9 @@ TEST(reference_files_keys_are_the_readers_headless) {
   static const M kMissions[] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 1}, {2, 2}, {2, 3},
                                 {2, 4}, {2, 5}, {2, 6}, {3, 1}, {3, 2}, {3, 3}, {4, 4}, {4, 5}, {4, 6}, {5, 1}};
   RefRun run;
+  // The turrets' PITCH is looked up only with TURRET PITCH on, which is off by default (BT-67).
+  const auto options_before = zfix::options();
+  zfix::options().fixed = true, zfix::options().turret_pitch = true;
   // The menus first (their dialogs: dialog.zrd, the dlg*.zrd files): each
   // main menu screen opened, and the game options' three pages, in a fresh
   // app each, 20 frames on the screen.
@@ -14493,6 +14502,7 @@ TEST(reference_files_keys_are_the_readers_headless) {
     mech3::player_controls_instance() = nullptr;
     mech3::options() = mech3::Options{};
   }
+  zfix::options() = options_before;
   EXPECT(launched == static_cast<int>(std::size(kMissions)));
   for (const std::string& soil : zmod::soil_names()) run.names["weapons.zrd"].insert(soil);
   for (const ref::File& f : ref::files()) {
@@ -26628,6 +26638,7 @@ static void net_respawn_run(bool respawn, bool* died, bool* back, float* health,
     pump.limit = 2600;
     pump.stop = [&] { return *back || core_frames > 1500; };  // about 8 ms a frame here: 7.1 s dead is ~900
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26733,6 +26744,7 @@ TEST(net_mobile_base_stations_c1mp1_headless) {
       pump.limit = 2400;
       pump.stop = [&] { return core_frames >= 5; };
       app.run(pump);
+      mech3::net_end();  // as the quit box does (#1227)
       mech3::missions().cleanup(false);
       app.stop_game();
       app.exit_instance();
@@ -26836,6 +26848,7 @@ TEST(net_chat_panel_c1mp1_headless) {
     pump.limit = 2400;
     pump.stop = [&] { return core_frames >= 13 + 120 || down_at; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26990,6 +27003,7 @@ TEST(net_remote_pose_follows_the_states_c1mp1_headless) {
     pump.limit = 3000;
     pump.stop = [&] { return core_frames >= 5 + 241; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -27077,6 +27091,7 @@ TEST(program_hooks_set_in_a_network_game_headless) {
     pump.limit = 2400;
     pump.stop = [&] { return core_frames >= 60; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();

@@ -262,7 +262,7 @@ void surface_normals_load() {
 // the decoded-image budget, which the next region's catalog needs.
 void forget_surface_answers() {
   for (auto &texture : textures_)
-    texture.surface_answers = {};
+    texture.forget_derived_bindings();
 }
 
 // What is remembered about this texture's material, emptied first if it was worked out for
@@ -878,6 +878,9 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
       [&](std::size_t index, std::uint32_t polygon) {
         const auto &range = resource->ranges[index];
         const auto &material = materials[index];
+        // Native blended TL entries never take opaque normal/POM/material adapters.
+        if (material.transparent)
+          return NativeGroundRangeAdmission{};
         native_context_.height_eligible = model_height_eligible && (material.color >> 24) == 255;
         native_context_.material = {};
         native_context_.material_active = false;

@@ -695,21 +695,21 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
 }
 
 VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, bool lit,
-                                  bool native_geometry, bool clockwise_front,
-                                  unsigned owner_mode) {
+                                  bool native_geometry, bool clockwise_front, unsigned owner_mode,
+                                  bool native_alpha = false) {
   const bool object_motion = owner_mode == 3u || owner_mode == 4u;
   // Unlit gpu_vertices draws have no valid sunSet at set 1, so route them
   // through temporal_model_vert_ with a zeroed rigid TemporalObjectUniform
   // instead of nativeGeometryVert.
-  const bool use_temporal_model_vert =
-      object_motion || (native_geometry && !lit && !world && temporal_model_vert_ != VK_NULL_HANDLE);
+    const bool use_temporal_model_vert = object_motion || (native_geometry && !lit && !world &&
+                                                           temporal_model_vert_ != VK_NULL_HANDLE);
   const std::uint64_t key =
       (std::uint64_t(k.zenable) << 0) | (std::uint64_t(k.zfunc) << 8) |
       (std::uint64_t(k.zwrite) << 16) | (std::uint64_t(k.cull) << 24) |
       (std::uint64_t(k.points) << 32) | (model ? (1ULL << 40) : 0ULL) |
       (world ? (1ULL << 41) : 0ULL) | (lit ? (1ULL << 42) : 0ULL) |
       (native_geometry ? (1ULL << 43) : 0ULL) | (clockwise_front ? (1ULL << 44) : 0ULL) |
-      (std::uint64_t(owner_mode & 7U) << 45);
+        (std::uint64_t(owner_mode & 7U) << 45) | (native_alpha ? (1ULL << 48) : 0ULL);
   auto it = temporal_mask_pipelines_.find(key);
   if (it != temporal_mask_pipelines_.end())
     return it->second;
@@ -731,6 +731,8 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
     st[0].module = nativeGeometryVert;
   if (use_temporal_model_vert)
     st[0].module = temporal_model_vert_;
+    if (native_alpha)
+        st[0].module = nativeAlphaVert;
   st[0].pName = "main";
   st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -787,10 +789,16 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
                                     : lit_tl ? ta.data()
                                              : fog_attributes.data();
 
+    if (native_alpha) {
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vb;
+        vi.vertexAttributeDescriptionCount = unsigned(va.size());
+        vi.pVertexAttributeDescriptions = va.data();
+    }
+
   VkPipelineInputAssemblyStateCreateInfo ia{
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-  ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                         : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
   vps.viewportCount = 1;
   vps.scissorCount = 1;
@@ -799,8 +807,8 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
   rs.polygonMode = VK_POLYGON_MODE_FILL;
   rs.lineWidth = 1;
   rs.cullMode = k.cull == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
-  rs.frontFace = clockwise_front || k.cull == 3 ? VK_FRONT_FACE_CLOCKWISE
-                                                : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.frontFace =
+        clockwise_front || k.cull == 3 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
   VkPipelineMultisampleStateCreateInfo ms{
       VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -838,8 +846,7 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
   pi.pDepthStencilState = &ds;
   pi.pColorBlendState = &bs;
   pi.pDynamicState = &dy;
-  pi.layout = use_temporal_model_vert
-                  ? temporal_object_layout_
+    pi.layout = use_temporal_model_vert ? temporal_object_layout_
                   : ((model || lit) ? modelLayout : pipelineLayout);
   pi.renderPass = temporal_mask_render_pass_;
   VkPipeline p{};
@@ -1345,9 +1352,9 @@ void record_temporal_mask_pass(const Scene &s,
     // occluded POM fails depth test and leaves foreground ownership intact.
     // Final exact D32 depth equality in temporal_motion.comp still guards
     // against any future fragment-depth displacement.
-    const VkPipeline mask_pipe = temporal_mask_pipeline(
-        d.key, model, world, lit, native_geometry,
-        (d.push.mode[3] & 0x80000000U) != 0, owner_mode);
+    const VkPipeline mask_pipe = temporal_mask_pipeline(d.key, model, world, lit, native_geometry,
+                                                        (d.push.mode[3] & 0x80000000U) != 0,
+                                                        owner_mode, bool(d.native_alpha));
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                               &drawSets[o.index], 0, nullptr);
@@ -1420,6 +1427,8 @@ void record_temporal_mask_pass(const Scene &s,
         boundVertices = vertexBuffer.buffer;
       }
       TlPush tl{d.push, {}, {}, {}, {}};
+      if (d.native_alpha)
+          tl.wet_camera1 = d.native_alpha_canvas;
       tl.base.mode[0] |= visibility_flags[o.index];
       tl.base.target[3] = 0;
       const auto &view = d.producer_view;
@@ -1440,7 +1449,19 @@ void record_temporal_mask_pass(const Scene &s,
       f.vkCmdPushConstants(cmd, layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(tl), &tl);
+      if (d.native_alpha) {
+          // Replay the same device-local TL lease and fan indices as colour.
+          // Blended packets retain owner_mode=0 and do not write owner depth.
+          const auto vertex_offset = d.native_alpha->buffer_offset + d.native_alpha_vertex_offset;
+          const auto index_offset = d.native_alpha->buffer_offset + d.native_alpha_index_offset;
+          f.vkCmdBindVertexBuffers(cmd, 0, 1, &d.native_alpha->buffer, &vertex_offset);
+          boundVertices = d.native_alpha->buffer;
+          f.vkCmdBindIndexBuffer(cmd, d.native_alpha->buffer, index_offset,
+                                 VK_INDEX_TYPE_UINT32);
+          f.vkCmdDrawIndexed(cmd, d.count, 1, 0, 0, 0);
+      } else {
       f.vkCmdDraw(cmd, d.count, 1, d.first, 0);
+      }
     }
   }
   f.vkCmdEndRenderPass(cmd);
