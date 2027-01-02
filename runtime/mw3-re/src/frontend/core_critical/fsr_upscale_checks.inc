@@ -296,12 +296,10 @@ void check_upscaler_options(SDL_Window *window, sdlfe::RendererBackend backend) 
 }
 
 // One small mission frame through the whole adapter. Returns whether its world was drawn reduced.
-bool draw_fsr_mission_frame(cc_mw3_re::VulkanFrameRenderer &renderer, bool photo, bool zoom) {
+bool draw_fsr_mission_frame(cc_mw3_re::VulkanFrameRenderer &renderer, bool photo) {
   if (!photo) {
     renderer.begin_drawn_frame(42, 1);
     renderer.capture_drawn_camera(camera_history_fixture(0));
-    if (zoom)
-      renderer.capture_drawn_camera(camera_history_fixture(1));
   }
   renderer.begin_gameplay_world();
   renderer.clear(true, 0, 0, 0);
@@ -327,30 +325,36 @@ void check_fsr_failure_during_a_mission(SDL_Window *window, sdlfe::RendererBacke
   sdlfe::CoreCriticalAssets assets;
   assets.upscaler = "fsr";
   assets.fsr3_only = true;
-  for (const auto failure : {FsrFailureForTest::context, FsrFailureForTest::dispatch}) {
+  for (const auto failure : {FsrFailureForTest::inputs, FsrFailureForTest::context,
+                             FsrFailureForTest::dispatch}) {
     fsr_failure_for_test = FsrFailureForTest::none;
     const auto renderer = make_check_renderer(window, backend, quality, assets);
     renderer->set_viewport(0, 0, kFsrCheckWidth, kFsrCheckHeight);
     if (failure == FsrFailureForTest::dispatch) {
-      require(draw_fsr_mission_frame(*renderer, false, false), "FSR's world was not reduced");
-      require(!draw_fsr_mission_frame(*renderer, true, false),
+      require(draw_fsr_mission_frame(*renderer, false), "FSR's world was not reduced");
+      require(!draw_fsr_mission_frame(*renderer, true),
               "a photo, which FSR cannot draw, was reduced");
-      require(draw_fsr_mission_frame(*renderer, false, false), "FSR did not return after a photo");
+      require(draw_fsr_mission_frame(*renderer, false), "FSR did not return after a photo");
       require(cc_mw3_re::testing::upscaler_state(*renderer).upscaled_frames == 2,
               "the mission frames did not go through FSR");
     }
     fsr_failure_for_test = failure;
-    (void)draw_fsr_mission_frame(*renderer, false, false);
+    (void)draw_fsr_mission_frame(*renderer, false);
     const auto failed = cc_mw3_re::testing::upscaler_state(*renderer);
     require(failed.failed, "the failed upscale was not noticed");
     for (int frame = 0; frame < 3; ++frame)
-      require(!draw_fsr_mission_frame(*renderer, false, false),
+      require(!draw_fsr_mission_frame(*renderer, false),
               "the world stayed reduced although FSR had failed");
     require(cc_mw3_re::testing::upscaler_state(*renderer).upscaled_frames ==
                 failed.upscaled_frames,
             "FSR was tried again after it had failed");
+    renderer->set_viewport(0, 0, kFsrCheckWidth - 32, kFsrCheckHeight - 32);
+    require(!draw_fsr_mission_frame(*renderer, false),
+            "a new window size brought the reduced world back");
+    require(!cc_mw3_re::testing::temporal_inputs_readback(*renderer).allocated,
+            "FSR's input images were kept or made again after it had failed");
     renderer->reset_scene_resources();
-    (void)draw_fsr_mission_frame(*renderer, false, false);
+    (void)draw_fsr_mission_frame(*renderer, false);
     const auto next = cc_mw3_re::testing::upscaler_state(*renderer);
     require(!next.fsr && !next.failed && next.samples_x == 2 && next.world_scale_percent == 100,
             "the next mission did not use the chosen anti-aliasing");
@@ -360,18 +364,65 @@ void check_fsr_failure_during_a_mission(SDL_Window *window, sdlfe::RendererBacke
 
 // FSR knows one jitter for the whole picture, so a zoom window opened later must use the main
 // view's and not start a sequence of its own.
-void check_fsr_zoom_jitter(SDL_Window *window, sdlfe::RendererBackend backend) {
-  sdlfe::CoreCriticalAssets assets;
-  assets.upscaler = "fsr";
-  assets.fsr3_only = true;
-  const auto renderer = make_check_renderer(window, backend, {}, assets);
-  renderer->set_viewport(0, 0, kFsrCheckWidth, kFsrCheckHeight);
-  for (int frame = 0; frame < 3; ++frame)
-    (void)draw_fsr_mission_frame(*renderer, false, false);
-  for (int frame = 0; frame < 3; ++frame) {
-    (void)draw_fsr_mission_frame(*renderer, false, true);
+void check_fsr_zoom_window() {
+  auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+  config.fsr = config.temporal_inputs = config.temporal_jitter = true;
+  config.fsr_generation = 3;
+  config.world_scale_percent = 67;
+  mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {1, 1, 1, false}, false, {}, false, config);
+  const platform::ProducerRect full{0, 0, kFsrCheckWidth, kFsrCheckHeight};
+  const platform::ProducerRect corner{kFsrCheckWidth / 2, 0, kFsrCheckWidth / 2,
+                                      kFsrCheckHeight / 2};
+  const auto main_view =
+      temporal_camera_fixture(0, {}, 0.f, kFsrCheckWidth, kFsrCheckHeight, full);
+  const auto zoom = temporal_camera_fixture(1, {}, 0.f, kFsrCheckWidth, kFsrCheckHeight, corner);
+  auto jumped_zoom = zoom;
+  jumped_zoom.view.projection.fx *= 2.f;
+  jumped_zoom.view.projection.fy *= 2.f;
+  jumped_zoom.view.projection.fx_near *= 2.f;
+  jumped_zoom.view.projection.fy_near *= 2.f;
+  struct Step {
+    const char *name;
+    const platform::DrawnCamera *zoom;
+    bool resets;
+  };
+  const Step steps[]{{"first frame", nullptr, true},  {"main only", nullptr, false},
+                     {"main only", nullptr, false},   {"zoom opens", &zoom, true},
+                     {"zoom stays", &zoom, false},    {"zoom jumps", &jumped_zoom, true},
+                     {"zoom stays", &jumped_zoom, false}, {"zoom closes", nullptr, true},
+                     {"main only", nullptr, false}};
+  mw34::temporal::DrawnFrame frame;
+  for (const auto &step : steps) {
+    auto scene = effect_scene(kFsrCheckWidth, kFsrCheckHeight);
+    const auto add = [&](const platform::DrawnCamera &camera, const platform::ProducerRect &rect) {
+      add_effect_quad(scene, camera,
+                      {{float(rect.x), float(rect.y), float(rect.x + rect.width),
+                        float(rect.y + rect.height)},
+                       1.f / kFsrPlaneDistance, 0xff8080ffu, 0, 0, true, true});
+    };
+    frame.begin(42, 1);
+    frame.observe(main_view);
+    add(main_view, full);
+    if (step.zoom) {
+      frame.observe(*step.zoom);
+      add(*step.zoom, corner);
+    }
+    const std::optional packet = frame.prepare();
+    const auto resets_before = renderer.fsr_totals_for_test()[1];
+    renderer.begin_gameplay_world(true);
+    renderer.render(scene, false, false);
+    renderer.end_gameplay_world(packet);
+    renderer.complete_drawn_camera_frame(*packet);
+    frame.commit();
+    const bool reset = renderer.fsr_totals_for_test()[1] != resets_before;
+    const std::string wrong_reset = std::string("FSR's history reset is wrong: ") + step.name;
+    require(reset == step.resets, wrong_reset.c_str());
+    if (!step.zoom)
+      continue;
+    // A drawn view reports the jitter its geometry was really shifted by.
     std::array<std::optional<std::array<float, 2>>, 2> jitter;
-    for (const auto &[view, pair] : renderer->camera_history_state().pairs())
+    for (const auto &[view, pair] : renderer.camera_history.pairs())
       if (view.role < 2 && pair.current)
         jitter[view.role] = pair.current->jitter;
     require(jitter[0] && jitter[1], "the zoom check lost a view");
@@ -383,7 +434,7 @@ void check_fsr_zoom_jitter(SDL_Window *window, sdlfe::RendererBackend backend) {
 void check_fsr_upscale(SDL_Window *window, sdlfe::RendererBackend backend) {
   check_upscaler_options(window, backend);
   check_fsr_failure_during_a_mission(window, backend);
-  check_fsr_zoom_jitter(window, backend);
+  check_fsr_zoom_window();
   check_fsr_scene_overlap();
   const std::string older = check_fsr_generation(3);
   require(older.starts_with("3.1."), "asking for FSR 3 ran another version");

@@ -133,8 +133,8 @@ keep full resolution. FSR replaces `--cc-aa`, which is used only if FSR cannot
 run on the graphics card; the game log says so then. Photo mode, Mech Lab and 3D
 menus have no anti-aliasing while FSR is on. Benchmarks refuse FSR. The
 game must be built with `MW3_FIDELITYFX_SDK_DIR`. The default is `off`. The
-launcher's Upscaling setting passes these to runtimes that declare the
-`fsr-upscaling` capability.
+launcher setting for these is a separate change (PR 1456); it will pass them only
+to runtimes that declare the `fsr-upscaling` capability.
 
 Add `--cc-daytime-lighting 1` to light every outdoor campaign and Training
 mission as clear daytime: the sun, sky, haze and fill of mission c3m1, the same

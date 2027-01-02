@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "frontend/sdl/log.h"
+#include "platform/float_state.hpp"
 #include "platform/sha256.hpp"
 #include "renderer/fsr_sdk_files.hpp"
 
@@ -210,7 +211,11 @@ Upscaler::Upscaler(const Device &device, Generation generation)
     self.select_provider(generation);
 }
 
-Upscaler::~Upscaler() = default;
+Upscaler::~Upscaler() {
+    // AMD's code and the unloading of its DLLs may change the floating-point state the game needs.
+    const platform::FloatStateScope keep_float_state;
+    implementation_.reset();
+}
 
 const std::string &Upscaler::version() const noexcept { return implementation_->provider_name; }
 

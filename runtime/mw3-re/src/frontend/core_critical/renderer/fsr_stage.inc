@@ -17,6 +17,7 @@ static constexpr VkImageUsageFlags kFsrOutputUsage =
 VkExtent2D fsr_render_size_{}, fsr_output_size_{};
 // The history continues only when consecutive drawn frames were upscaled.
 std::uint64_t fsr_last_frame_{};
+bool fsr_zoom_open_{};
 // The sets that recorded the last two upscales, oldest first.
 std::array<std::uint64_t, 2> fsr_upscale_serials_{};
 std::chrono::steady_clock::time_point fsr_last_time_{};
@@ -31,6 +32,7 @@ std::optional<mw34::fsr::Frame> fsr_frame_;
 bool resolve_motion_before_hud(const mw34::temporal::DrawnFrame::Packet &packet) {
   if (temporal_frame_poisoned_ || !temporal_depth_captured_this_frame_)
     return false;
+  const bool zoom_was_open = std::exchange(fsr_zoom_open_, false);
   auto drawn_history = camera_history;
   observe_drawn_camera_frame(packet);
   camera_history.complete(packet.frame, drawn_output_identity()[0]);
@@ -45,9 +47,12 @@ bool resolve_motion_before_hud(const mw34::temporal::DrawnFrame::Packet &packet)
   std::swap(camera_history, drawn_history);
   // drawn_history now holds the completed pair; keep the main view's camera for FSR.
   const mw34::temporal::Pair *main_view = nullptr;
-  for (const auto &[view, pair] : drawn_history.pairs())
+  for (const auto &[view, pair] : drawn_history.pairs()) {
     if (view.role == 0 && pair.current)
       main_view = &pair;
+    if (view.role == 1 && pair.current && pair.current->frame == packet.frame)
+      fsr_zoom_open_ = true;
+  }
   if (!main_view)
     return false;
   const auto &camera = *main_view->current;
@@ -62,7 +67,12 @@ bool resolve_motion_before_hud(const mw34::temporal::DrawnFrame::Packet &packet)
   frame.far_plane = camera.far_clip;
   frame.vertical_field_of_view =
       2.f * std::atan(0.5f * float(render.height) / std::abs(projection[1]));
-  frame.reset = temporal_reset_required_[0] || fsr_last_frame_ + 1 != packet.frame;
+  // FSR keeps one history for the whole picture, so a zoom window that opens, closes or jumps
+  // ends it too.
+  const bool zoom_jumped =
+      fsr_zoom_open_ != zoom_was_open || (fsr_zoom_open_ && temporal_reset_required_[1]);
+  frame.reset =
+      temporal_reset_required_[0] || zoom_jumped || fsr_last_frame_ + 1 != packet.frame;
   fsr_frame_ = frame;
   return true;
 }
@@ -133,6 +143,8 @@ void require_working_fsr() {
     // video memory there is caught by give_up_on_fsr().
     upscaler->prepare({640, 360}, {1280, 720});
     fsr_ = std::move(upscaler);
+  } catch (const DeviceLost &) {
+    throw;
   } catch (const std::exception &error) {
     throw mw34::fsr::Unavailable(error.what());
   }
@@ -142,13 +154,23 @@ void require_working_fsr() {
 // enlarged picture then finishes this frame. Later ones are drawn at full size, and the next
 // mission's renderer is built without FSR.
 void give_up_on_fsr(const std::exception &error) {
-  if (!bridge_config.fsr_may_fall_back)
+  if (!bridge_config.fsr_may_fall_back || dynamic_cast<const DeviceLost *>(&error))
     throw;
   MW3_LOG(E,
           "FSR stopped working: %s. This mission goes on at full resolution without "
           "anti-aliasing\n",
           error.what());
   fsr_failed_ = true;
+}
+
+// The rest of the mission can use the video memory. Runs the frame after the failure, when no
+// half-recorded commands name these images any more.
+void release_failed_fsr() {
+  if (!fsr_ && !fsr_color_.image && !temporal_depth_.image)
+    return;
+  settle();
+  destroy_fsr();
+  destroy_temporal_targets();
 }
 
 // The caller has waited for all submitted work.
@@ -185,8 +207,10 @@ template <typename Record> void submit_fsr_commands(const char *what, Record &&r
 // Returns false when this frame cannot be upscaled; the ordinary promotion is then its picture.
 bool prepare_fsr_inputs(const mw34::temporal::DrawnFrame::Packet &packet) {
   fsr_frame_.reset();
-  if (fsr_failed_)
+  if (fsr_failed_) {
+    release_failed_fsr();
     return false;
+  }
   if (!resolve_motion_before_hud(packet)) {
     ++fsr_skipped_frames_;
     return false;

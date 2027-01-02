@@ -706,6 +706,23 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
   }
 }
 
+// ensure_temporal_targets() for a frame that is being drawn: FSR may give way when the images do
+// not fit in video memory. The frame then goes on as one without a camera.
+bool temporal_targets_ready(unsigned w, unsigned h) {
+  if (fsr_failed_)
+    return false;
+  try {
+    if (fsr_failure_for_test == FsrFailureForTest::inputs)
+      throw std::runtime_error("input image failure asked for by a check");
+    ensure_temporal_targets(w, h);
+    return true;
+  } catch (const std::exception &error) {
+    give_up_on_fsr(error);
+    poison_temporal_frame(mw34::temporal::Reset::missing);
+    return false;
+  }
+}
+
 VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, bool lit,
                                   bool native_geometry, bool clockwise_front, unsigned owner_mode,
                                   bool native_alpha = false,
@@ -1618,7 +1635,8 @@ void capture_temporal_depth() {
   const auto internal = internal_world_extent();
   if (rw != internal.width || rh != internal.height)
     return;
-  ensure_temporal_targets(internal.width, internal.height);
+  if (!temporal_targets_ready(internal.width, internal.height))
+    return;
   if (!temporal_depth_.image)
     return;
   take_scene_slot();
@@ -1795,7 +1813,8 @@ void dispatch_temporal_motion() {
     return;
   if (!temporal_depth_captured_this_frame_)
     capture_temporal_depth();
-  ensure_temporal_targets(internal.width, internal.height);
+  if (!temporal_targets_ready(internal.width, internal.height))
+    return;
   if (!temporal_motion_.image || !temporal_motion_descriptor_valid_)
     return;
   take_scene_slot();

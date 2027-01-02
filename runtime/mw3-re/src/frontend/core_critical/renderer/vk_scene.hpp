@@ -158,9 +158,13 @@ inline std::atomic<VkResult> native_alpha_scene_pipeline_failure_for_test{VK_SUC
 inline std::atomic<bool> graphics_queue_without_compute_for_test{};
 // Stands in for the device's storage image limit; 0 uses the real one.
 inline std::atomic<std::uint32_t> storage_image_limit_for_test{};
-// Checks only: makes the live FSR path fail while its full-size context is made, or while AMD
-// records the upscale.
-enum class FsrFailureForTest { none, context, dispatch };
+// A lost GPU ends every path that would otherwise try something simpler.
+struct DeviceLost : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+// Checks only: makes the live FSR path fail while its input images or its full-size context are
+// made, or while AMD records the upscale.
+enum class FsrFailureForTest { none, inputs, context, dispatch };
 inline std::atomic<FsrFailureForTest> fsr_failure_for_test{};
 struct NativeAlphaRetirement {
     std::function<void()> free;
@@ -3549,8 +3553,8 @@ private:
     if (temporal_world_scene) {
       const auto internal = internal_world_extent();
       if (rw == internal.width && rh == internal.height) {
-        ensure_temporal_targets(internal.width, internal.height);
-        temporal_objects = prepare_temporal_objects(s, skin_offsets);
+        if (temporal_targets_ready(internal.width, internal.height))
+          temporal_objects = prepare_temporal_objects(s, skin_offsets);
       }
     }
     // Descriptor sets: one per distinct (texture, sampler).
@@ -7508,11 +7512,15 @@ public:
 
 private:
   static void check(VkResult r, const char *what) {
-    if (r == VK_ERROR_DEVICE_LOST)
+    if (r == VK_SUCCESS)
+      return;
+    const std::string message = std::string("Vulkan scene renderer: ") + what + " failed (" +
+                                std::to_string(int(r)) + ")";
+    if (r == VK_ERROR_DEVICE_LOST) {
       report_device_fault_once();
-    if (r != VK_SUCCESS)
-      throw std::runtime_error(std::string("Vulkan scene renderer: ") + what +
-                               " failed (" + std::to_string(int(r)) + ")");
+      throw DeviceLost(message);
+    }
+    throw std::runtime_error(message);
   }
   // Load required entry points explicitly. A presentation request probes the
   // actual window surface before selecting a graphics queue; a headless render
@@ -7954,7 +7962,9 @@ private:
       create_device_result = f.vkCreateDevice(gpu, &dci, nullptr, &device);
     }
     // Without FSR the device is asked for less, so it is worth another try.
-    if (create_device_result != VK_SUCCESS && bridge_config.fsr)
+    const bool refused =
+        create_device_result != VK_SUCCESS && create_device_result != VK_ERROR_DEVICE_LOST;
+    if (refused && bridge_config.fsr)
       throw mw34::fsr::Unavailable("the graphics driver refused the features FSR needs (" +
                                    std::to_string(int(create_device_result)) + ")");
     check(create_device_result, "create device");
@@ -9003,6 +9013,12 @@ private:
   // clamp). Bit16 tags world draws for AF; HUD, text and the FXAA input use
   // their own level-zero sampling unchanged.
   VkSampler sampler(unsigned key) {
+    // FSR gathers several frames, so it can show more texture detail than one frame of this
+    // size may hold. Without it, as in photo mode, the same detail would shimmer.
+    const bool for_fsr = (key & 0x10000U) && bridge_config.fsr && temporal_world_open_;
+    constexpr unsigned kForFsr = 0x80000000U;
+    if (for_fsr)
+      key |= kForFsr;
     auto it = samplers.find(key);
     if (it != samplers.end())
       return it->second;
@@ -9025,9 +9041,8 @@ private:
       si.anisotropyEnable = VK_TRUE;
       si.maxAnisotropy = float(anisotropy());
       si.maxLod = VK_LOD_CLAMP_NONE;
-      // FSR gathers several frames, so it can show more texture detail than one frame of this
-      // size may hold. AMD's rule: log2(render size / output size) - 1.
-      if (bridge_config.fsr)
+      // AMD's rule: log2(render size / output size) - 1.
+      if (for_fsr)
         si.mipLodBias = std::log2(float(world_scale_percent()) / 100.f) - 1.f;
       ++af_samplers;
     }
