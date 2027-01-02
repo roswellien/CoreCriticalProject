@@ -1928,7 +1928,7 @@ void choose_entry(Args& a) {
         mech3::EntryRun& run = mech3::entry_run();
         const bool ia = a.entry_ia || e->kind == mech3::CampaignEntry::kInstantAction;
         run.screen = test ? (a.entry_edit ? mech3::EntryRun::kEdit : mech3::EntryRun::kTest) : ia ? mech3::EntryRun::kInstantAction : mp ? mech3::EntryRun::kMultiplayer : mech3::EntryRun::kPlay;
-        run.id = e->id, run.mod = e->mod, run.campaign = e->campaign;
+        mech3::entry_run_plays(run, *e);
         run.world = a.entry_test_world, run.number = a.entry_test_number;
       }
     }

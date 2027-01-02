@@ -10,11 +10,15 @@
 // comes back to it, and the screen's BACK leaves (the program starts again
 // plain, on MODS). Unset, the original's main menu.
 namespace mech3 {
+struct CampaignEntry;
 
 struct EntryRun {
   enum Screen { kNone, kPlay, kInstantAction, kTest, kEdit, kMultiplayer } screen = kNone;
   std::string id;               // the entry (campaign_entries.h)
-  std::string mod, campaign;    // a mod's campaign: its folder and campaign= id; "" the game's own
+  std::string mod;              // the entry's own mod folder; "" the game's own
+  // The campaign file it plays (CampaignEntry::played_mod, played_campaign): a copy's is usually in the mod
+  // it was copied from, not in `mod`. "" the game's own campaign.
+  std::string campaign_mod, campaign;
   std::function<void()> leave;  // the program's: the game closed and started again on MODS
   bool opened = false;          // its screen opened since the main menu was last entered
   bool left = false;            // leave called
@@ -31,6 +35,8 @@ struct EntryRun {
   std::string choose;
 };
 EntryRun& entry_run();
+// The run set to play `entry`: its id, its mod and the campaign file it plays. The screen is the caller's.
+void entry_run_plays(EntryRun& run, const CampaignEntry& entry);
 
 // Launcher PLAY keeps the normal main menu. Mounts stay fixed for a game session;
 // selecting a mode only needs another session when its ordered mounts differ.
