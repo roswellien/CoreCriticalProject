@@ -1,0 +1,251 @@
+{
+  "pack_id": "iron_ridge_outpost",
+  "pack_title": "Iron Ridge Outpost",
+  "author": "Core Critical",
+  "version": "1.0.0",
+  "description": "Demo map: a small outpost on the plateau of Tranquil. Open it, change it and export it.",
+  "base_operation": "c1",
+  "terrain": {
+    "biome": "c1",
+    "width": 3000,
+    "depth": 3000,
+    "height_scale": 85,
+    "water_level": 3,
+    "roughness": 0.55
+  },
+  "objectives": {
+    "primary": [
+      {
+        "id": "obj_pri_1",
+        "desc": "Destroy the command bunker",
+        "target": "bunk_cmd",
+        "completed": false
+      },
+      {
+        "id": "obj_pri_2",
+        "desc": "Reach the extraction zone",
+        "target": "trig_evac",
+        "completed": false
+      }
+    ],
+    "secondary": [
+      {
+        "id": "obj_sec_1",
+        "desc": "Destroy the factory",
+        "target": "factory_1",
+        "completed": false
+      }
+    ],
+    "briefing_text": "A Smoke Jaguar outpost holds the plateau. Destroy its command bunker, then walk to the extraction zone.",
+    "audio_track": "action_theme_1"
+  },
+  "drop_config": {},
+  "assets": [
+    {
+      "asset_id": "p_spawn",
+      "asset_type": "spawn",
+      "name": "Start Point",
+      "x": -800,
+      "y": 2.9,
+      "z": -1800,
+      "yaw_deg": 90,
+      "faction": "player",
+      "health": 100
+    },
+    {
+      "asset_id": "bunk_cmd",
+      "asset_type": "bunker",
+      "name": "Outpost Command Bunker",
+      "x": -400,
+      "y": 20.4,
+      "z": -1900,
+      "yaw_deg": 180,
+      "faction": "enemy",
+      "health": 250,
+      "is_objective": true
+    },
+    {
+      "asset_id": "factory_1",
+      "asset_type": "factory",
+      "name": "Outpost Factory",
+      "x": -300,
+      "y": 16.2,
+      "z": -2060,
+      "yaw_deg": 180,
+      "faction": "enemy",
+      "health": 300,
+      "is_objective": true
+    },
+    {
+      "asset_id": "garrison_1",
+      "asset_type": "city_building",
+      "name": "Garrison Block",
+      "x": -480,
+      "y": 18.1,
+      "z": -1960,
+      "yaw_deg": 0,
+      "faction": "enemy",
+      "health": 180
+    },
+    {
+      "asset_id": "garrison_2",
+      "asset_type": "city_building",
+      "name": "Officers' Quarters",
+      "x": -300,
+      "y": 18.1,
+      "z": -1900,
+      "yaw_deg": 90,
+      "faction": "enemy",
+      "health": 180
+    },
+    {
+      "asset_id": "repair_1",
+      "asset_type": "repair_station",
+      "name": "Field Repair Station",
+      "x": -700,
+      "y": 6.3,
+      "z": -1900,
+      "yaw_deg": 90,
+      "faction": "neutral",
+      "health": 200
+    },
+    {
+      "asset_id": "tur_srm_1",
+      "asset_type": "turret_srm",
+      "name": "West SRM Turret",
+      "x": -560,
+      "y": 12.6,
+      "z": -1880,
+      "yaw_deg": 270,
+      "faction": "enemy",
+      "health": 120
+    },
+    {
+      "asset_id": "tur_srm_2",
+      "asset_type": "turret_srm",
+      "name": "South SRM Turret",
+      "x": -400,
+      "y": 8.0,
+      "z": -1780,
+      "yaw_deg": 0,
+      "faction": "enemy",
+      "health": 120
+    },
+    {
+      "asset_id": "tur_srm_3",
+      "asset_type": "turret_srm",
+      "name": "North SRM Turret",
+      "x": -460,
+      "y": 12.2,
+      "z": -2080,
+      "yaw_deg": 225,
+      "faction": "enemy",
+      "health": 120
+    },
+    {
+      "asset_id": "tur_stk_1",
+      "asset_type": "turret_streak",
+      "name": "Gate Streak Turret",
+      "x": -500,
+      "y": 9.7,
+      "z": -1820,
+      "yaw_deg": 300,
+      "faction": "enemy",
+      "health": 120
+    },
+    {
+      "asset_id": "crate_1",
+      "asset_type": "crate",
+      "name": "Supply Crates",
+      "x": -360,
+      "y": 19.3,
+      "z": -1960,
+      "yaw_deg": 20,
+      "faction": "neutral",
+      "health": 40
+    },
+    {
+      "asset_id": "crate_2",
+      "asset_type": "crate",
+      "name": "Spare Parts",
+      "x": -345,
+      "y": 17.8,
+      "z": -1975,
+      "yaw_deg": 75,
+      "faction": "neutral",
+      "health": 40
+    },
+    {
+      "asset_id": "barrels_1",
+      "asset_type": "barrels",
+      "name": "Fuel Barrels",
+      "x": -260,
+      "y": 17.5,
+      "z": -2000,
+      "yaw_deg": 0,
+      "faction": "neutral",
+      "health": 30
+    },
+    {
+      "asset_id": "nav_alpha",
+      "asset_type": "nav",
+      "name": "Nav Alpha (Repair Station)",
+      "x": -700,
+      "y": 4.1,
+      "z": -1860,
+      "yaw_deg": 0,
+      "faction": "neutral",
+      "health": 100
+    },
+    {
+      "asset_id": "nav_beta",
+      "asset_type": "nav",
+      "name": "Nav Beta (Outpost)",
+      "x": -420,
+      "y": 16.3,
+      "z": -1860,
+      "yaw_deg": 0,
+      "faction": "neutral",
+      "health": 100
+    },
+    {
+      "asset_id": "nav_gamma",
+      "asset_type": "nav",
+      "name": "Nav Gamma (Extraction)",
+      "x": -800,
+      "y": 1.5,
+      "z": -2000,
+      "yaw_deg": 0,
+      "faction": "neutral",
+      "health": 100
+    },
+    {
+      "asset_id": "trig_gate",
+      "asset_type": "trig_sensor",
+      "name": "Outpost Approach",
+      "x": -600,
+      "y": 8.2,
+      "z": -1850,
+      "yaw_deg": 0,
+      "faction": "player",
+      "health": 100,
+      "trigger_radius": 80,
+      "trigger_action": "radio_callout",
+      "trigger_message": "HQ: Outpost ahead. Expect turrets."
+    },
+    {
+      "asset_id": "trig_evac_zone",
+      "asset_type": "trig_evac",
+      "name": "Extraction Zone",
+      "x": -800,
+      "y": 1.5,
+      "z": -2000,
+      "yaw_deg": 0,
+      "faction": "player",
+      "health": 100,
+      "trigger_radius": 50,
+      "trigger_action": "evac_complete",
+      "trigger_message": "HQ: Dropship is down. Good work."
+    }
+  ]
+}

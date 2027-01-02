@@ -1,0 +1,17 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.MapInspector"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                  AutomationProperties.Name="Object details">
+        <StackPanel Margin="0,0,6,0">
+            <TextBlock x:Name="Heading" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,8"
+                       AutomationProperties.Name="Selected object" />
+            <StackPanel x:Name="Fields" />
+            <Button x:Name="GroundButton" Content="Set on ground" Click="SetOnGround" Padding="10,4"
+                    Margin="0,4,0,8" HorizontalAlignment="Left" Visibility="Collapsed"
+                    ToolTipService.ShowOnDisabled="True"
+                    AutomationProperties.Name="Set on ground"
+                    Style="{StaticResource StudioButton}" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
