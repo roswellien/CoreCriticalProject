@@ -311,11 +311,16 @@ public static class DonorImportFlow
     internal static async Task RemoveOwnedRequestAsync(string requestScratch)
     {
         // Killing a child process can return before Windows releases its last file
-        // handle. Retry only this request's owned tree, never enumerate other runs.
+        // handle. Retry only this request's owned file or tree, never enumerate other runs.
         for (int attempt = 0; attempt < 10; attempt++)
         {
             try
             {
+                if (File.Exists(requestScratch))
+                {
+                    File.Delete(requestScratch);
+                    return;
+                }
                 if (!Directory.Exists(requestScratch)) return;
                 ExportSource.RequireUnlinkedPath(requestScratch);
                 Directory.Delete(requestScratch, recursive: true);

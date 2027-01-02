@@ -223,7 +223,7 @@ public static class DonorFitFlow
         }
         finally
         {
-            File.Delete(requestPath);
+            await DonorImportFlow.RemoveOwnedRequestAsync(requestPath);
             foreach (string folder in UnfinishedFolders(parent, unfinishedPrefix)
                 .Where(name => !earlier.Contains(name)))
                 await DonorImportFlow.RemoveOwnedRequestAsync(folder);

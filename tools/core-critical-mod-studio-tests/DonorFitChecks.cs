@@ -36,7 +36,8 @@ internal static class DonorFitChecks
         foreach (string part in new[] { "window", "activation" })
         {
             var client = new ContentToolClient(Environment.ProcessPath!);
-            await client.RunAsync([ProbeArgument, part], timeout: TimeSpan.FromMinutes(5),
+            await client.RunAsync(
+                [ProbeArgument, part, Directory.GetCurrentDirectory()], timeout: TimeSpan.FromMinutes(5),
                 environment: new Dictionary<string, string?>
                 {
                     [DonorImportFeature.EnvironmentVariable] = "1"
@@ -44,10 +45,11 @@ internal static class DonorFitChecks
         }
     }
 
-    public static Task<int> ProbeAsync(string part) =>
+    /// <param name="checkout">A tool process starts in its own folder, not in the caller's.</param>
+    public static Task<int> ProbeAsync(string part, string checkout) =>
         RunProbeAsync(TimeSpan.FromMinutes(4), async root =>
     {
-        var layout = ModStudioLayout.Discover(Directory.GetCurrentDirectory());
+        var layout = ModStudioLayout.Discover(checkout);
         var fixture = await DonorFitFixture.CreateAsync(Path.Combine(root, "fixture"), layout);
         if (part == "activation") await DonorActivationChecks.RunAsync(fixture, root);
         else
@@ -160,10 +162,13 @@ internal static class DonorFitChecks
     {
         var started = new TaskCompletionSource();
         string fitFolder = Path.Combine(project.Folder, "fit");
-        var bridge = fixture.CreateBridge(async (_, cancellation) =>
+        var bridge = fixture.CreateBridge(async (requestPath, cancellation) =>
         {
             // A stopped Python process can't remove the folder it was writing to.
             Directory.CreateDirectory(Path.Combine(fitFolder, ".donor-fit-left-behind"));
+            // Windows can keep a stopped process's files open for a moment.
+            var heldRequest = File.Open(requestPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            cancellation.Register(() => _ = Task.Delay(150).ContinueWith(_ => heldRequest.Dispose()));
             started.SetResult();
             await Task.Delay(Timeout.Infinite, cancellation);
         });
