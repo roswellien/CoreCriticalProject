@@ -89,6 +89,12 @@ std::vector<std::string> restart_args(const std::vector<std::string>& args, cons
   return out;
 }
 
+std::vector<std::string> args_for_log(std::vector<std::string> args) {
+  for (size_t i = 1; i < args.size(); ++i)
+    if (args[i - 1] == "--net-lan" || args[i - 1] == "--join") args[i] = "<address>";
+  return args;
+}
+
 void restart_ask(const RestartTo& to) { g_to = to, g_asked = true; }
 bool restart_asked(RestartTo* to) {
   if (!g_asked) return false;
@@ -193,7 +199,8 @@ bool restart_into(const std::string&, const std::vector<std::string>& args, std:
     return false;
   }
   std::printf("mw3: starting again as process %lu%s: %s\n", static_cast<unsigned long>(pi.dwProcessId),
-              fresh ? " (with no standard handles: this log is a file)" : "", narrow(line).c_str());
+              fresh ? " (with no standard handles: this log is a file)" : "",
+              win_command_line(narrow(exe), args_for_log(args)).c_str());
   std::fflush(nullptr);
   std::fclose(stdout), std::fclose(stderr);    // the log let go before the new start renames it
   AllowSetForegroundWindow(pi.dwProcessId);     // its window may come to the front as ours did

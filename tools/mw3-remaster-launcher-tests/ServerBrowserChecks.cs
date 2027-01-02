@@ -51,6 +51,8 @@ internal static class ServerBrowserChecks
             "The launcher and the game have different network protocols");
         Check(Value("mech3/mp_version.h", "kGameVersion") == $"0x{GameServerInfo.OwnGameVersion:x}",
             "The launcher and the game have different game versions");
+        Check(new GameServerInfo { Id = "", Protocol = GameServerInfo.OwnProtocol, GameVersion = GameServerInfo.OwnGameVersion }
+            .Version == GameServerInfo.OwnVersion, "The launcher shows a wrong version of its own");
     }
 
     private static void CheckAddresses()
@@ -317,7 +319,7 @@ internal static class ServerBrowserChecks
 
             WaitFor(() => Names() == "Popular,Core Critical 1,Far away", () => "The servers didn't show: " + Names());
             Check(((ServerRow)list.Items[1]).Ping == "about 45 ms", "The estimated ping isn't shown");
-            Check(((ServerRow)list.Items[0]).State == "Another version", "Another version isn't shown");
+            Check(((ServerRow)list.Items[0]).State == "Needs version 3.40", "Another version isn't shown");
             Check(!Find<Button>("BtnJoin").IsEnabled, "One can join without a server");
 
             Select(FirstId);
@@ -420,7 +422,7 @@ internal static class ServerBrowserChecks
             var state = (TextBlock)panel.FindName("TxtSelectedState");
             WaitFor(() => list.Items.Count == 1, () => "The server didn't show");
             list.SelectedIndex = 0;
-            WaitFor(() => state.Text.StartsWith("It runs another version"), () => "Another version: " + state.Text);
+            WaitFor(() => state.Text.StartsWith("Needs another version of the game: 3.40."), () => "Another version: " + state.Text);
             Check(!((Button)panel.FindName("BtnJoin")).IsEnabled, "One can join another version");
         }
         finally { window.Close(); }

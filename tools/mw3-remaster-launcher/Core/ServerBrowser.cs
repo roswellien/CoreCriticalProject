@@ -29,6 +29,9 @@ public sealed record GameServerInfo
     // kGameVersion in mp_version.h. ServerBrowserChecks compares them with those files.
     public const uint OwnProtocol = 2;
     public const uint OwnGameVersion = 0x28;
+    public const string OwnVersion = "2.40"; // as Version below
+    /// <summary>The network's version and the game's. The launcher's own number says neither.</summary>
+    public string Version => $"{Protocol}.{GameVersion}";
     /// <summary>A server that has not answered yet (Protocol 0) counts as the same.</summary>
     public bool IsOtherVersion =>
         Protocol != 0 && (Protocol != OwnProtocol || GameVersion != OwnGameVersion);

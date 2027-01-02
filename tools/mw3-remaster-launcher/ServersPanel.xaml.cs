@@ -207,7 +207,7 @@ public partial class ServersPanel : UserControl
         server.MaxPlayers > 0 ? $"{server.Players} / {server.MaxPlayers}" : "–",
         server.State switch
         {
-            _ when server.IsOtherVersion => "Another version",
+            _ when server.IsOtherVersion => "Needs version " + server.Version,
             "waiting" => "Waiting for players",
             "lobby" => "In the lobby",
             "playing" => "Playing",
@@ -377,7 +377,7 @@ public partial class ServersPanel : UserControl
         }
         TxtSelected.Text = server.Name;
         TxtSelectedState.Text = _selectedState.Length > 0 ? _selectedState
-            : server.IsOtherVersion ? "It runs another version of the game. Check for updates."
+            : server.IsOtherVersion ? $"Needs another version of the game: {server.Version}. Yours is {GameServerInfo.OwnVersion}."
             : server.MeasuredPing == null ? NotReachable
             : server.IsFull ? "The server is full."
             : $"Ping {server.MeasuredPing} ms. Ready to join.";

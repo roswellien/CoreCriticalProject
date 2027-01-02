@@ -49,6 +49,7 @@ namespace MW3RemasterLauncher
         private bool _nativeSessionActive;
         private bool _assetInstallActive;
         private bool _launchPreparing;
+        private bool _originalGameActive; // started with D7VK
 
         private void SetLaunchPreparing(bool preparing)
         {
@@ -1051,6 +1052,7 @@ namespace MW3RemasterLauncher
                         settingsSnapshot, packsSnapshot, _d7vkRunner.LastLogPath, runtimeVersion);
                     _lastReportSession = sessionContext;
                     process.EnableRaisingEvents = true;
+                    _originalGameActive = true;
                     _ = ObserveD7VkCompletionAsync(process, sessionContext);
                 }
                 catch (Exception error)
@@ -1076,13 +1078,13 @@ namespace MW3RemasterLauncher
         /// <summary>Starts the game for a server. Returns why not, or null if it does.</summary>
         private string? JoinServer(System.Net.IPEndPoint server)
         {
-            if (_nativeSessionActive || _launchPreparing) return "The game is already running. Close it first.";
+            if (_nativeSessionActive || _launchPreparing || _originalGameActive) return "The game is already running. Close it first.";
             if (_assetInstallActive) return "Packs are being installed. Try again when that is done.";
             if (!string.IsNullOrWhiteSpace(_settingsMgr.Current.ModularContentProfile))
                 return "Servers need the standard game. Switch off the content profile first.";
             if (!GameValidator.Validate(_settingsMgr.Current.GamePath).IsValid)
                 return "MechWarrior 3 was not found. Choose its folder first.";
-            // Such as while the original game runs, or if a part of the setup is missing.
+            // Such as if a part of the setup is missing.
             if (!BtnLaunchGame.IsEnabled) return "The game cannot start at the moment. The dashboard says why.";
             // The dashboard shows how far the start is.
             TabPlay.IsChecked = true;
@@ -1219,6 +1221,7 @@ namespace MW3RemasterLauncher
             try
             {
                 var exit = await GameRunner.WaitForCompletionAsync(process);
+                _originalGameActive = false;
                 RecordSessionExit(context, exit);
                 BtnLaunchGame.IsEnabled = true;
                 BtnLaunchGame.Content = "▶  LAUNCH ORIGINAL (D7VK)";
@@ -1229,6 +1232,7 @@ namespace MW3RemasterLauncher
             }
             catch (Exception error)
             {
+                _originalGameActive = false;
                 BtnLaunchGame.IsEnabled = true;
                 BtnLaunchGame.Content = "▶  LAUNCH ORIGINAL (D7VK)";
                 TxtStatusReady.Text = "⚠ COULD NOT READ GAME EXIT STATUS";
