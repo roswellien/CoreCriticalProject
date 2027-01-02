@@ -17,9 +17,10 @@ from http import HTTPStatus
 from pathlib import Path
 
 import catalogue
-from game_server import GameServerError
+from game_server import GameServer, GameServerError
 from machine import Machine
 from passwords import SHORTEST_PASSWORD, PasswordFile, SignIns
+from server_list import ServerList
 from server_settings import SettingsError
 
 COOKIE = "mw3_control"
@@ -78,8 +79,11 @@ def _load_page_files() -> dict[str, tuple[str, bytes]]:
 class ControlServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, machine: Machine, password_file: PasswordFile) -> None:
+    def __init__(
+        self, machine: Machine, password_file: PasswordFile, server_list: ServerList
+    ) -> None:
         self.machine = machine
+        self.server_list = server_list
         self.password_file = password_file
         self.sign_ins = SignIns(password_file)
         self.page_files = _load_page_files()
@@ -177,7 +181,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._require_sign_in()
         machine = self.server.machine
         if self.path == "/api/servers":
-            self._send_json({"servers": [server.describe() for server in machine.servers()]})
+            self._send_json({"servers": [self._describe(server) for server in machine.servers()]})
             return
         path, _, query = self.path.partition("?")
         match = _SERVER_PATH.fullmatch(path)
@@ -189,6 +193,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(machine.server(match[1]).log_after(count))
         else:
             raise RequestError(HTTPStatus.NOT_FOUND, "There is nothing here.")
+
+    def _describe(self, server: GameServer) -> dict:
+        return server.describe() | {"public_list": self.server.server_list.describe(server.id)}
 
     def _post(self) -> None:
         body = self._read_body()
@@ -232,6 +239,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             server.send("load")
         elif action == "end_round":
             server.send("unload")
+        elif action == "set_public" and isinstance(value, bool):
+            server.set_public(value)
         elif action == "next_map" and isinstance(value, str) and value in catalogue.MAP_IDS:
             server.send(f"map {value}")
         elif action == "kick" and _PILOT_ID.fullmatch(str(value)):

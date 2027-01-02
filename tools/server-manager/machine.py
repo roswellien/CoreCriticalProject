@@ -37,6 +37,8 @@ class MachineConfig:
     game_ports: tuple[int, ...]
     port: int = DEFAULT_PAGE_PORT
     host_names: tuple[str, ...] = ()  # by which a browser may call the page, besides the address
+    # Where servers are reported whose operator wants them in the public list.
+    server_list_url: str = "https://corecritical.dev/api/servers"
     links: tuple[dict, ...] = ()  # to the pages of other machines: name and url
 
 
@@ -78,6 +80,8 @@ def _check_config(path: Path, config: MachineConfig) -> None:
         raise ConfigError(f"{path}: port and game_ports must be numbers from 1 to 65535")
     if len(set(config.game_ports)) != len(config.game_ports):
         raise ConfigError(f"{path}: game_ports has one port twice")
+    if not str(config.server_list_url).startswith(("http://", "https://")):
+        raise ConfigError(f"{path}: server_list_url must start with https://")
     if not all(link["url"].startswith(("http://", "https://")) for link in config.links):
         raise ConfigError(f"{path}: the url of a link must start with http://")
 

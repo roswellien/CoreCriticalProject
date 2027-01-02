@@ -4,7 +4,10 @@ The name in the settings tells it to misbehave: "crash" ends it at once, "stuck"
 end of its input, and "deaf" reads none of it. Commands that only exist here: "join ID NAME" and "print TEXT".
 """
 
+import socket
+import struct
 import sys
+import threading
 import time
 import tomllib
 
@@ -12,6 +15,26 @@ import tomllib
 def say(line: str) -> None:
     sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
     sys.stdout.buffer.flush()
+
+
+def answer_searches(settings: dict, players: dict) -> None:
+    """Like net_enet.cpp: who asks with 128 bytes learns what the server is."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as answerer:
+        try:
+            answerer.bind((settings["address"], settings["port"]))
+        except OSError:
+            return  # Most tests do not need it, and the port can be in use on this computer.
+        while True:
+            try:
+                question, asker = answerer.recvfrom(2048)
+            except ConnectionResetError:
+                continue  # Windows tells this way that an asker did not wait.
+            if len(question) < 128 or not question.startswith(b"MW3R?"):
+                continue
+            name = settings["name"].encode("utf-8")[:63]
+            answer = b"MW3R!" + struct.pack("<IHI", 2, settings["port"], len(name)) + name
+            answer += struct.pack("<6I", len(players), settings["max_players"], 0, 40, 0, 0)
+            answerer.sendto(answer, asker)
 
 
 def main() -> int:
@@ -31,6 +54,7 @@ def main() -> int:
     while settings["name"] == "deaf":
         time.sleep(1)
     players: dict[str, str] = {}
+    threading.Thread(target=answer_searches, args=(settings, players), daemon=True).start()
     for raw_line in sys.stdin.buffer:
         words = raw_line.decode().strip().split(" ", 2)
         if words[0] == "players":

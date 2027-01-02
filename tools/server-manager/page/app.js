@@ -305,6 +305,23 @@ function buildOverview(panel, server) {
     const mapField = element("div", { class: "field" }, [mapLabel, mapSelect]);
     round.append(mapField, element("div", { class: "buttons" }, [row]));
     panel.append(round);
+    const isPublic = element("input", { type: "checkbox", id: "is-public" });
+    isPublic.addEventListener("change", () => {
+        const text = isPublic.checked
+            ? "Everybody can find this server now."
+            : "The server is being taken off the list.";
+        act(chosen(), "set_public", isPublic.checked, text);
+    });
+    panel.append(
+        element("div", { class: "box" }, [
+            element("h3", {}, "PUBLIC SERVER LIST"),
+            element("label", { class: "check" }, [
+                isPublic,
+                "Show this server to everybody in the launcher",
+            ]),
+            element("p", { id: "public-state", class: "muted" }),
+        ]),
+    );
     panel.append(
         element("div", { class: "box" }, [
             element("h3", {}, "PLAYERS"),
@@ -353,8 +370,24 @@ function fillServer(server) {
     mapSelect.disabled = !isRunning;
     // Not while the operator has the list open.
     if (document.activeElement !== mapSelect) mapSelect.value = server.next_map;
+    fillPublic(server);
     fillPlayers(server);
     fillResult(server.last_result);
+}
+
+function fillPublic(server) {
+    const isPublic = byId("is-public");
+    isPublic.disabled = busyIds.has(server.id);
+    isPublic.checked = server.is_public;
+    byId("public-state").textContent = describePublic(server);
+}
+
+function describePublic(server) {
+    const name = "The list shows its name, map and number of players, and no address.";
+    if (!server.is_public) return `Only people who know the address find it. ${name}`;
+    if (server.state !== "running") return "It is in the list while it runs.";
+    if (server.public_list.problem) return `Not up to date. ${server.public_list.problem}`;
+    return server.public_list.is_listed ? `It is in the list. ${name}` : "It will be listed soon.";
 }
 
 function fillPower(server) {

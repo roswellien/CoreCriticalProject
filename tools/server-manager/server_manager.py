@@ -16,6 +16,7 @@ from pathlib import Path
 
 from machine import ConfigError, Machine, MachineConfig, read_config
 from passwords import PasswordFile
+from server_list import ServerList
 from web import ControlServer
 
 
@@ -43,10 +44,11 @@ def run(config: MachineConfig) -> int:
         print(f"{config.program} is missing", file=sys.stderr)
         return 1
     machine = Machine(config)
+    server_list = ServerList(machine, config.server_list_url)
     password_file = _password_file(config)
     try:
         # Before any game server starts: if this program already runs, this fails.
-        page = ControlServer(machine, password_file)
+        page = ControlServer(machine, password_file, server_list)
     except OSError as error:
         print(f"Cannot listen on {config.address}:{config.port}: {error}", file=sys.stderr)
         return 1
@@ -58,6 +60,7 @@ def run(config: MachineConfig) -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     machine.start_wanted()
+    server_list.start()
     print(f"The control page is http://{config.address}:{config.port}/", flush=True)
     if not password_file.version():
         print("It has no password yet, so nobody can sign in. Use set-password.", flush=True)
@@ -65,6 +68,7 @@ def run(config: MachineConfig) -> int:
         page.serve_forever()
     finally:
         page.server_close()
+        server_list.stop()
         machine.stop_all()
     return 0
 
