@@ -4610,7 +4610,7 @@ private:
     }
     f.vkCmdEndRenderPass(cmd);
     if (temporal_world_scene)
-      record_temporal_mask_pass(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags,
+      record_temporal_mask_pass(s, drawSets, skin_sets, sunSet, visibility_flags,
                                 temporal_objects, readback_out);
     if (!flare_sky_draws.empty())
       record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,

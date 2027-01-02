@@ -29,7 +29,7 @@ VkShaderModule temporal_mask_frag_{};
 VkShaderModule temporal_model_vert_{};
 VkShaderModule temporal_object_mask_frag_{};
 VkRenderPass temporal_mask_render_pass_{};
-std::map<std::uint64_t, VkPipeline> temporal_mask_pipelines_;
+std::unordered_map<std::uint64_t, VkPipeline> temporal_mask_pipelines_;
 
 // What a blended draw's coverage is measured from. The values are the
 // kReactiveMode specialization constant in temporal_mask.frag.
@@ -69,12 +69,13 @@ static_assert(sizeof(TemporalObjectUniform) == 80);
 
 static constexpr std::uint32_t kMaxTemporalObjectId = 1u << 24;
 
+// The moving objects numbered this frame. Each object's number itself is kept in model_history.
 struct TemporalObjectRegistry {
   std::vector<mw34::temporal::ModelObjectKey> keys;
-  std::map<mw34::temporal::ModelObjectKey, std::uint32_t> key_to_id;
+  std::uint64_t frame_numbering{1};
   void clear() noexcept {
     keys.clear();
-    key_to_id.clear();
+    ++frame_numbering;
   }
 };
 
@@ -132,13 +133,16 @@ void reset_temporal_object_registry() noexcept {
 
 // Assigns a per-frame exact-float moving GPU object ID in [2, kMaxTemporalObjectId],
 // or returns 0u if the exact-float ID space or GPU storage range is exhausted.
+// The object must have been observed by model_history this frame.
 std::uint32_t register_temporal_object_key(const mw34::temporal::ModelObjectKey &key) {
   if (!temporal_object_registry_)
     temporal_object_registry_ = std::make_unique<TemporalObjectRegistry>();
   auto &reg = *temporal_object_registry_;
-  const auto it = reg.key_to_id.find(key);
-  if (it != reg.key_to_id.end())
-    return it->second;
+  auto *number = model_history.object_number(key);
+  if (!number)
+    return 0u;
+  if (number->frame_numbering == reg.frame_numbering)
+    return number->id;
   const std::uint64_t next_id = 2ULL + reg.keys.size();
   const std::uint64_t needed_bytes = (reg.keys.size() + 1ULL) * sizeof(std::uint32_t);
   if (next_id > kMaxTemporalObjectId ||
@@ -146,7 +150,7 @@ std::uint32_t register_temporal_object_key(const mw34::temporal::ModelObjectKey 
     return 0u;
   const auto id = std::uint32_t(next_id);
   reg.keys.push_back(key);
-  reg.key_to_id.emplace(key, id);
+  *number = {reg.frame_numbering, id};
   return id;
 }
 
@@ -1358,7 +1362,6 @@ void transition_temporal_reactive_targets() {
 // blended ones for their coverage, tested against the finished owner depth.
 void replay_temporal_draws(const Scene &s,
                            const std::vector<VkDescriptorSet> &drawSets,
-                           const std::vector<VkDescriptorSet> &drawNormalSets,
                            const std::vector<VkDescriptorSet> &skin_sets,
                            VkDescriptorSet sunSet,
                            const std::vector<unsigned> &visibility_flags,
@@ -1394,6 +1397,13 @@ void replay_temporal_draws(const Scene &s,
   VkDeviceSize zero = 0;
   f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
   VkBuffer boundVertices = vertexBuffer.buffer;
+  // Neighbouring draws often share state. Recording it again for each of a few thousand draws
+  // takes the render thread a noticeable part of a frame.
+  VkPipeline bound_pipeline{};
+  VkPipelineLayout bound_layout{};
+  VkDescriptorSet bound_material{};
+  VkRect2D bound_scissor{{-1, -1}, {}}; // no draw has a negative offset, so the first one differs
+  bool fog_is_bound = false;
 
   for (size_t orderAt = 0; orderAt < s.order.size(); ++orderAt) {
     const auto &o = s.order[orderAt];
@@ -1497,9 +1507,17 @@ void replay_temporal_draws(const Scene &s,
                                                         (d.push.mode[3] & 0x80000000U) != 0,
                                                         owner_mode, bool(d.native_alpha),
                                                         reactive_mode);
-    f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
-    f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
-                              &drawSets[o.index], 0, nullptr);
+    if (mask_pipe != bound_pipeline) {
+      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
+      bound_pipeline = mask_pipe;
+    }
+    // A set bound through another layout may not count for this one.
+    if (layout != bound_layout || drawSets[o.index] != bound_material) {
+      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+                                &drawSets[o.index], 0, nullptr);
+      bound_layout = layout;
+      bound_material = drawSets[o.index];
+    }
     if (object_motion) {
       const std::uint32_t obj_offset = std::uint32_t(o.index * temporal_object_stride_);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
@@ -1513,13 +1531,15 @@ void replay_temporal_draws(const Scene &s,
     } else if (lit) {
       const auto drawSunSet = skin_sets[o.index] ? skin_sets[o.index] : sunSet;
       const std::uint32_t offset = std::uint32_t(o.index * sunStride);
+      // The normal maps of set 2 are left out: this pass's fragment shaders do not light.
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &drawSunSet, 1,
                                 &offset);
-      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
-                                &drawNormalSets[o.index], 0, nullptr);
     }
     const VkRect2D sc = scaled(d.scissor);
-    f.vkCmdSetScissor(cmd, 0, 1, &sc);
+    if (std::memcmp(&sc, &bound_scissor, sizeof sc) != 0) {
+      f.vkCmdSetScissor(cmd, 0, 1, &sc);
+      bound_scissor = sc;
+    }
     const unsigned radial_far = uses_world_range(s, d) ? bridge_config.draw_distance : 0;
     if (model) {
       const auto &i = *d.model;
@@ -1558,7 +1578,9 @@ void replay_temporal_draws(const Scene &s,
       else
         f.vkCmdDraw(cmd, d.count, 1, i.world ? 0 : d.first, 0);
     } else {
-      f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+      if (!fog_is_bound)
+        f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+      fog_is_bound = true;
       if (lit) {
         const VkBuffer buffers[2]{vertexBuffer.buffer, normalBuffer.buffer};
         const VkDeviceSize offsets[2]{0, 0};
@@ -1610,7 +1632,6 @@ void replay_temporal_draws(const Scene &s,
 
 void record_temporal_mask_pass(const Scene &s,
                                const std::vector<VkDescriptorSet> &drawSets,
-                               const std::vector<VkDescriptorSet> &drawNormalSets,
                                const std::vector<VkDescriptorSet> &skin_sets,
                                VkDescriptorSet sunSet,
                                const std::vector<unsigned> &visibility_flags,
@@ -1620,7 +1641,7 @@ void record_temporal_mask_pass(const Scene &s,
       rw != temporal_extent_.width || rh != temporal_extent_.height)
     return;
   for (const bool reactive : {false, true})
-    replay_temporal_draws(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags,
+    replay_temporal_draws(s, drawSets, skin_sets, sunSet, visibility_flags,
                           temporal_objects, readback_out, reactive);
   // Set after both replays: each clears its own targets on the frame's first scene.
   temporal_mask_initialized_this_frame_ = true;
