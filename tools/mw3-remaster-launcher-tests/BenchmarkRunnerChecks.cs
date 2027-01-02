@@ -50,7 +50,8 @@ internal static class BenchmarkRunnerChecks
             ["provenance"] = new JsonObject { ["source_commit"] = new string('a', 40),
                 ["build_id"] = "authored-build", ["builder"] = "fixture" },
             ["capabilities"] = new JsonObject { ["mech-normal-maps"] = new JsonArray(1),
-                ["missile-exhaust"] = new JsonArray(1), ["performance-monitor"] = new JsonArray(1) }
+                ["missile-exhaust"] = new JsonArray(1), ["performance-monitor"] = new JsonArray(1),
+                ["fsr-upscaling"] = new JsonArray(1) }
         };
         File.WriteAllText(Path.Combine(runtime, "runtime.json"), descriptor.ToJsonString());
         var contract = Mw3ReRuntimeContract.ReadStructure(runtime);
@@ -69,14 +70,19 @@ internal static class BenchmarkRunnerChecks
         {
             var settings = new LauncherSettings { FogDistance = fog, DrawDistance = 1600,
                 PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true,
-                PerformanceMonitor = true, NightVisibility = "high", DynamicLighting = true, DaytimeLighting = true };
+                PerformanceMonitor = true, NightVisibility = "high", DynamicLighting = true,
+                DaytimeLighting = true,
+                Upscaler = "fsr", UpscaleMode = "performance" };
             var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 1600,
                 Array.Empty<string>(), Array.Empty<string>(),
                 Path.Combine(root, "mw3-re/profiles/native-preview/mw3-headlights.txt"), packs);
             var benchmark = BenchmarkRunner.PlanningOptions(settings, contract, packs, root);
             var expected = Mw3ReLaunchRequest.Create(contract,
                 play with { RenderThread = true, Vsync = false, DiskCache = false,
-                    Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off", DaytimeLighting = false } },
+                    Preview = play.Preview! with { PerformanceMonitor = false,
+                        NightVisibility = "off",
+                        DaytimeLighting = false,
+                        Upscaler = "off" } },
                 root, root, "native-preview");
             var actual = Mw3ReLaunchRequest.Create(contract, benchmark, root, root, "native-preview");
             Check(JsonNode.DeepEquals(JsonNode.Parse(expected), JsonNode.Parse(actual)), "Current request differs from Play");
@@ -90,6 +96,12 @@ internal static class BenchmarkRunnerChecks
             var nightVisibility = preview["night_visibility"]?.GetValue<string>() ?? "off";
             Check(nightVisibility == "off", "The benchmark would measure the Night Visibility pass");
             Check(preview["daytime_lighting"]?.GetValue<bool>() != true, "The benchmark would run in Daytime Lighting");
+            // #869: this runtime has FSR and Play uses it, but the game refuses a scored
+            // run with it.
+            Check(play.Preview!.Upscaler == "fsr" &&
+                  preview["supports_fsr_upscaling"]!.GetValue<bool>() &&
+                  preview["upscaler"]!.GetValue<string>() == "off",
+                "The benchmark would run with FSR upscaling");
         }
     }
 

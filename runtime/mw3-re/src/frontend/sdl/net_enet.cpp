@@ -86,6 +86,7 @@ constexpr uint32_t kPlaceTakenOver = 2;
 // The server's word to its clients when it closes. Its rounds are over then, and
 // this is all that a client busy with something else hears: ENet throws away the
 // messages that were not read yet when the disconnect arrives.
+// Also for one pilot alone that the operator sends away: for that one it is the same.
 constexpr uint32_t kServerClosed = 3;
 // The server sends the load right after it has agreed to rounds, or never.
 constexpr uint32_t kReturnLoadWaitMs = 3000;
@@ -941,6 +942,21 @@ std::vector<uint32_t> EnetTransport::disconnect_pilots_without_rounds(
 
 std::vector<uint32_t> EnetTransport::disconnect_owing_pilots() {
   return impl_->disconnect_pilots(impl_->dedicated.peers_owing_load_results());
+}
+
+bool EnetTransport::send_pilot_away(uint32_t pilot_id) {
+  if (!impl_->is_dedicated_host() || pilot_id == 0) return false;
+  for (void* raw_peer : impl_->dedicated.admitted_peers()) {
+    if (impl_->dedicated.peer_player_id(raw_peer) != pilot_id) continue;
+    ENetPeer* const peer = static_cast<ENetPeer*>(raw_peer);
+    // After this word a game does not try to return. It needs no newer version for it. ENet
+    // repeats it until the game has confirmed it: a game that missed it would come back.
+    enet_peer_disconnect(peer, kServerClosed);
+    // For the session it is as if the player had quit, so that the place becomes free.
+    impl_->on_disconnect(peer, kPlayerQuit);
+    return true;
+  }
+  return impl_->dedicated.free_held_place(pilot_id);
 }
 
 bool EnetTransport::send_round_load(const znet::DedicatedRoundLoad& load) {

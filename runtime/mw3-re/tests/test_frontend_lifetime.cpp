@@ -450,6 +450,38 @@ void input_only_exception() {
           "input-only unwind retained direct platform input registration");
   require(host_cleared, "input-only unwind retained its expired host");
 }
+void menu_input_exception() {
+  sdlfe::SdlInput input;
+  sdlfe::SdlZinHost host(&input);
+  sdlfe::FrontendInputLifetime input_lifetime(host);
+  zin::set_input(&input);
+  require(zin::start(1, 0) == 0, "fixture did not start input before the menu");
+  bool menu_alive = true, caught_original = false;
+  int calls = 0, expired_calls = 0, failure_identity = 0;
+  try {
+    struct Menu {
+      bool& alive;
+      ~Menu() { alive = false; }
+    } menu{menu_alive};
+    sdlfe::FrontendMenuInputLifetime menu_lifetime(input.menu_up);
+    input.menu_up = [&] {
+      ++calls;
+      if (!menu_alive) ++expired_calls;
+      return false;
+    };
+    input.unacquire(platform::Input::kMouse);
+    require(calls != 0, "real input refresh did not consult the live menu");
+    throw InitiatingFailure(&failure_identity);
+  } catch (const InitiatingFailure& error) {
+    caught_original = error.identity == &failure_identity;
+  }
+  // Exercise the actual mouse_close -> unacquire -> refresh path after the
+  // borrowed menu has expired. The observer remains alive to detect misuse.
+  zin::stop();
+  require(caught_original, "menu unwind replaced the initiating refusal");
+  require(!menu_alive && !input.menu_up, "expired menu callback survived unwind");
+  require(expired_calls == 0, "mouse cleanup refreshed an expired menu");
+}
 }  // namespace
 
 int run_checks() {
@@ -464,8 +496,9 @@ int run_checks() {
                         {"before_app_return", +[] { ui_exit_path(UiExit::BeforeAppReturn); }},
                         {"repeated_release", +[] { ui_exit_path(UiExit::RepeatedRelease); }},
                         {"restore_live_registrations", restore_live_registrations},
-                        {"input_only_exception", input_only_exception}};
-  constexpr int expected_cases = 11;
+                        {"input_only_exception", input_only_exception},
+                        {"menu_input_exception", menu_input_exception}};
+  constexpr int expected_cases = 12;
   int executed = 0, failed = 0;
   for (const auto& test : cases) {
     ++executed;

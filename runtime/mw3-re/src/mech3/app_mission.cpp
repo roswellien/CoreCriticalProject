@@ -3331,6 +3331,11 @@ void GameEngine::view_draw_node(Handle, Handle node, Handle) {
   zcls::Node* cam = mission_node(*this, camera_);
   zcls::Node* n = mission_node(*this, node);
   if (!cam || !n) return;
+  struct MainCameraPass {
+    platform::Render3D* renderer = zvid::render3d();
+    MainCameraPass() { if (renderer) renderer->set_main_camera_pass(true); }
+    ~MainCameraPass() { if (renderer) renderer->set_main_camera_pass(false); }
+  } main_camera_pass;
   zcls::render_subtree(cam, n, 1);  // the Direct3D path
   scene_drawn_ = true;
 }

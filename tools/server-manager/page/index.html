@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Core Critical servers</title>
+        <link rel="icon" href="/assets/brand-mark.png" />
+        <link rel="stylesheet" href="/style.css" />
+        <script src="/app.js" type="module"></script>
+    </head>
+    <body>
+        <header class="title-bar">
+            <img src="/assets/brand-mark.png" alt="" width="26" height="26" />
+            <div>
+                <div class="brand">CORE CRITICAL</div>
+                <div class="brand-sub">SERVER CONTROL</div>
+            </div>
+            <div class="title-right">
+                <span id="machine-address" class="muted"></span>
+                <button id="sign-out" class="secondary small" hidden>Sign out</button>
+            </div>
+        </header>
+        <nav id="machines" class="tabs" aria-label="Machines" hidden></nav>
+        <p id="offline" class="alert" role="alert" hidden>
+            No answer from this machine. Trying again…
+        </p>
+
+        <main>
+            <noscript>This page needs JavaScript.</noscript>
+
+            <form id="sign-in" class="card sign-in" hidden>
+                <h1>Sign in</h1>
+                <p id="sign-in-text" class="muted"></p>
+                <label for="password">Password</label>
+                <input id="password" type="password" autocomplete="current-password" required />
+                <p id="sign-in-error" class="error" role="alert"></p>
+                <button class="primary">SIGN IN</button>
+            </form>
+
+            <div id="control" hidden>
+                <section class="server-list" aria-label="Game servers">
+                    <h2>GAME SERVERS</h2>
+                    <div id="servers"></div>
+                    <button id="add-server" class="secondary wide">+ Add a server</button>
+                </section>
+                <section id="server" class="card" aria-live="off"></section>
+            </div>
+        </main>
+
+        <footer class="action-rail">
+            <span id="summary"></span>
+            <span id="message" role="status"></span>
+        </footer>
+
+        <dialog id="confirm">
+            <form method="dialog">
+                <h2 id="confirm-title"></h2>
+                <p id="confirm-text"></p>
+                <div class="buttons">
+                    <button value="no" class="secondary">Cancel</button>
+                    <button id="confirm-yes" value="yes" class="primary small"></button>
+                </div>
+            </form>
+        </dialog>
+    </body>
+</html>

@@ -2550,8 +2550,8 @@ void update_mech_shadows() {
     const float ground = e.mech && e.mech->skis ? e.mech->skis->ground[6] : pos->y;
     const float at[3] = {pos->x, pos->y, pos->z};
     zmod::shadow_set_position(caster, at);
-    zmod::shadow_draw(caster, light->floats(0x84), ground);
-    zmod::shadow_upload(caster);
+    // The image itself is painted and uploaded only if something is drawn with it.
+    zmod::shadow_plan(caster, light->floats(0x84), ground);
   }
 }
 

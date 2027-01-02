@@ -8,6 +8,11 @@
       "binding": "CRASH_REPORT_DB",
       "database_name": "corecritical-crash-reports",
       "database_id": "91068621-6ab1-447f-9673-db939b1b0cf3"
+    },
+    {
+      "binding": "SERVER_LIST_DB",
+      "database_name": "corecritical-server-list",
+      "database_id": "6231c5bb-c314-408f-9f55-0d7563691c9a"
     }
   ],
   "r2_buckets": [

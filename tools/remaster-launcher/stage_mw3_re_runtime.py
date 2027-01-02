@@ -33,9 +33,11 @@ _DEFAULT_CAPABILITIES = (("controller-profile", (1,)), ("input-bindings", (1,)),
 _TOOL_NAMES = {"git": "git.exe", "cmake": "cmake.exe", "ninja": "ninja.exe",
                "clang_cl": "clang-cl.exe", "glslang": "glslangValidator.exe",
                "dxc": "dxc.exe", "dumpbin": "dumpbin.exe"}
+# fidelityfx_sdk: the Kits/FidelityFX folder of AMD's SDK (see fidelityfx_files.py).
 # freetype: a static FreeType 2.14.3 install prefix, linked into mw3.exe through RmlUi (see _notice_inputs).
 _DIRECTORIES = ("source", "vs", "sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "crt_root",
-                "vulkan_headers", "ttf_notices", "freetype", "explosion_resources")
+                "vulkan_headers", "ttf_notices", "freetype", "explosion_resources",
+                "fidelityfx_sdk")
 _WINDOWS_KEYS = ("SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "ProgramFiles",
                  "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "OS",
                  "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
@@ -657,6 +659,18 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(renderer_source, b"config.daytime_lighting = ")
             and _file_contains_bytes(renderer_source, b"bridge_config_.daytime_lighting")):
         caps.append(("daytime-lighting", (1,)))
+    # The launcher's FSR settings pass --cc-upscaler only when the runtime parses it, hands it to
+    # the renderer, was built with AMD's SDK and carries AMD's DLLs (#869). The DLL name is in
+    # the executable only when the SDK was.
+    import fidelityfx_files
+    if (executable is not None
+            and fidelityfx_files.has_complete_bundle(generated_files)
+            and _file_contains_bytes(main_source, b'"--cc-upscaler"')
+            and _file_contains_bytes(main_source, b"a.cc_assets.upscaler =")
+            and _file_contains_bytes(renderer_source, b"configure_upscaler(config, assets);")
+            and _file_contains_bytes(executable, b"--cc-upscaler")
+            and _file_contains_bytes(executable, b"amd_fidelityfx_upscaler_vk.dll")):
+        caps.append(("fsr-upscaling", (1,)))
     # The launcher maps the whole prepared-ui-v1 profile to "ui-artwork" v1. That covers HUD sprite
     # packs, passed as --cc-hud-artwork roots, and menu packs, whose HD background is passed as
     # --cc-menu-background. Declare it only when main parses both into the HUD options and the
@@ -857,6 +871,10 @@ def make_inventory(*, executable, release_roots, crt_root, dumpbin, notices, com
         import explosion_resources
         if not explosion_resources.has_complete_bundle(checked_generated):
             raise ValueError("enhanced-explosions capability requires the complete explosion resource bundle")
+    if any(name == "fsr-upscaling" for name, _ in normalized_capabilities):
+        import fidelityfx_files
+        if not fidelityfx_files.has_complete_bundle(checked_generated):
+            raise ValueError("fsr-upscaling capability requires AMD's FidelityFX DLLs")
     _descriptor(_pins(placeholder, provisional_generated), source_commit, builder, provisional_id,
                 capabilities=normalized_capabilities)
     pinned = []
@@ -1535,6 +1553,12 @@ def _notice_inputs(paths, source_commit):
     component("freetype-static", "2.14.3", "selected-static-prefix:freetype-2.14.3",
               {"licenses/freetype-static/" + basename: freetype / "share/licenses/freetype-2.14.3" / basename
                for basename in ("LICENSE.TXT", "FTL.TXT")})
+    import fidelityfx_files
+    sdk_version, sdk_files = fidelityfx_files.checked_sdk(paths["source"], paths["fidelityfx_sdk"])
+    component("fidelityfx", sdk_version, "reviewed-sdk-files:" + fidelityfx_files.PIN_FILE,
+              {fidelityfx_files.STAGED_NOTICE: sdk_files[fidelityfx_files.NOTICE_SOURCE]})
+    for relative, path in sdk_files.items():
+        inputs["fidelityfx-sdk/" + relative] = path
     for key, directory in (("archive-include", prefix / "include"), ("vulkan", paths["vulkan_headers"]),
                            ("freetype-include", freetype / "include")):
         for path in _directory(directory).rglob("*"):
@@ -1641,7 +1665,8 @@ def _native_cmake_options(paths):
                 MW3_VULKAN_HEADERS=paths["vulkan_headers"], GLSLANG=paths["glslang"], DXC=paths["dxc"],
                 LIBARCHIVE_INCLUDE=paths["archive_prefix"] / "include",
                 LIBARCHIVE_LIB=paths["archive_lib"], MW3_Z_LIB=paths["zlib_lib"],
-                MW3_LZMA_LIB=paths["lzma_lib"], Freetype_ROOT=paths["freetype"])
+                MW3_LZMA_LIB=paths["lzma_lib"], Freetype_ROOT=paths["freetype"],
+                MW3_FIDELITYFX_SDK_DIR=paths["fidelityfx_sdk"])
 
 
 def _cache(path):
@@ -1724,7 +1749,8 @@ def _validate_edges(paths, environment, allowed_system, build, *, target="mw3"):
     if target != "mw3":
         allowed += (configured_source,)
     allowed += tuple(paths[name].parent for name in ("sdl3", "sdl3_ttf", "sdl3_sound") if name in paths)
-    allowed += tuple(paths[name] for name in ("archive_prefix", "vulkan_headers", "freetype") if name in paths)
+    allowed += tuple(paths[name] for name in ("archive_prefix", "vulkan_headers", "freetype", "fidelityfx_sdk")
+                     if name in paths)
     library_search = (build, *( _directory(value) for value in environment["LIB"].split(";")))
     def path_allowed(path, *, directory=False):
         if directory and _unlinked(path).is_relative_to(build):
@@ -1920,6 +1946,9 @@ def produce(args):
     stock_headlight_catalog = build_catalog(placement_json, binding_header)
     explosion_inputs, explosion_generated = explosion_resources.collect_explosion_resources(
         paths["explosion_resources"])
+    import fidelityfx_files
+    _, sdk_files = fidelityfx_files.checked_sdk(paths["source"], paths["fidelityfx_sdk"])
+    fidelityfx_generated = fidelityfx_files.staged_dlls(sdk_files)
     if not 1 <= len(source_before["describe"]) <= 256:
         raise ValueError("Observed native version exceeds the bounded component index")
     components[0]["version"] = source_before["describe"]
@@ -1963,6 +1992,10 @@ def produce(args):
             input_key = "explosion-resources/" + staged_relative.removeprefix(explosion_resources.STAGED_PREFIX)
             if inputs_after[input_key] != dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()):
                 raise ValueError("Staged explosion resource bytes drifted from observed input")
+        for staged_relative, data in fidelityfx_generated:
+            observed = inputs_after["fidelityfx-sdk/signedbin/" + Path(staged_relative).name]
+            if observed != dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()):
+                raise ValueError("Staged FidelityFX bytes drifted from observed input")
         observation = dict(source=source_before, environment_policy=ENVIRONMENT_POLICY,
                            bootstrap_profile=bootstrap_profile,
                            toolchain_versions={name: environment[name] for name in
@@ -1978,6 +2011,7 @@ def produce(args):
         generated_files = (
             ("resources/stock-headlights.bin", stock_headlight_catalog),
             *explosion_generated,
+            *fidelityfx_generated,
             ("metadata/runtime-version.txt", runtime_version.encode("ascii")),
         )
         inventory = make_inventory(executable=executable,

@@ -92,8 +92,11 @@ public sealed class BenchmarkRunner
         // The benchmark measures the game itself, so the monitor stays off whatever Play uses (#1262).
         // Night Visibility and Daytime Lighting stay off too: an extra full-screen pass or different
         // lighting would make results from different players impossible to compare (#1283, #1287).
+        // So does upscaling: it draws the world at another resolution, and the game refuses a
+        // scored run with it on (#869).
         return play with { RenderThread = true, Vsync = false, DiskCache = false,
-            Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off", DaytimeLighting = false } };
+            Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off",
+                DaytimeLighting = false, Upscaler = "off" } };
     }
 
     public async Task<BenchmarkEvent> RunAsync(string mode, LauncherSettings settings,

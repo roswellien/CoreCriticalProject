@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 #include "crt/msvc_math.h"
 #include "gamez/zclass/class.h"
@@ -69,20 +70,67 @@ void ground_children(Node* node, const int32_t* mask, bool all) {
     if (all || tested(node->children[i])) ground_node(node->children[i], node->child_count(), mask);
 }
 
-// Mech3.exe 1.2 @ 0x004f1350. Masks out the probes outside the node's box in
-// x and z; 1 when none is left inside (the node is skipped), also for a node
-// without a box.
-int box_test(Node* node, int32_t* mask) {
-  if (!(node->flags() & kHasBox)) return 1;
+// What a SteadyWorld keeps for a node, with the parent's matrix it was worked out for. A node can
+// be reached under another matrix, and then it is worked out again. The node's own matrix is not
+// compared: only a cell's fades change it during a query, and no world has any.
+template <typename Value> struct Kept {
+  zmth::Mat34 parent;
+  bool parent_is_identity = false;
+  bool known = false;
+  Value value;
+};
+int g_steady_worlds = 0;
+
+// The node's value: the kept one in a SteadyWorld, else worked out now.
+template <typename Value>
+const Value& kept_or_fresh(std::unordered_map<const Node*, Kept<Value>>& all, Node* node,
+                           void (*work_out)(Node*, Value&)) {
+  static Value fresh;
+  if (g_steady_worlds == 0) {
+    work_out(node, fresh);
+    return fresh;
+  }
+  zmth::MatrixStack& stack = zmth::matrix_stack();
+  const bool parent_is_identity = stack.is_identity() != 0;
+  Kept<Value>& kept = all[node];
+  const bool same_parent =
+      kept.known && kept.parent_is_identity == parent_is_identity &&
+      (parent_is_identity || std::memcmp(&kept.parent, &stack.matrix(), sizeof kept.parent) == 0);
+  if (!same_parent) {
+    work_out(node, kept.value);
+    kept.parent = stack.matrix();
+    kept.parent_is_identity = parent_is_identity;
+    kept.known = true;
+  }
+  return kept.value;
+}
+
+// The lowest and highest x and z of a node's box in the world.
+struct GroundBounds {
+  float minx, maxx, minz, maxz;
+};
+void work_out_ground_bounds(Node* node, GroundBounds& bounds) {
+  auto& [minx, maxx, minz, maxz] = bounds;
   float c[8][2];
   node_box_xz(node, c);
-  float minx = c[0][0], maxx = c[0][0], minz = c[0][1], maxz = c[0][1];
+  minx = maxx = c[0][0];
+  minz = maxz = c[0][1];
   for (int i = 1; i < 8; ++i) {
     if (c[i][0] < minx) minx = c[i][0];
     else if (c[i][0] > maxx) maxx = c[i][0];
     if (c[i][1] < minz) minz = c[i][1];
     else if (maxz < c[i][1]) maxz = c[i][1];
   }
+}
+std::unordered_map<const Node*, Kept<GroundBounds>> g_kept_bounds;
+
+// Mech3.exe 1.2 @ 0x004f1350. Masks out the probes outside the node's box in
+// x and z; 1 when none is left inside (the node is skipped), also for a node
+// without a box.
+int box_test(Node* node, int32_t* mask) {
+  if (!(node->flags() & kHasBox)) return 1;
+  const auto& [minx, maxx, minz, maxz] =
+      kept_or_fresh(g_kept_bounds, node, work_out_ground_bounds);
   int none = 1;
   for (int32_t k = 0; k < g_q.count; ++k) {
     if (!mask[k]) continue;
@@ -215,14 +263,17 @@ int ground_node(Node* node, int32_t siblings, const int32_t* in) {
   }
 }
 
-// Mech3.exe 1.2 @ 0x004f1640. Masks out the segments whose box misses the
-// node's (both boxes in world space); 1 when none is left. With
-// INTERSECT_BBOX the box's faces are tested too and decide.
-int box_segments_test(Node* node, int32_t* mask) {
-  if (!(node->flags() & kHasBox)) return 1;
-  float c[8][3];
+// A node's box in the world: its corners, and the lowest and highest of them.
+struct WorldBox {
+  float corners[8][3];
+  float lo[3], hi[3];
+};
+void work_out_world_box(Node* node, WorldBox& box) {
+  auto& c = box.corners;
+  auto& lo = box.lo;
+  auto& hi = box.hi;
   node_box_corners(node, c);
-  float lo[3] = {c[0][0], c[0][1], c[0][2]}, hi[3] = {c[0][0], c[0][1], c[0][2]};
+  for (int axis = 0; axis < 3; ++axis) lo[axis] = hi[axis] = c[0][axis];
   for (int i = 1; i < 8; ++i) {
     if (c[i][0] < lo[0]) lo[0] = c[i][0];
     else if (c[i][0] > hi[0]) hi[0] = c[i][0];
@@ -231,6 +282,22 @@ int box_segments_test(Node* node, int32_t* mask) {
     if (c[i][2] < lo[2]) lo[2] = c[i][2];
     else if (hi[2] < c[i][2]) hi[2] = c[i][2];
   }
+}
+
+std::unordered_map<const Node*, Kept<WorldBox>> g_kept_boxes;
+
+const WorldBox& world_box(Node* node) {
+  return kept_or_fresh(g_kept_boxes, node, work_out_world_box);
+}
+
+// Mech3.exe 1.2 @ 0x004f1640. Masks out the segments whose box misses the
+// node's (both boxes in world space); 1 when none is left. With
+// INTERSECT_BBOX the box's faces are tested too and decide.
+int box_segments_test(Node* node, int32_t* mask) {
+  if (!(node->flags() & kHasBox)) return 1;
+  const WorldBox& box = world_box(node);
+  const auto& lo = box.lo;
+  const auto& hi = box.hi;
   int32_t any = 0;
   for (int32_t k = 0; k < g_sq.count; ++k) {
     if (!mask[k]) continue;
@@ -241,7 +308,8 @@ int box_segments_test(Node* node, int32_t* mask) {
     else
       any = 1;
   }
-  if (any && (node->flags() & 0x20)) any = zmod::box_segments(node, g_sq.out, g_sq.segs, mask, g_sq.count, c);
+  if (any && (node->flags() & 0x20))
+    any = zmod::box_segments(node, g_sq.out, g_sq.segs, mask, g_sq.count, box.corners);
   return any == 0;
 }
 
@@ -475,6 +543,16 @@ void segment_cells(Node* world, const int32_t* valid) {
 }  // namespace
 
 SegmentOptions& segment_options() { return g_opt; }
+
+SteadyWorld::SteadyWorld() {
+  if (g_steady_worlds++ == 0) zmod::keep_placed_models(true);
+}
+SteadyWorld::~SteadyWorld() {
+  if (--g_steady_worlds > 0) return;
+  g_kept_boxes.clear();
+  g_kept_bounds.clear();
+  zmod::keep_placed_models(false);
+}
 
 // Mech3.exe 1.2 @ 0x004efcd0
 void segment_query(Node* world, float* segs, int32_t points, SegmentHits* out) {

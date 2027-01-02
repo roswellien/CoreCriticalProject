@@ -807,6 +807,9 @@ void service(float now, int steps, int search_steps, int promised_steps) {
   Grid& g = grid();
   g.search_budget = search_steps;
   if (g.world() != &zcls_world()) restart();
+  // Nothing below moves the world, and a frame's places ask for thousands of walls among the same
+  // few buildings. Without this those frames were the longest of a mission.
+  const zcls::SteadyWorld steady;
   g.build_promised(&promised_steps);  // the start's tiles, on their own budget: the queue's builds keep their frames
   if (now - g_watch_t >= 1.0f || now < g_watch_t) g_watch_t = now, watch_look(g, now);
   static int32_t shapes = 0;

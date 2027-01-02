@@ -1016,6 +1016,8 @@ add_executable(mw3tests
   tests/physics_firing_range.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
+  tests/test_shadow_plan.cpp
+  tests/test_texture_rgba.cpp
   tests/test_fixed_clock.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
@@ -1108,6 +1110,20 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
+# A test that ends the program early must not count as a pass. CTest ignores the exit code once it matches
+# output, so the exit code and the message are two tests of one program.
+add_executable(mw3early_exit_checks tests/main.cpp tests/test_early_exit.cpp)
+target_link_libraries(mw3early_exit_checks PRIVATE mw3core rekit_test_build)
+target_include_directories(mw3early_exit_checks PRIVATE tests extern/re-kit/tests)
+target_compile_definitions(mw3early_exit_checks PRIVATE MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}")
+add_test(NAME mw3early_exit_code COMMAND mw3early_exit_checks)
+set_tests_properties(mw3early_exit_code PROPERTIES WILL_FAIL TRUE)
+add_test(NAME mw3early_exit_message COMMAND mw3early_exit_checks)
+set_tests_properties(mw3early_exit_message PROPERTIES
+  PASS_REGULAR_EXPRESSION "FAILED early_exit_is_reported_as_a_failure ended the test program")
+# A test filter meant for mw3tests, inherited from the shell, would leave the aborting test out.
+set_tests_properties(mw3early_exit_code mw3early_exit_message PROPERTIES TIMEOUT 15
+  ENVIRONMENT "MW3_TEST=early_exit_is_reported_as_a_failure;MW3_SKIP=")
 if(NOT EMSCRIPTEN)
   target_sources(mw3tests PRIVATE
     tests/test_net_enet.cpp

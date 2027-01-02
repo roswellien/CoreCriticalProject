@@ -20,6 +20,11 @@ std::string launcher_start_entry(const std::string& write_dir) {
   return {};
 }
 
+void entry_run_plays(EntryRun& run, const CampaignEntry& entry) {
+  run.id = entry.id, run.mod = entry.mod;
+  run.campaign_mod = entry.played_mod, run.campaign = entry.played_campaign;
+}
+
 std::vector<std::string> launcher_mode_mounts(const std::string& write_dir,
                                             const std::string& id, std::string& why) {
   why.clear();

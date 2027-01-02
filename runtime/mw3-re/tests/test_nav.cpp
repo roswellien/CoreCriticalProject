@@ -2,12 +2,17 @@
 // made-up world of flat ground, boxes for walls, a cliff and water.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zmodel/gmod_const.h"
 #include "gamez/zutil/zfix.h"
 #include "mech3/options.h"
 #include "mech3/zai_nav.h"
@@ -630,4 +635,135 @@ TEST(nav_huge_boxes_are_not_walked) {
   g.refresh(0.0f, 0.0f, huge, 10.0f, 0.0f);
   g.hold_parked({0.0f, 0.0f, 10.0f, huge, 0.0f}, 0.0f);
   EXPECT(g.queue.empty());
+}
+
+namespace {
+// A world of one building placed twice, by two parents: one model and one node, so a place kept for
+// the first must not answer for the second. Its roof is a strip whose two triangles lean
+// different ways, over a flat floor.
+struct TwicePlacedWorld {
+  static constexpr uint32_t kActive = 4, kGround = 8, kIntersect = 0x10, kHasBox = 0x100;
+  static constexpr uint32_t kStrip = 0x400;
+  static constexpr int kObject3d = 5;
+
+  float vertices[8 * 3] = {-10, 0,   -10, -10, 0,   10, 10, 5,   -10, 10, -3,  10,   // the roof
+                           -10, -20, -10, -10, -20, 10, 10, -20, 10,  10, -20, -10};  // the floor
+  uint32_t roof_corners[4] = {0, 1, 2, 3}, floor_corners[4] = {4, 5, 6, 7};
+  zmod::Polygon polygons[2] = {};
+  zmod::Model model{};
+  zcls::Object3d building_data{}, parent_data[2] = {}, other_data{};
+  zcls::Node building{}, parents[2] = {}, other{}, root{};
+  zcls::Node* under_parent[2] = {&building, &other};
+  zcls::Node* under_root[2] = {&parents[0], &parents[1]};
+  zcls::Partition cell{};
+  zcls::Partition* row = &cell;
+  zcls::World world{};
+
+  TwicePlacedWorld() {
+    polygons[0].flags = kStrip | 4, polygons[0].vertex_indices = roof_corners;
+    polygons[1].flags = 4, polygons[1].vertex_indices = floor_corners;
+    const uint32_t polygon_count = 2, vertex_count = 8;
+    std::memcpy(model.header + 0x10, &polygon_count, 4);
+    std::memcpy(model.header + 0x14, &vertex_count, 4);
+    model.polygons = polygons, model.vertices = vertices;
+
+    place(building, building_data, 0, 1, 0);
+    building.model = &model;
+    // A second child, because a node alone under its parent skips its box.
+    place(other, other_data, 0, 0, 0);
+    for (int i = 0; i < 2; ++i) {
+      place(parents[i], parent_data[i], 100.0f * i, 3.0f * i, 0);
+      if (i == 1) turn_a_quarter(parent_data[i]);
+      parents[i].children = under_parent, parents[i].put<int32_t>(0x5c, 2);
+    }
+
+    root.data = &world, root.children = under_root, root.put<int32_t>(0x5c, 2);
+    world.rows = &row;
+    world.put<int32_t>(0x88, 1), world.put<int32_t>(0x8c, 1);              // one cell
+    world.put<float>(0x34, -1000), world.put<float>(0x38, 1000);           // west, north
+    world.put<float>(0x44, 1000), world.put<float>(0x48, -1000);           // east, south
+    world.put<float>(0x74, 1 / 2000.0f), world.put<float>(0x78, -1 / 2000.0f);  // cells a metre
+  }
+  static void place(zcls::Node& node, zcls::Object3d& data, float x, float y, float z) {
+    node.put<int32_t>(0x34, kObject3d);
+    node.set_flags(kActive | kGround | kIntersect | kHasBox);
+    const float box[6] = {-10, -20, -10, 10, 7, 10};
+    std::memcpy(node.raw + 0x74, box, sizeof box);
+    node.raw[0x30] = 0xff;  // seen from every zone
+    node.data = &data;
+    const float matrix[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, x, y, z};
+    std::memcpy(data.raw + 0x30, matrix, sizeof matrix);
+  }
+
+  static void turn_a_quarter(zcls::Object3d& data) {
+    const float turned[9] = {0, 0, 1, 0, 1, 0, -1, 0, 0};
+    std::memcpy(data.raw + 0x30, turned, sizeof turned);
+  }
+
+  struct Answers {
+    std::vector<zcls::GroundHits> ground;
+    std::vector<zcls::SegmentHits> segments;
+    int hits = 0;
+  };
+  static constexpr float kBoth = -12, kSecondOnly = 75;  // where the places asked about begin
+  // The ground at places over the buildings, and a slanting line down through each place.
+  Answers ask(float first_x) {
+    Answers a;
+    const uint32_t first_polygon = 0;
+    std::memcpy(model.header + 0x58, &first_polygon, 4);
+    for (float x = first_x; x <= 112; x += 1.7f)
+      for (float z = -12; z <= 12; z += 2.3f) {
+        float probe[3] = {x, 100, z}, line[6] = {x, 50, z, x + 1, -50, z + 1};
+        a.ground.emplace_back(), a.segments.emplace_back();
+        std::memset(&a.ground.back(), 0, sizeof(zcls::GroundHits));
+        std::memset(&a.segments.back(), 0, sizeof(zcls::SegmentHits));
+        zcls::ground_query(&root, probe, 1, 100, &a.ground.back());
+        zcls::segment_query(&root, line, 2, &a.segments.back());
+        a.hits += a.ground.back().count > 0 && a.segments.back().count > 0;
+      }
+    return a;
+  }
+  static bool same(const Answers& a, const Answers& b) {
+    for (size_t i = 0; i < a.ground.size(); ++i) {
+      const auto &ga = a.ground[i], &gb = b.ground[i];
+      const auto &sa = a.segments[i], &sb = b.segments[i];
+      if (ga.count != gb.count || sa.count != sb.count) return false;
+      if (std::memcmp(ga.hit, gb.hit, ga.count * sizeof ga.hit[0]) != 0) return false;
+      if (std::memcmp(sa.hit, sb.hit, sa.count * sizeof sa.hit[0]) != 0) return false;
+    }
+    return true;
+  }
+  Answers ask_steady(float first_x) {
+    const zcls::SteadyWorld steady;
+    return ask(first_x);
+  }
+};
+}  // namespace
+
+// zcls::SteadyWorld keeps what it works out; its answers are the ones worked out each time.
+TEST(nav_a_steady_world_answers_as_one_worked_out_each_time) {
+  auto w = std::make_unique<TwicePlacedWorld>();
+  const auto at_first = w->ask(w->kBoth);
+  EXPECT(at_first.hits > 100);
+  EXPECT(w->same(at_first, w->ask_steady(w->kBoth)));
+
+  // The last building asked about is the first one again from here on: what was kept of it in one
+  // steady stretch must be gone in the next.
+  const auto unedited = w->ask_steady(w->kSecondOnly);
+  w->vertices[1] = 4;  // a model edited
+  const auto edited = w->ask(w->kSecondOnly);
+  EXPECT(!w->same(unedited, edited));
+  EXPECT(w->same(edited, w->ask_steady(w->kSecondOnly)));
+
+  TwicePlacedWorld::place(w->parents[1], w->parent_data[1], 90, 0, 2);  // a building moved
+  const auto moved = w->ask(w->kSecondOnly);
+  EXPECT(!w->same(edited, moved));
+  EXPECT(w->same(moved, w->ask_steady(w->kSecondOnly)));
+
+  // Within one stretch the building is not read again: an edit there, which no caller may make,
+  // goes unseen.
+  const zcls::SteadyWorld steady;
+  w->ask(w->kSecondOnly);
+  w->vertices[1] = 0;
+  EXPECT(w->same(moved, w->ask(w->kSecondOnly)));
 }

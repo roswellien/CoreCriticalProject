@@ -16,7 +16,33 @@ void check_performance_monitor_policy() {
             ("mw3-performance-monitor-" + std::to_string(SDL_GetTicksNS())),
         {});
     assets.benchmark_run = &benchmark;
+    // This policy-only configuration call creates no renderer. The GPU matrix
+    // keeps validation on outside this scope; scored benchmarks must reject it.
+    struct RestoreValidation {
+        bool present = std::getenv("MW34_VK_VALIDATION") != nullptr;
+        std::string value = present ? std::getenv("MW34_VK_VALIDATION") : "";
+        static int set(const char *value) {
+#ifdef _WIN32
+            return _putenv_s("MW34_VK_VALIDATION", value ? value : "");
+#else
+            return value ? setenv("MW34_VK_VALIDATION", value, 1) : unsetenv("MW34_VK_VALIDATION");
+#endif
+        }
+        ~RestoreValidation() { set(present ? value.c_str() : nullptr); }
+    } restore_validation;
+    require(RestoreValidation::set("0") == 0, "Cannot isolate benchmark validation policy");
+    require(std::string_view(std::getenv("MW34_VK_VALIDATION")) == "0",
+            "Benchmark policy did not isolate its CRT environment");
     require(!monitor_on(assets), "A benchmark would pay for the performance monitor");
+    require(RestoreValidation::set("1") == 0, "Cannot exercise benchmark validation refusal");
+    bool diagnostics_refused = false;
+    try {
+        (void)monitor_on(assets);
+    } catch (const std::runtime_error &error) {
+        diagnostics_refused = std::string_view(error.what()) ==
+                              "Benchmark does not allow active renderer diagnostics";
+    }
+    require(diagnostics_refused, "A scored benchmark accepted active validation");
     assets.benchmark_run = nullptr;
     assets.performance_monitor = false;
     require(!monitor_on(assets), "The performance monitor ignored an explicit off");

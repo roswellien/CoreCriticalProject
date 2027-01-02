@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zmodel/gmod_light.h"
 #include <vector>
 
 #include "crt/msvc_math.h"
@@ -35,6 +36,9 @@ static_assert(sizeof(zmod::TLVertex) == sizeof(TLVertex), "both are D3DTLVERTEX"
 
 namespace {
 TransparentQueue g_queue;
+std::shared_ptr<const platform::DeferredModelGeometry>
+    g_transparent_models[TransparentQueue::kMaxPolys];
+std::int32_t g_transparent_model_keys[TransparentQueue::kMaxPolys];
 OverlayList g_overlay;
 bool g_transparent_sky[TransparentQueue::kMaxPolys];
 bool g_overlay_sky[OverlayList::kMax];
@@ -74,6 +78,7 @@ void clear_producer_transport(bool failed) noexcept {
   for (uint32_t i = 0; i < TransparentQueue::kMaxPolys; ++i) {
     g_transparent_views[i] = {};
     g_transparent_materials[i].reset();
+    g_transparent_models[i].reset();
     g_transparent_sky[i] = false;
     g_transparent_labels[i] = {};
     g_transparent_has_screen_2d[i] = false;
@@ -168,6 +173,8 @@ constexpr float kInv255 = 0.003921569f;  // 0x005ceb78
 // order backwards among themselves; sz is never negative in play).
 int32_t key(int32_t index) {
   int32_t k;
+  if (g_transparent_models[index])
+      return g_transparent_model_keys[index];
   std::memcpy(&k, &g_queue.polys[index].verts[0].sz, 4);
   return k;
 }
@@ -466,6 +473,31 @@ uint8_t expand(uint32_t p, uint32_t mask) {
   return static_cast<uint8_t>(r >> (filled - 8));
 }
 
+// expand() for one channel of a whole image. Every value the channel can have is worked out
+// once, so a pixel costs a lookup instead of finding the channel's bits again.
+class ChannelExpander {
+ public:
+  explicit ChannelExpander(uint32_t mask) : mask_(mask) {
+    if (mask == 0) return;  // the table stays 0, as expand() returns
+    int bits = 0;
+    while (!(mask >> shift_ & 1)) ++shift_;
+    while (mask >> (shift_ + bits) & 1) ++bits;
+    // A channel wider than 8 bits keeps its top 8, as in expand().
+    if (bits > 8) {
+      shift_ += bits - 8;
+      bits = 8;
+    }
+    for (uint32_t value = 0; value < (1u << bits); ++value)
+      expanded_[value] = expand(value << shift_, mask);
+  }
+  uint8_t operator()(uint32_t pixel) const { return expanded_[(pixel & mask_) >> shift_ & 0xff]; }
+
+ private:
+  uint32_t mask_;
+  int shift_ = 0;
+  uint8_t expanded_[256] = {};
+};
+
 bool is_pow2(int32_t n) {  // 0x0057e9e0: starts at 2, so 1 is not a power of two
   int32_t p = 1;
   do p *= 2;
@@ -512,6 +544,14 @@ bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
   if (!receiver) return false;
   const ProducerBindingScope producer_view(receiver);
   return receiver->submit_prepared_cockpit(context, fog, live);
+}
+cc::geometry::CpuReason preflight_model_geometry_for_current_view(
+    platform::Render3D* receiver, std::shared_ptr<const cc::geometry::Resource> source,
+    const platform::ModelDrawContext& context,
+    const std::vector<cc::geometry::Material>& materials) {
+  if (!receiver) return cc::geometry::CpuReason::backend_refusal;
+  const ProducerBindingScope producer_view(receiver);
+  return receiver->preflight_model_geometry(std::move(source), context, materials);
 }
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
@@ -605,6 +645,7 @@ platform::ProducerView capture_producer_view() {
 #undef PROJECTION_OFFSET
   std::memcpy(&result.projection, &zmth::projection(), sizeof(result.projection));
   std::memcpy(result.camera, zmth::view().camera.m, sizeof(result.camera));
+  std::memcpy(result.wrap_offset, zmod::lighting().camera_offset, sizeof(result.wrap_offset));
   std::memcpy(&result.clip_near, &zmod::draw_state().clip.near_z, sizeof(result.clip_near));
   result.canvas_available = g_canvas_available;
   result.canvas = g_producer_canvas;
@@ -635,6 +676,50 @@ void producer_mission_changed(const platform::MissionIdentity& identity) noexcep
 }
 
 TransparentQueue& transparent_queue() { return g_queue; }
+
+template<class Packet>
+bool model_queue_fits(const std::vector<Packet> &packets) noexcept {
+    if (packets.size() > TransparentQueue::kMaxPolys - g_queue.count)
+        return false;
+    std::uint32_t remaining = TransparentQueue::kMaxVerts - g_queue.vertex_count;
+    for (const auto &packet : packets) {
+        if (packet.vertices < 3 || packet.vertices > remaining)
+            return false;
+        remaining -= packet.vertices;
+    }
+    return true;
+}
+bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) noexcept {
+    return model_queue_fits(packets);
+}
+bool can_queue_model_pieces(const std::vector<cc::geometry::TransparentPiece> &pieces) noexcept {
+    return model_queue_fits(pieces);
+}
+
+bool queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) {
+    if (packets.empty())
+        return true;
+    if (!can_queue_model_geometry(packets))
+        return false;
+    for (const auto &packet : packets)
+        if (!packet.packet)
+            throw std::runtime_error("Missing owned transparent model packet");
+    const auto view = capture_producer_view();
+    // No callbacks or allocations after this point: commit the complete batch.
+    for (const auto &packet : packets) {
+        const auto slot = g_queue.count++;
+        g_transparent_models[slot] = packet.packet;
+        g_transparent_model_keys[slot] = packet.key;
+        g_transparent_views[slot] = view;
+        g_transparent_sky[slot] = false;
+        g_transparent_labels[slot] = {};
+        g_transparent_has_screen_2d[slot] = false;
+        g_transparent_materials[slot].reset();
+        g_queue.polys[slot] = {6, static_cast<int32_t>(packet.vertices), nullptr, nullptr};
+        g_queue.vertex_count += packet.vertices;
+    }
+    return true;
+}
 
 FlareDiagnosticScope::FlareDiagnosticScope(int32_t slot, float half_size_pixels)
     : previous_(g_draw.flare_diagnostic) {
@@ -723,6 +808,7 @@ TLVertex* queue_transparent(int32_t primitive, int32_t count, const D3DTexture* 
   g_transparent_sky[q.count] = sky;
   g_transparent_labels[q.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite,
                                    g_draw.cpu_diagnostic};
+  g_transparent_models[q.count].reset();
   g_transparent_has_screen_2d[q.count] = false;
   g_transparent_materials[q.count] = std::move(material);
   TransparentPoly& p = q.polys[q.count++];
@@ -910,6 +996,11 @@ void draw_lit(uint32_t, const float rgb[3], uint32_t flags, int32_t alpha, int32
 // Mech3.exe 1.2 @ 0x0057ce20. Textured, unlit: the vertex colours, rounded,
 // with the node opacity as alpha. Transparent when the texture is type 4 or
 // the opacity is below 1. FIX (A): the device calls go to Render3D.
+uint32_t unlit_textured_diffuse(const float color[3], float opacity) {
+    return rgb_bits(round_byte(color[0]), round_byte(color[1]), round_byte(color[2])) |
+           opacity_alpha(opacity);
+}
+
 void draw_textured(int32_t count, const D3DTexture* texture, float opacity, int32_t overlay) {
   TLVertex* tl = g_buffers.tl;
   const WorkRecord* w = g_buffers.work;
@@ -1137,6 +1228,13 @@ void flush_transparent() {
     DeferredMaterialScope material_scope(receiver,
         std::move(g_transparent_materials[q.order[n]]));
     const NativeSkyScope sky_scope(g_transparent_sky[q.order[n]]);
+    const auto slot = static_cast<uint32_t>(q.order[n]);
+    if (g_transparent_models[slot]) {
+        if (!receiver)
+            throw std::runtime_error("Transparent model receiver detached");
+        receiver->draw_deferred_model_geometry(g_transparent_models[slot]);
+        continue;
+    }
     const TransparentPoly& p = q.polys[q.order[n]];
     if (p.texture) {
       // Compares a texture type with the cached ALPHAOP: anything but 2
@@ -1174,6 +1272,7 @@ void flush_transparent() {
   if (s.z_write != 1) set_render_state(14, 1), s.z_write = 1;
   for (uint32_t i = 0; i < q.count; ++i) {
     g_transparent_views[i] = {};
+    g_transparent_models[i].reset();
     g_transparent_sky[i] = false;
     g_transparent_labels[i] = {};
     g_transparent_has_screen_2d[i] = false;
@@ -1433,28 +1532,36 @@ void texture_rgba(const zimg::Texture& image, int32_t alpha, uint8_t* rgba) {
   // Timed for the load's phase report; about 9 s of a c2m1 load at 3440x1440.
   platform::loading::Measure timing(platform::loading::Work::texture,
                                     n > 0 ? static_cast<std::size_t>(n) * 4 : 0);
+  if (alpha == 0) {  // the display format, copied
+    const ChannelExpander red(m.r), green(m.g), blue(m.b);
+    for (int32_t i = 0; i < n; ++i) {
+      if (i % 65536 == 0) platform::loading::checkpoint();
+      const uint32_t p = px[i];
+      uint8_t* o = rgba + 4 * i;
+      o[0] = red(p), o[1] = green(p), o[2] = blue(p), o[3] = 0xff;
+    }
+    return;
+  }
+  const bool one_bit_alpha = !plane || g_display.alpha_4444 == 0;
+  const ChannelExpander red(one_bit_alpha ? 0x7c00 : 0xf00);
+  const ChannelExpander green(one_bit_alpha ? 0x3e0 : 0xf0);
+  const ChannelExpander blue(one_bit_alpha ? 0x1f : 0xf);
+  const ChannelExpander alpha_bits(one_bit_alpha ? 0x8000 : 0xf000);
   for (int32_t i = 0; i < n; ++i) {
     if (i % 65536 == 0) platform::loading::checkpoint();
     const uint32_t p = px[i];
     uint8_t* o = rgba + 4 * i;
-    if (alpha == 0) {  // the display format, copied
-      o[0] = expand(p, m.r), o[1] = expand(p, m.g), o[2] = expand(p, m.b), o[3] = 0xff;
-      continue;
-    }
     uint32_t q;
-    uint32_t ra, ga, ba, aa;
-    if (!plane || g_display.alpha_4444 == 0) {
+    if (one_bit_alpha) {
       // ARGB1555: green's low bit lands in blue's top bit (a quirk of the >> 1).
       q = (p & m.b) | ((p & (m.r | m.g)) >> 1) | (plane ? (plane[i] & 0x80u) << 8 : p != 0 ? 0x8000u : 0);
-      ra = 0x7c00, ga = 0x3e0, ba = 0x1f, aa = 0x8000;
     } else {
       const bool g6 = pixel_format().g_bits == 6;
       const uint32_t rm = g6 ? 0xf000 : 0x7800, gm = g6 ? 0x780 : 0x3c0;
       q = ((p & m.b) >> 1) | ((gm & p) >> (g6 ? 3 : 2)) | ((rm & p) >> (g6 ? 4 : 3)) | (plane[i] & 0xf0u) << 8;
-      ra = 0xf00, ga = 0xf0, ba = 0xf, aa = 0xf000;
     }
     q &= 0xffff;
-    o[0] = expand(q, ra), o[1] = expand(q, ga), o[2] = expand(q, ba), o[3] = expand(q, aa);
+    o[0] = red(q), o[1] = green(q), o[2] = blue(q), o[3] = alpha_bits(q);
   }
 }
 

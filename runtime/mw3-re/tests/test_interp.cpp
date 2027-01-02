@@ -1,3 +1,4 @@
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <cstring>
@@ -821,6 +822,153 @@ TEST(interp_node_moved_outside_a_step_keeps_its_place) {
   EXPECT(local_of(node)[9] == 20.0f);
   zcls::interp::restore();
   EXPECT(local_of(node)[9] == 20.0f);
+  zcls::interp::clear();
+}
+
+// A node that stands still: whatever a draw does to its world cache must be undone to the
+// byte, and a place the draw itself gives it must stand.
+TEST(interp_a_still_node_gets_back_what_the_draw_found) {
+  constexpr uint32_t kWorldStale = 0x20;
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  auto* data = static_cast<zcls::Object3d*>(node->data);
+  float* const world = data->floats(0x60);
+  float place[12];
+  yaw_at(0, 3, place);
+  zcls::object3d_set_matrix(node, place);
+  zcls::interp::record();
+  zcls::interp::record();
+
+  // The cache differs from the record: what the draw found counts, not what was recorded.
+  for (const float found : {world[9], 41.0f}) {
+    world[9] = found;
+    data->put<uint32_t>(0x00, data->get<uint32_t>(0x00) | kWorldStale);
+    const uint32_t flags_found = data->get<uint32_t>(0x00);
+    zcls::interp::apply(0.5f);
+    EXPECT(local_of(node)[9] == 3.0f);
+    world[9] = -7.0f;  // the draw rebuilds the cache
+    data->put<uint32_t>(0x00, flags_found & ~kWorldStale);
+    zcls::interp::restore();
+    EXPECT(world[9] == found);
+    EXPECT(data->get<uint32_t>(0x00) == flags_found);
+  }
+
+  zcls::interp::apply(0.5f);
+  yaw_at(0, 8, place);
+  zcls::object3d_set_matrix(node, place);  // the draw moves the node itself
+  zcls::interp::restore();
+  EXPECT(local_of(node)[9] == 8.0f);
+
+  // A step between apply and restore must not change what the late restore gives back.
+  zcls::interp::record();
+  zcls::interp::record();
+  const float world_found = world[9];
+  zcls::interp::apply(0.5f);
+  world[9] = 55.0f;
+  zcls::interp::record();
+  zcls::interp::restore();
+  EXPECT(world[9] == world_found);
+  zcls::interp::clear();
+}
+
+// Nodes are compared by their bytes: a change in any one of a transform's twelve numbers counts,
+// even one as small as the sign of a zero, and a number that is not a number equals itself.
+TEST(interp_a_change_in_any_number_of_a_transform_is_noticed) {
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  float* const local = local_of(node);
+  for (int i = 0; i < 12; ++i) {
+    local[i] = 0.0f;
+    zcls::interp::record();
+    zcls::interp::record();
+    zcls::interp::apply(0.5f);
+    local[i] = -0.0f;  // the draw writes to the node itself, so its value must stand
+    zcls::interp::restore();
+    EXPECT(std::signbit(local[i]));
+  }
+  // Unchanged, and so put back, although a NaN is never equal to itself as a number.
+  float* const world = static_cast<zcls::Object3d*>(node->data)->floats(0x60);
+  local[4] = std::nanf("");
+  world[9] = 12.0f;
+  zcls::interp::record();
+  zcls::interp::apply(0.5f);
+  world[9] = -1.0f;
+  zcls::interp::restore();
+  EXPECT(world[9] == 12.0f);
+  zcls::interp::clear();
+}
+
+// Random steps, several draws each, against a second and plain working-out of every place.
+TEST(interp_random_steps_blend_and_restore_as_worked_out_by_hand) {
+  constexpr int kNodes = 40, kSteps = 120, kDraws = 3;
+  struct Expected {
+    zcls::Node* node = nullptr;
+    float previous = 0, current = 0;  // the x places at the last two steps
+    bool restart = true;              // the next step takes both ends from where it is
+  };
+  zcls::interp::clear();
+  std::vector<Expected> all(kNodes);
+  for (Expected& e : all) {
+    e.node = zcls::object3d_create();
+    EXPECT(e.node != nullptr);
+    if (!e.node) return;
+  }
+  uint32_t seed = 1150;
+  const auto one_in = [&seed](uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 16) % n == 0;
+  };
+  const auto put_at = [](zcls::Node* node, float x) {
+    float place[12];
+    yaw_at(0, x, place);
+    zcls::object3d_set_matrix(node, place);
+  };
+  int wrong_places = 0, not_given_back = 0;
+  for (int step = 0; step < kSteps; ++step) {
+    for (Expected& e : all) {
+      float x = local_of(e.node)[9];
+      const bool moves = one_in(3);  // most stand still
+      if (moves) {
+        x += 0.5f;
+        put_at(e.node, x);
+      }
+      e.previous = e.restart ? x : e.current;
+      e.current = x;
+      e.restart = false;
+    }
+    zcls::interp::record();
+    for (int draw = 0; draw < kDraws; ++draw) {
+      for (Expected& e : all)
+        if (one_in(50)) {  // placed between two draws, outside a step
+          put_at(e.node, e.current + 2.0f);
+          e.current += 2.0f;
+          e.restart = true;
+        }
+      std::vector<std::array<uint8_t, sizeof(zcls::Object3d::raw)>> found(all.size());
+      const auto data_of = [](const Expected& e) {
+        return static_cast<zcls::Object3d*>(e.node->data)->raw;
+      };
+      for (size_t i = 0; i < all.size(); ++i)
+        std::memcpy(found[i].data(), data_of(all[i]), found[i].size());
+      const float alpha = 0.25f * float(draw + 1);
+      zcls::interp::apply(alpha);
+      for (const Expected& e : all) {
+        const float x = e.restart ? e.current : e.previous + (e.current - e.previous) * alpha;
+        if (!near(local_of(e.node)[9], x)) ++wrong_places;
+      }
+      for (const Expected& e : all)  // the draw works out some world caches
+        if (one_in(2)) static_cast<zcls::Object3d*>(e.node->data)->floats(0x60)[9] = -1.0f;
+      zcls::interp::restore();
+      for (size_t i = 0; i < all.size(); ++i)
+        if (std::memcmp(found[i].data(), data_of(all[i]), found[i].size()) != 0) ++not_given_back;
+    }
+  }
+  EXPECT(wrong_places == 0);
+  EXPECT(not_given_back == 0);
   zcls::interp::clear();
 }
 
