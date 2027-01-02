@@ -7,6 +7,7 @@
 // is the file's order (our w, x, y, z).
 #include "gamez/zsiscript/si_script_json.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -17,6 +18,7 @@ namespace {
 
 constexpr uint32_t kVersion = 4, kFlags = 12;
 constexpr uint32_t kMostFrames = 100000, kMostParts = 1024;  // ours: far past any shipped motion's
+constexpr size_t kMaxMotionBytes = 64 * 1024 * 1024;
 constexpr float kStride = -1.0f, kMult = 1.0f;
 
 void put4(std::vector<uint8_t>* o, const void* p) {
@@ -91,26 +93,33 @@ bool motion_from_json(const std::string& json, std::vector<uint8_t>* entry, std:
 }
 
 bool motion_to_json(const uint8_t* p, size_t size, std::string* json) {
+  if (!p || !json) return false;
+  json->clear();
+  if (size > kMaxMotionBytes) return false;
   size_t at = 0;
   auto u32 = [&](uint32_t* v) { return at + 4 <= size && (std::memcpy(v, p + at, 4), at += 4, true); };
   auto f32 = [&](float* v) { return at + 4 <= size && (std::memcpy(v, p + at, 4), at += 4, true); };
   uint32_t version = 0, frames = 0, count = 0;
   float loop_time = 0, stride = 0, mult = 0;
   if (!(u32(&version) && f32(&loop_time) && u32(&frames) && u32(&count) && f32(&stride) && f32(&mult))) return false;
-  if (version != kVersion || frames == 0 || frames > kMostFrames || count > kMostParts || stride != kStride || mult != kMult) return false;
+  if (version != kVersion || !std::isfinite(loop_time) || !(loop_time > 0.0f) || frames == 0 || frames > kMostFrames ||
+      count > kMostParts || stride != kStride || mult != kMult)
+    return false;
   using zutl_json::f32_text;
   std::string o = "{\n  \"loop_time\": " + f32_text(loop_time) + ",\n  \"parts\": [";
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t len = 0, flags = 0;
-    if (!u32(&len) || len > 255 || at + len > size) return false;
+    if (!u32(&len) || len > 255 || len > size - at) return false;
     std::string name(reinterpret_cast<const char*>(p + at), len);
     at += len;
     if (!u32(&flags) || flags != kFlags) return false;
-    const size_t keys = frames + 1;
-    if (keys * 28 > size - at) return false;
+    const size_t keys = static_cast<size_t>(frames) + 1;
+    if (keys > (size - at) / 28) return false;
     const auto* t = reinterpret_cast<const uint8_t*>(p + at);
     const auto* q = t + keys * 12;
-    if (std::memcmp(t, t + frames * 12, 12) != 0 || std::memcmp(q, q + frames * 16, 16) != 0) return false;
+    if (std::memcmp(t, t + static_cast<size_t>(frames) * 12, 12) != 0 ||
+        std::memcmp(q, q + static_cast<size_t>(frames) * 16, 16) != 0)
+      return false;
     o += std::string(i ? "," : "") + "\n    {\n      \"name\": \"";
     for (unsigned char c : name) {  // the game's text as UTF-8 (Windows-1252's upper half as Latin-1)
       if (c == '"' || c == '\\') o += '\\', o += static_cast<char>(c);
@@ -124,17 +133,22 @@ bool motion_to_json(const uint8_t* p, size_t size, std::string* json) {
     o += "\",\n      \"frames\": [";
     for (uint32_t k = 0; k < frames; ++k) {
       float v[7];
-      std::memcpy(v, t + k * 12, 12);
-      std::memcpy(v + 3, q + k * 16, 16);
+      std::memcpy(v, t + static_cast<size_t>(k) * 12, 12);
+      std::memcpy(v + 3, q + static_cast<size_t>(k) * 16, 16);
+      for (float value : v)
+        if (!std::isfinite(value)) return false;
       o += std::string(k ? "," : "") + "\n        {\"translation\": {\"x\": " + f32_text(v[0]) + ", \"y\": " + f32_text(v[1]) +
            ", \"z\": " + f32_text(v[2]) + "}, \"rotation\": {\"x\": " + f32_text(v[3]) + ", \"y\": " + f32_text(v[4]) +
            ", \"z\": " + f32_text(v[5]) + ", \"w\": " + f32_text(v[6]) + "}}";
+      if (o.size() > kMaxMotionBytes) return false;
     }
     o += "\n      ]\n    }";
+    if (o.size() > kMaxMotionBytes) return false;
     at += keys * 28;
   }
   if (at != size) return false;
   o += "\n  ],\n  \"frame_count\": " + std::to_string(frames) + "\n}\n";
+  if (o.size() > kMaxMotionBytes) return false;
   *json = std::move(o);
   return true;
 }

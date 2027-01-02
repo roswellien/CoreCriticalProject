@@ -41,6 +41,8 @@ SITE_PACKAGES_DIR = REPO_ROOT / "site-packages"
 
 MECH_AREA_MODULE = "studio_bridge_mech"
 MECH_AREA_PATH = MOD_TOOLS_DIR / f"{MECH_AREA_MODULE}.py"
+DONOR_AREA_MODULE = "studio_bridge_donor"
+DONOR_AREA_PATH = MOD_TOOLS_DIR / f"{DONOR_AREA_MODULE}.py"
 
 
 def _configure_import_paths() -> None:
@@ -111,6 +113,15 @@ def _pillow_version() -> str | None:
     return version if isinstance(version, str) else None
 
 
+def _numpy_version() -> str | None:
+    try:
+        import numpy
+    except ImportError:
+        return None
+    version = getattr(numpy, "__version__", None)
+    return version if isinstance(version, str) else None
+
+
 def command_version() -> dict[str, Any]:
     """Return bridge, Python and Pillow versions."""
     return {
@@ -118,6 +129,8 @@ def command_version() -> dict[str, Any]:
         "bridge_version": BRIDGE_VERSION,
         "python": platform.python_version(),
         "pillow": _pillow_version(),
+        "numpy": _numpy_version(),
+        "capabilities": _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH).capabilities(),
     }
 
 
@@ -204,6 +217,8 @@ def build_parser() -> _BridgeParser:
     check_pack_parser.add_argument("--pack", type=Path, required=True)
     check_pack_parser.add_argument("--runtime", type=Path, required=True)
     check_pack_parser.add_argument("--install", type=Path, required=True)
+    donor = _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH)
+    donor.register_commands(subparsers)
     return parser
 
 
@@ -236,7 +251,10 @@ def main(arguments: list[str] | None = None) -> int:
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
             payload = mech.check_pack(args.pack, args.runtime, args.install)
         else:
-            raise _BridgeArgumentError(f"unknown command: {args.command}")
+            donor = _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH)
+            if args.command not in donor.OPERATIONS:
+                raise _BridgeArgumentError(f"unknown command: {args.command}")
+            payload = donor.dispatch(args)
     except _BridgeArgumentError as error:
         _emit({"ok": False, "context": "arguments", "message": str(error)})
         return 1
@@ -249,7 +267,7 @@ def main(arguments: list[str] | None = None) -> int:
         return 1
 
     _emit(payload)
-    return 0
+    return 0 if payload.get("ok") is True else 1
 
 
 if __name__ == "__main__":

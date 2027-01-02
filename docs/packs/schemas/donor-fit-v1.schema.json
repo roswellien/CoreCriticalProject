@@ -1,0 +1,325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-fit-v1.schema.json",
+  "title": "donor-fit v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "model",
+    "motion_donor",
+    "target_height",
+    "donor_import",
+    "stock_summary",
+    "loadout_sha256",
+    "accepted"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "model": {
+      "$ref": "#/$defs/model"
+    },
+    "motion_donor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/model"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "target_height": {
+      "anyOf": [
+        {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "donor_import": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/run_reference"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "stock_summary": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/run_reference"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "loadout_sha256": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "accepted": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/accepted"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "joint_mappings": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "part_assignments": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "joint",
+          "faces"
+        ],
+        "properties": {
+          "joint": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "faces": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 1000000,
+            "items": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "preset": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/run_reference"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "authored_lod1": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/run_reference"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pivots": {
+      "type": "object",
+      "maxProperties": 256,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "minimum": -1000000000000.0,
+          "maximum": 1000000000000.0
+        },
+        "minItems": 3,
+        "maxItems": 3
+      }
+    },
+    "pose_rotations": {
+      "type": "object",
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "minimum": -1000000000000.0,
+          "maximum": 1000000000000.0
+        },
+        "minItems": 4,
+        "maxItems": 4
+      }
+    },
+    "source_basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "forward": {
+          "enum": [
+            "+X",
+            "-Z"
+          ]
+        },
+        "up": {
+          "enum": [
+            "+Y",
+            "+Z"
+          ]
+        },
+        "storage": {
+          "const": "row-major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "units": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        }
+      },
+      "required": [
+        "forward",
+        "up",
+        "storage",
+        "vectors",
+        "units"
+      ]
+    },
+    "lod0_target_triangles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "lod1_target_triangles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "compatible_donors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/model"
+          },
+          "chicken": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "chicken"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,14}$",
+      "not": {
+        "enum": [
+          "soil",
+          "icon"
+        ]
+      }
+    },
+    "run_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\:\\x00-\\x1f]+(?<!/)$",
+      "description": "Project/game-relative, forward-slash path; consumers also reject links, escapes and aliases."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "accepted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run",
+        "candidate_sha256",
+        "report_sha256",
+        "inputs_sha256",
+        "preset_sha256"
+      ],
+      "properties": {
+        "run": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "candidate_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "report_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "inputs_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "preset_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    }
+  }
+}

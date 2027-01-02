@@ -1,0 +1,121 @@
+<Window x:Class="CoreCriticalModStudio.DonorImportWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Import donor model" Width="560" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource BrushGround}" Foreground="{StaticResource BrushInk}"
+        FontFamily="{StaticResource FontBody}" FontSize="13">
+    <StackPanel Margin="24">
+        <TextBlock Text="Import donor model" FontFamily="{StaticResource FontDisplay}" FontSize="20"
+                   Margin="0,0,0,12" />
+        <TextBlock x:Name="SourceDescriptionText"
+                   Text="Choose a local glTF/GLB, OBJ/MTL, STL, FBX or Blender file. Approved local dependencies are copied into an immutable project run."
+                   TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,14" />
+
+        <Label Content="Donor _source" Target="{Binding ElementName=SourceKindPicker}" Style="{StaticResource StudioLabel}" />
+        <ComboBox x:Name="SourceKindPicker" SelectedIndex="0" SelectionChanged="SourceKindChanged"
+                  Margin="0,0,0,12" Style="{StaticResource StudioComboBox}"
+                  AutomationProperties.Name="Donor source">
+            <ComboBoxItem Tag="file" Content="Model file" />
+            <ComboBoxItem Tag="mw5" Content="MW5 install" />
+        </ComboBox>
+
+        <StackPanel x:Name="FileOptionsPanel" Visibility="Visible">
+            <Label Content="_Model file" Target="{Binding ElementName=SourcePathBox}" Style="{StaticResource StudioLabel}" />
+            <DockPanel Margin="0,0,0,12">
+                <Button x:Name="BrowseButton" DockPanel.Dock="Right" Content="Browse…" Click="BrowseSource"
+                        Padding="12,4" Margin="8,0,0,0" Style="{StaticResource StudioButton}" />
+                <TextBox x:Name="SourcePathBox" TextChanged="InputsChanged" Style="{StaticResource StudioTextBox}" />
+            </DockPanel>
+
+            <Grid Margin="0,0,0,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                    <Label Content="_UV generation (when missing)" Target="{Binding ElementName=UvGenerationPicker}"
+                           Style="{StaticResource StudioLabel}" />
+                    <ComboBox x:Name="UvGenerationPicker" SelectedIndex="0" SelectionChanged="InputsChanged"
+                              Style="{StaticResource StudioComboBox}">
+                        <ComboBoxItem Tag="" Content="Auto (preserve existing / box for STL)" />
+                        <ComboBoxItem Tag="box" Content="Box projection (built-in)" />
+                        <ComboBoxItem Tag="blender_smart_project" Content="Blender Smart UV Project (5.2.2)" />
+                        <ComboBoxItem Tag="none" Content="None (report missing UVs)" />
+                    </ComboBox>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                    <Label Content="_Plain colour fallback (STL / untextured)" Target="{Binding ElementName=PlainColorPicker}"
+                           Style="{StaticResource StudioLabel}" />
+                    <ComboBox x:Name="PlainColorPicker" SelectedIndex="0" SelectionChanged="InputsChanged"
+                              Style="{StaticResource StudioComboBox}">
+                        <ComboBoxItem Tag="" Content="Default steel grey (0.70, 0.72, 0.75)" />
+                        <ComboBoxItem Tag="0.35,0.42,0.32" Content="Olive drab (0.35, 0.42, 0.32)" />
+                        <ComboBoxItem Tag="0.62,0.56,0.44" Content="Desert tan (0.62, 0.56, 0.44)" />
+                        <ComboBoxItem Tag="0.22,0.26,0.32" Content="Gunmetal dark (0.22, 0.26, 0.32)" />
+                    </ComboBox>
+                </StackPanel>
+            </Grid>
+
+            <TextBlock x:Name="BlenderHint" TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}"
+                       Margin="0,0,0,10" />
+        </StackPanel>
+
+        <StackPanel x:Name="Mw5OptionsPanel" Visibility="Collapsed">
+            <Label Content="MW5 _install" Target="{Binding ElementName=Mw5InstallPicker}" Style="{StaticResource StudioLabel}" />
+            <DockPanel Margin="0,0,0,8">
+                <Button x:Name="BrowseMw5FolderButton" DockPanel.Dock="Right" Content="Browse…" Click="BrowseMw5Folder"
+                        Padding="12,4" Margin="8,0,0,0" Style="{StaticResource StudioButton}"
+                        AutomationProperties.Name="Browse for MechWarrior 5 install folder" />
+                <ComboBox x:Name="Mw5InstallPicker" SelectionChanged="Mw5InstallSelectionChanged"
+                          DisplayMemberPath="DisplayName" Style="{StaticResource StudioComboBox}"
+                          AutomationProperties.Name="Detected MechWarrior 5 installs" />
+            </DockPanel>
+
+            <TextBlock x:Name="Mw5StatusText" TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}"
+                       Margin="0,0,0,10" AutomationProperties.LiveSetting="Polite" />
+
+            <Label Content="Search _chassis or variant" Target="{Binding ElementName=Mw5SearchBox}"
+                   Style="{StaticResource StudioLabel}" />
+            <TextBox x:Name="Mw5SearchBox" TextChanged="Mw5SearchChanged" Margin="0,0,0,10"
+                     Style="{StaticResource StudioTextBox}"
+                     AutomationProperties.Name="Search chassis or variant" />
+
+            <Grid Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="168" />
+                </Grid.ColumnDefinitions>
+                <ListBox x:Name="Mw5VariantList" Grid.Column="0" Height="180"
+                         DisplayMemberPath="Label" SelectionChanged="Mw5VariantSelectionChanged"
+                         AutomationProperties.Name="MW5 mech variants" />
+                <StackPanel Grid.Column="2">
+                    <Border BorderBrush="{StaticResource BrushMuted}" BorderThickness="1"
+                            Height="140" Padding="4">
+                        <Image x:Name="Mw5ThumbnailImage" Stretch="Uniform"
+                               AutomationProperties.Name="Selected variant thumbnail" />
+                    </Border>
+                    <TextBlock x:Name="Mw5ThumbnailStatus" TextWrapping="Wrap"
+                               Foreground="{StaticResource BrushMuted}" FontSize="11" Margin="0,6,0,0"
+                               AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
+            </Grid>
+
+            <CheckBox x:Name="IncludeCockpitCheckBox" Content="Include _cockpit mesh (when available)"
+                      IsEnabled="False" Margin="0,0,0,10"
+                      AutomationProperties.Name="Include cockpit mesh" />
+        </StackPanel>
+
+        <TextBlock x:Name="ErrorMessage" TextWrapping="Wrap" Style="{StaticResource StudioErrorText}"
+                   Margin="0,0,0,12" AutomationProperties.LiveSetting="Polite" />
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="Cancel" IsCancel="True" MinWidth="84" Margin="0,0,8,0"
+                    Style="{StaticResource StudioButton}" />
+            <Button x:Name="ImportConfirmButton" Content="Import" IsDefault="True" Click="ConfirmImport"
+                    MinWidth="84" Style="{StaticResource StudioPrimaryButton}" />
+        </StackPanel>
+    </StackPanel>
+</Window>
