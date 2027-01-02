@@ -98,6 +98,7 @@ namespace MW3RemasterLauncher
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
             InitializePackFolderPrompts();
             PhotoGallery.Connect(_dataRoot, ReadPhotoKeys, _photoActions);
+            Servers.Connect(_dataRoot, JoinServer);
             BuildPackManagers();
             CmbPackGame.ItemsSource = GameCatalog.Games;
             CmbPackGame.SelectedValue = GameCatalog.Mw3;
@@ -456,11 +457,12 @@ namespace MW3RemasterLauncher
 
         private void Tab_Checked(object sender, RoutedEventArgs e)
         {
-            if (ViewPlay == null || ViewMods == null || ViewPhotoReplay == null || ViewSettings == null) return;
+            if (ViewPlay == null || ViewMods == null || ViewPhotoReplay == null || ViewServers == null || ViewSettings == null) return;
 
             ViewPlay.Visibility = TabPlay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewMods.Visibility = TabMods.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewPhotoReplay.Visibility = TabPhotoReplay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            ViewServers.Visibility = TabServers.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewSettings.Visibility = TabSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             if (TabMods.IsChecked == true && _packMgr != null) _ = _packMgr.RefreshContentReportAsync();
         }
@@ -1069,14 +1071,36 @@ namespace MW3RemasterLauncher
                 BtnBrowseGamePath_Click(sender, e);
                 return;
             }
+            await LaunchNativeAsync(sender, e);
+        }
 
+        /// <summary>Starts the game for a server. Returns why not, or null if it does.</summary>
+        private string? JoinServer(System.Net.IPEndPoint server)
+        {
+            if (_nativeSessionActive || _launchPreparing) return "The game is already running. Close it first.";
+            if (_assetInstallActive) return "Packs are being installed. Try again when that is done.";
+            if (!string.IsNullOrWhiteSpace(_settingsMgr.Current.ModularContentProfile))
+                return "Servers need the standard game. Switch off the content profile first.";
+            if (!GameValidator.Validate(_settingsMgr.Current.GamePath).IsValid)
+                return "MechWarrior 3 was not found. Choose its folder first.";
+            // The dashboard shows how far the start is.
+            TabPlay.IsChecked = true;
+            _ = LaunchNativeAsync(this, new RoutedEventArgs(), ServersPanel.JoinArguments(server));
+            return null;
+        }
+
+        private async Task LaunchNativeAsync(object sender, RoutedEventArgs e,
+            IReadOnlyList<string>? joinArguments = null)
+        {
             // NativeGameRunner.Launch refuses a launch while a game on these profiles is still
             // running (GameAlreadyRunningException, caught below), so PLAY needs no check of its own.
             try
             {
                 SettingControl_Changed(sender, e);
-                settings = System.Text.Json.JsonSerializer.Deserialize<LauncherSettings>(
+                var settings = System.Text.Json.JsonSerializer.Deserialize<LauncherSettings>(
                     System.Text.Json.JsonSerializer.Serialize(_settingsMgr.Current))!;
+                // A server needs the native game, whatever PLAY starts.
+                if (joinArguments != null) settings.EngineMode = "remaster";
                 var nativeSettingsSnapshot = SnapshotCrashReportSettings(settings);
                 var nativePacksSnapshot = SnapshotCrashReportPacks(_packMgr.Packs);
                 var activeDirectories = _packMgr.GetActivePackDirectories();
@@ -1112,9 +1136,11 @@ namespace MW3RemasterLauncher
                                 SetLaunchPreparing(false);
                                 BtnLaunchGame.Content = "\u25CF  GAME RUNNING...";
                                 TxtStatusReady.Text = "GAME STATUS: MW3-RE RUNNING";
-                                TxtStartupProgress.Text = "The game is on screen.";
+                                TxtStartupProgress.Text = joinArguments == null
+                                    ? "The game is on screen."
+                                    : "The game is on screen. Choose your pilot, then select the server and press JOIN.";
                             }));
-                    }));
+                    }, joinArguments));
                 var sessionContext = new CrashReportSessionContext(
                     nativeSettingsSnapshot, nativePacksSnapshot, _nativeGameRunner.LastLogPath,
                     _nativeGameRunner.LastRuntimeVersion ?? "unknown");

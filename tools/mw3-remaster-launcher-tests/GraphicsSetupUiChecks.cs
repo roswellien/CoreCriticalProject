@@ -23,6 +23,7 @@ static class GraphicsSetupUiChecks
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
         PhotoPageUiChecks.ExecuteUi(app, photoRoot);
+        ServerBrowserChecks.ExecuteUi(app, Path.Combine(photoRoot, "servers"), null);
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
         ExecuteSettingsTabs(Path.Combine(packFolderRoot, "tabs"), null);
