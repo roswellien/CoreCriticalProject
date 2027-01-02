@@ -361,8 +361,11 @@ public partial class MainWindow : Window
             if (choice.Result == NewProjectDialogResult.ChooseAnotherFolder)
             {
                 name = choice.Name;
-                // The name may still be unusable, because this button works all the time.
-                var typedName = NewProjectFolder.CheckName(name) is null ? name : null;
+                // The name may still be unusable, because this button works all the time. Then
+                // its nearest usable form stands for it, so "Far: March" isn't lost.
+                var typedName = string.IsNullOrWhiteSpace(name) ? null
+                    : NewProjectFolder.CheckName(name) is null ? name
+                    : NewProjectFolder.SafeName(name);
                 var done = await CreateInChosenFolderAsync(pickerTitle, name, layout,
                     folder => create(folder, typedName, false), showCreated);
                 if (done) return;

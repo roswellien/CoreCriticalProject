@@ -160,6 +160,38 @@ internal static class WorkFolderChecks
             "A game folder saved as a short name was not protected by its real path: "
             + aliasGameReason);
 
+        // The same for the Studio's own folder, also when its saved path is the short name.
+        var installAlias = Path.Combine(baseDir, "INSTAL~1");
+        var realInstall = Path.Combine(baseDir, "Installed Studio");
+        var installAliasContext = MakeContext(baseDir, installRoot: installAlias,
+            resolveRealPath: p => p.StartsWith(installAlias, StringComparison.OrdinalIgnoreCase)
+                ? realInstall + p[installAlias.Length..]
+                : Path.GetFullPath(p));
+        Require(Reason(Path.Combine(realInstall, "Projects"), installAliasContext) is not null,
+            "The Studio's folder saved as a short name was not protected by its real path.");
+
+        // The real path lookup of this computer: an ordinary folder is itself, a missing one
+        // below it too, a link is its target, and an ordinary folder can be chosen.
+        var lookedUp = WorkFolderContext.ResolveRealPathOnComputer(baseDir);
+        Require(Path.GetPathRoot(lookedUp) == Path.GetPathRoot(baseDir)
+            && Path.GetFileName(lookedUp) == Path.GetFileName(baseDir)
+            && Directory.Exists(lookedUp),
+            "The real path of an ordinary folder is wrong: " + lookedUp);
+        var lookupLink = Path.Combine(baseDir, "lookup-link");
+        Require(NativeJunctions.TryCreateDirectoryJunction(lookupLink,
+            Folder(baseDir, "lookup-target"), out var lookupWhy),
+            "Junction fixture unavailable: " + lookupWhy);
+        var lookupTarget = WorkFolderContext.ResolveRealPathOnComputer(
+            Path.Combine(lookupLink, "not there", "work"));
+        Directory.Delete(lookupLink, recursive: false);
+        Require(lookupTarget == Path.Combine(lookedUp, "lookup-target", "not there", "work"),
+            "The real path below a link is wrong: " + lookupTarget);
+        var realLookupContext = MakeContext(baseDir,
+            resolveRealPath: WorkFolderContext.ResolveRealPathOnComputer);
+        var ordinaryReason = Reason(Path.Combine(baseDir, "ordinary", "work"), realLookupContext);
+        Require(ordinaryReason is null,
+            "An ordinary folder was refused with the real path lookup: " + ordinaryReason);
+
         // The real write probe: a folder it can make passes, an ancestor that is a file
         // refuses in plain words.
         var probeOk = WorkFolderContext.ProbeRealComputer(
@@ -614,7 +646,11 @@ internal static class WorkFolderChecks
             Require(NativeJunctions.TryCreateDirectoryJunction(
                 Path.Combine(cleanupBase, "created-sub"), otherProject, out _),
                 "Junction fixture unavailable.");
-            StudioProject.RemoveFailedCreation(prefix, []);
+            StudioProject.RemoveFailedCreation(prefix,
+            [
+                new StudioProject.CreatedFile("studio.json",
+                    System.Text.Encoding.UTF8.GetBytes("shared bytes"))
+            ]);
         }
         Require(File.ReadAllText(otherStudio) == "shared bytes"
             && Directory.Exists(Path.Combine(cleanupBase, "created-sub")),
@@ -781,7 +817,8 @@ internal static class WorkFolderChecks
         var invalidFile = Path.Combine(Folder(suite, "settings-invalid-utf8"), "settings.json");
         File.WriteAllBytes(invalidFile,
             System.Text.Encoding.UTF8.GetBytes("""{"blender": "C:\\x""")
-                .Concat(new byte[] { 0xFF, 0xFE }).ToArray());
+                .Concat(new byte[] { 0xFF, 0xFE })
+                .Concat(System.Text.Encoding.UTF8.GetBytes("\"}")).ToArray());
         var invalidOriginal = File.ReadAllBytes(invalidFile);
         var invalidSettings = new ModStudioSettings(invalidFile);
         Require(invalidSettings.LoadProblem is not null
@@ -930,7 +967,8 @@ internal static class WorkFolderChecks
         string? userProfile = null,
         IReadOnlyList<string>? oneDrive = null,
         Func<string, string>? resolveRealPath = null,
-        IReadOnlyList<string>? gameFolders = null)
+        IReadOnlyList<string>? gameFolders = null,
+        string? installRoot = null)
     {
         var drives = new List<WorkFolderDrive>
         {
@@ -944,7 +982,7 @@ internal static class WorkFolderChecks
             UserProfileFolder = userProfile ?? Path.Combine(baseDir, "User"),
             OneDriveFolders = oneDrive ?? [],
             Drives = drives,
-            InstallRoot = Path.Combine(baseDir, "Install"),
+            InstallRoot = installRoot ?? Path.Combine(baseDir, "Install"),
             LauncherDataRoot = Path.Combine(baseDir, "AppData", "MW3Remaster"),
             PackLibraryFolder = Path.Combine(baseDir, "Packs"),
             GameFolders = gameFolders ?? [Path.Combine(baseDir, "Games", "MW3")],

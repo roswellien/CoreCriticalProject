@@ -874,6 +874,26 @@ internal static class WorkFolderWindowChecks
         }
         finally { setupWindow.Close(); }
 
+        // The same without a saved folder, when already the suggestion fails; then an error
+        // from the folder picker.
+        var suggestWindow = new SetupWindow(
+            new ModStudioSettings(Path.Combine(setupFolder, "no-settings.json")),
+            () => throw new IOException("simulated suggestion failure"), false);
+        try
+        {
+            Require(suggestWindow.ReasonText.Text.Contains("simulated suggestion failure",
+                StringComparison.Ordinal) && !suggestWindow.UseButton.IsEnabled,
+                "An error while suggesting a folder was not shown: "
+                + suggestWindow.ReasonText.Text);
+            suggestWindow.PickSetupFolder =
+                () => throw new IOException("simulated setup picker failure");
+            SectionChecks.Click(suggestWindow.ChooseButton);
+            Require(suggestWindow.ReasonText.Text.Contains("simulated setup picker failure",
+                StringComparison.Ordinal),
+                "The setup's picker error was not shown: " + suggestWindow.ReasonText.Text);
+        }
+        finally { suggestWindow.Close(); }
+
         // The name windows: an unreadable folder shows as text, with Create/OK off, and the
         // suggestion button never throws.
         var mapsFolder = Folder(root, "unreadable-maps");
@@ -975,10 +995,12 @@ internal static class WorkFolderWindowChecks
         Directory.CreateDirectory(elsewhere);
         campaignWindow.PickFolder = _ => elsewhere;
         int campaignDialogs = 0;
+        var typedName = "Far: March";
         campaignWindow.ShowNewProjectDialog = _ =>
         {
             campaignDialogs++;
-            return new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, "Far March");
+            // A colon can't be in a folder's name; the rest of the name must still be kept.
+            return new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, typedName);
         };
         try
         {

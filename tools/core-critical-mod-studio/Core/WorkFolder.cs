@@ -140,7 +140,7 @@ public sealed record WorkFolderContext
         string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
         uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(
         SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
 
@@ -604,7 +604,9 @@ public static class WorkFolder
     // Every protected folder is compared by its real path, like the chosen folder.
     private static string? CheckReservedAreas(string full, string real, WorkFolderContext context)
     {
-        try { StudioProject.RequireOutsideInstall(real, context.InstallRoot); }
+        var realInstall = context.InstallRoot is null
+            ? null : context.ResolveRealPath(context.InstallRoot);
+        try { StudioProject.RequireOutsideInstall(real, realInstall); }
         catch (Exception error) when (error is IOException or InvalidDataException
             or UnauthorizedAccessException)
         {
@@ -612,8 +614,8 @@ public static class WorkFolder
                 + $"\"{context.InstallRoot}\", because the Studio keeps its own files there. "
                 + "Choose a folder outside it.";
         }
-        if (context.InstallRoot is not null
-            && TryNormalize(context.ResolveRealPath(context.InstallRoot), out var install)
+        if (realInstall is not null
+            && TryNormalize(realInstall, out var install)
             && PackLibrary.IsAtOrInside(install, real))
             return $"The work folder can't contain the Studio's install folder "
                 + $"\"{context.InstallRoot}\", because the Studio keeps its own files there. "

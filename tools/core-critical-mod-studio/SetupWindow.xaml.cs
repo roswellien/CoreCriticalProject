@@ -46,7 +46,13 @@ public partial class SetupWindow : Window
             fromSettingsPage ? "Keep the work folder as it is" : "Go on without a work folder");
         Title = fromSettingsPage ? "Work folder" : "Set up your work folder";
         // Settings… shows the folder in use, so that accepting it doesn't move the work folder.
-        Folder = settings.WorkFolder ?? WorkFolder.Suggest(contextFactory());
+        try { Folder = settings.WorkFolder ?? WorkFolder.Suggest(contextFactory()); }
+        catch (Exception error) when (IsReadError(error))
+        {
+            // Without a suggestion the user can still choose a folder, or skip.
+            ShowReadProblem(error);
+            return;
+        }
         Refresh();
     }
 
@@ -65,7 +71,13 @@ public partial class SetupWindow : Window
 
     private void ChooseClick(object sender, RoutedEventArgs e)
     {
-        var folder = PickSetupFolder();
+        string? folder;
+        try { folder = PickSetupFolder(); }
+        catch (Exception error) when (IsReadError(error))
+        {
+            ShowReadProblem(error);
+            return;
+        }
         if (folder is null) return;
         Folder = folder;
         Refresh();
@@ -179,15 +191,18 @@ public partial class SetupWindow : Window
             }
             WarningText.Text = string.Join(" ", warnings);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException
-            or InvalidDataException)
-        {
-            // An error while reading the computer is shown as the reason the folder
-            // can't be checked.
-            ReasonText.Text = "This folder can't be checked, because the computer couldn't be "
-                + $"read: {error.Message}";
-            UseButton.IsEnabled = false;
-        }
+        catch (Exception error) when (IsReadError(error)) { ShowReadProblem(error); }
+    }
+
+    private static bool IsReadError(Exception error) =>
+        error is IOException or UnauthorizedAccessException or InvalidDataException;
+
+    // An error while reading the computer is shown as the reason the folder can't be used.
+    private void ShowReadProblem(Exception error)
+    {
+        ReasonText.Text = "This folder can't be checked, because the computer couldn't be "
+            + $"read: {error.Message}";
+        UseButton.IsEnabled = false;
     }
 
     private string? ShowFolderPicker()
