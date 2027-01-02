@@ -1,0 +1,279 @@
+"""Protected partition checks are independent of Blender's modifier claims."""
+
+import copy
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from types import SimpleNamespace
+from pathlib import Path
+
+TOOLS=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(TOOLS))
+sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
+from donor_lod import lift_to_ground,minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
+from mech_model_converter.data import ConversionError
+
+# These tests never start Blender, but it must be a plain file: on Linux, python itself is a link.
+STAND_IN_BLENDER=Path(__file__).resolve()
+
+
+def vertex(position,uv=None):
+    return dict(position=position,normal=[0,0,1],uv=uv or [position[0],position[1]],weights=[['Pelvis',1.0]])
+
+
+class DonorLodTests(unittest.TestCase):
+    def test_reduction_work_files_stay_in_the_supplied_project_directory(self):
+        positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
+        faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
+        scene={'version':1,'objects':[dict(name='closed',material='white',vertices=[
+            vertex(positions[index]) for face in faces for index in face])]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            seen=[]
+            def stop(command,**kwargs):
+                source,target=map(Path,command[-2:])
+                self.assertTrue(source.is_relative_to(root))
+                self.assertTrue(target.is_relative_to(root))
+                self.assertTrue(source.is_file())
+                seen.append(source)
+                raise RuntimeError('owned test stop')
+            with mock.patch('donor_lod.subprocess.run',side_effect=stop),self.assertRaisesRegex(RuntimeError,'owned test stop'):
+                reduce_scene(scene,7,2,blender=STAND_IN_BLENDER,temporary_root=root)
+            self.assertEqual(len(seen),1)
+            self.assertEqual(list(root.iterdir()),[])
+
+    def reduce_octahedron(self,move):
+        """Reduce a closed octahedron whose proposal has one of its corners moved."""
+        positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
+        faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
+        scene={'version':1,'objects':[dict(name='foot',material='white',vertices=[
+            vertex(positions[index]) for face in faces for index in face])]}
+        def propose(command,**kwargs):
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            part=document['partitions'][0]
+            part['faces']=[[0,2,3],[0,3,4],[0,4,2],[5,3,2],[5,4,3],[5,2,4]]
+            move(part['vertices'])
+            document['blender']='authored-proposal'
+            target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        with mock.patch('donor_lod.subprocess.run',side_effect=propose):
+            return reduce_scene(scene,7,2,blender=STAND_IN_BLENDER)
+
+    def test_simplified_feet_never_go_below_the_source_ground(self):
+        def push_down(vertices):
+            lowest=min(vertices,key=lambda item:item['position'][2])
+            lowest['position'][2]-=.015
+        output,report=self.reduce_octahedron(push_down)
+        heights=[corner['position'][2] for corner in output['objects'][0]['vertices']]
+        self.assertEqual(min(heights),-1)
+        self.assertEqual((report['triangles'],report['pieces_kept_whole']),(6,0))
+
+    def test_lifting_never_flips_or_flattens_a_face(self):
+        corners=[vertex([0,0,-.020]),vertex([1,0,-.005]),vertex([2,0,.005])]
+        self.assertIsNone(lift_to_ground(dict(vertices=corners,faces=[[0,1,2]]),0))
+        below=[vertex([0,0,-.02]),vertex([1,0,-.02]),vertex([0,0,-.01])]
+        self.assertIsNone(lift_to_ground(dict(vertices=below,faces=[[0,1,2]]),0))
+        fine=dict(vertices=[vertex([0,0,-.02]),vertex([1,0,0]),vertex([0,1,1])],faces=[[0,1,2]])
+        self.assertEqual(lift_to_ground(fine,0)['vertices'][0]['position'],[0,0,0])
+        self.assertEqual(fine['vertices'][0]['position'],[0,0,-.02])
+
+    def test_discrete_partition_proposals_fit_the_global_cap(self):
+        # A closed octahedron can collapse to a six-face bipyramid. A legal
+        # discrete proposal can round an odd local target upward by one face.
+        positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
+        faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
+        scene={'version':1,'objects':[dict(name=f'closed_{i}',material='white',vertices=[
+            vertex(positions[index]) for face in faces for index in face]) for i in range(2)]}
+        def propose(command,**kwargs):
+            import json
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            for part in document['partitions']:
+                if part['target']<7:
+                    # Keep the source positions: only an interior edge and its
+                    # two incident triangles disappear, with no new boundary.
+                    part['faces']=[[0,2,3],[0,3,4],[0,4,2],[5,3,2],[5,4,3],[5,2,4]]
+            document['blender']='authored-discrete-proposal'
+            target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        with mock.patch('donor_lod.subprocess.run',side_effect=propose):
+            output,report=reduce_scene(scene,15,2,blender=STAND_IN_BLENDER)
+        self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),15)
+        self.assertEqual({obj['name'] for obj in output['objects']},{'closed_0','closed_1'})
+        self.assertEqual(report['source_triangles'],16)
+
+    def scene(self):
+        return {'version':1,'objects':[{'name':'part','material':'white','vertices':[
+            vertex([0,0,0]),vertex([1,0,0]),vertex([1,1,0]),
+            vertex([0,0,0]),vertex([1,1,0]),vertex([0,1,0])]}]}
+
+    def test_connected_quad_has_four_protected_edges(self):
+        parts=partitions(self.scene())
+        self.assertEqual(len(parts),1)
+        self.assertEqual(len(parts[0]['boundary']),4)
+        validate_partition(parts[0],copy.deepcopy(parts[0]),1)
+
+    def test_boundary_only_quad_cannot_lose_a_face(self):
+        part=partitions(self.scene())[0]
+        self.assertEqual(minimum_triangles(part),2)
+        after=copy.deepcopy(part)
+        after['faces'].pop()
+        after['boundary']=[[0,1],[1,2],[0,2]]
+        with self.assertRaises(ConversionError):
+            validate_partition(part,after,1)
+
+    def test_ambiguous_coincident_edge_keeps_every_face_in_protected_islands(self):
+        from collections import Counter
+        scene={'version':1,'objects':[{'name':'sheets','material':'white','vertices':[
+            vertex([0,0,0]),vertex([1,0,0]),vertex([0,1,0]),
+            vertex([1,0,0]),vertex([0,0,0]),vertex([0,-1,0]),
+            vertex([0,0,0]),vertex([1,0,0]),vertex([0,.5,0])]}]}
+        parts=partitions(scene)
+        self.assertEqual(len(parts),3)
+        self.assertTrue(all(len(part['faces'])==1 and len(part['boundary'])==3 for part in parts))
+        before=Counter(tuple(corner['position']) for corner in scene['objects'][0]['vertices'])
+        after=Counter(tuple(part['vertices'][index]['position']) for part in parts for face in part['faces'] for index in face)
+        self.assertEqual(before,after)
+        self.assertEqual(sum(part['protected_junction_faces'] for part in parts),3)
+
+    def test_uv_hard_normal_and_owner_boundaries_cannot_weld(self):
+        for attribute,replacement in [('uv',[.2,.3]),('normal',[0,1,0])]:
+            scene=self.scene()
+            for corner in scene['objects'][0]['vertices'][3:]: corner[attribute]=replacement
+            self.assertEqual(len(partitions(scene)),2)
+        scene=self.scene();scene['objects'].append(copy.deepcopy(scene['objects'][0]))
+        scene['objects'][1]['name']='other_owner'
+        self.assertEqual(len(partitions(scene)),2)
+
+    def test_every_protected_delta_refuses(self):
+        before=partitions(self.scene())[0]
+        for field,value in [('position',[.01,0,0]),('uv',[.01,0]),('normal',[0,1,0]),('weights',[['Torso_Twist',1.]])]:
+            after=copy.deepcopy(before);after['vertices'][0][field]=value
+            with self.subTest(field=field),self.assertRaises(ConversionError):
+                validate_partition(before,after,1)
+
+    def test_boundary_loss_new_boundary_and_identity_changes_refuse(self):
+        before=partitions(self.scene())[0]
+        for mutation in ('loss','new','owner','material','name'):
+            after=copy.deepcopy(before)
+            if mutation=='loss': after['boundary'].pop()
+            elif mutation=='new': after['boundary'].append([0,2])
+            else: after[mutation]='changed'
+            with self.subTest(mutation=mutation),self.assertRaises(ConversionError):
+                validate_partition(before,after,1)
+
+    def pyramid(self,left=0):
+        """A square with a raised middle: four faces, four border edges, one free vertex."""
+        border=[[left,0,0],[left+1,0,0],[left+1,1,0],[left,1,0]];middle=[left+.5,.5,.1]
+        return [vertex(point) for i in range(4) for point in (border[i],border[(i+1)%4],middle)]
+
+    def test_surface_damage_hidden_from_the_boundary_list_refuses(self):
+        before=partitions({'version':1,'objects':[dict(name='part',material='white',vertices=self.pyramid())]})[0]
+        validate_partition(before,copy.deepcopy(before),1)
+        free=next(i for i,row in enumerate(before['vertices']) if row['position'][2]>0)
+        for damage,message in (('removed','hole'),('reversed','inside out'),('moved','outside its source part')):
+            after=copy.deepcopy(before)
+            if damage=='removed': after['faces'].pop()
+            elif damage=='reversed': after['faces'][0].reverse()
+            else: after['vertices'][free]['position'][2]=5
+            with self.subTest(damage=damage),self.assertRaisesRegex(ConversionError,message):
+                validate_partition(before,after,1)
+
+    def test_closed_surface_turned_inside_out_refuses(self):
+        points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]]
+        before=partitions({'version':1,'objects':[dict(name='closed',material='white',vertices=[
+            vertex(points[i]) for face in faces for i in face])]})[0]
+        self.assertEqual(before['boundary'],[])
+        after=copy.deepcopy(before)
+        for face in after['faces']: face.reverse()
+        with self.assertRaisesRegex(ConversionError,'inside out'):
+            validate_partition(before,after,1)
+
+    def test_authored_lod_may_reduce_an_earlier_piece(self):
+        def scene(first): return {'version':1,'objects':[dict(name='part',material='white',vertices=first+self.pyramid(3))]}
+        flat=[vertex(point) for point in ([0,0,0],[1,0,0],[1,1,0],[0,0,0],[1,1,0],[0,1,0])]
+        validate_authored_scene(scene(self.pyramid()),scene(flat),1)
+        moved=copy.deepcopy(flat)
+        for row in moved: row['position'][0]+=.01
+        with self.assertRaises(ConversionError):
+            validate_authored_scene(scene(self.pyramid()),scene(moved),1)
+
+    def test_piece_that_overshoots_keeps_its_source_faces(self):
+        import json
+        faces=self.pyramid()
+        scene={'version':1,'objects':[dict(name=name,material='white',vertices=copy.deepcopy(faces)) for name in ('good','spike')]}
+        def propose(command,**kwargs):
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            for part in document['partitions']:
+                middle=next(i for i,row in enumerate(part['vertices']) if row['position'][2]>0)
+                if part['name']=='spike':
+                    part['vertices'][middle]['position'][2]=5
+                else:
+                    # Drop the middle: the two faces left span the same four border edges.
+                    border=[i for face in part['faces'] for i in face if i!=middle]
+                    a,b,c,d=border[0],border[1],border[3],border[5]
+                    part['faces']=[[a,b,c],[a,c,d]]
+            document['blender']='authored';target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        with mock.patch('donor_lod.subprocess.run',side_effect=propose):
+            output,report=reduce_scene(scene,7,1,blender=STAND_IN_BLENDER)
+        self.assertEqual((report['pieces_kept_whole'],report['triangles']),(1,6))
+        self.assertLess(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
+
+    def test_closed_pieces_are_only_compared_with_pieces_in_the_same_place(self):
+        points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]];count=40
+        scene={'version':1,'objects':[dict(name='bolts',material='white',vertices=[
+            vertex([points[i][0]+place*3,points[i][1],points[i][2]]) for place in range(count) for face in faces for i in face])]}
+        changed=copy.deepcopy(scene)
+        for row in changed['objects'][0]['vertices'][-12:]: row['position'][0]+=50
+        with mock.patch('donor_lod.validate_partition',wraps=validate_partition) as check:
+            validate_authored_scene(scene,scene,1)
+            self.assertEqual(check.call_count,count)
+            check.reset_mock()
+            with self.assertRaisesRegex(ConversionError,'no matching piece'):
+                validate_authored_scene(scene,changed,1)
+            self.assertEqual(check.call_count,count-1)
+
+    def test_no_blender_needed_for_already_small_lod(self):
+        scene=self.scene();result,report=reduce_scene(scene,2,1)
+        self.assertIs(result,scene)
+        self.assertEqual(report['triangles'],2)
+
+    def test_reduction_requires_machine_blender(self):
+        with self.assertRaisesRegex(ConversionError,'Set Blender'):
+            reduce_scene(self.scene(),1,1)
+
+    @unittest.skipUnless(os.environ.get('DONOR_TEST_BLENDER'),'Set DONOR_TEST_BLENDER for CPU background modifier qualification.')
+    def test_blender_collapse_qualifies_protected_planar_grid(self):
+        vertices=[]
+        size=10
+        for y in range(size):
+            for x in range(size):
+                a,b,c,d=([x,y,0],[x+1,y,0],[x+1,y+1,0],[x,y+1,0])
+                vertices.extend(vertex(position) for position in (a,b,c,a,c,d))
+        scene={'version':1,'objects':[{'name':'grid','material':'white','vertices':vertices}]}
+        output,report=reduce_scene(scene,120,1,blender=Path(os.environ['DONOR_TEST_BLENDER']))
+        self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),120)
+        self.assertEqual(report['blender'].split()[0],'5.2.2')
+
+    @unittest.skipUnless(os.environ.get('DONOR_TEST_BLENDER'),'Set DONOR_TEST_BLENDER for curved normal qualification.')
+    def test_blender_curved_grid_preserves_supplied_boundary_normals(self):
+        vertices=[]
+        for y in range(10):
+            for x in range(10):
+                for a,b in ((x,y),(x+1,y),(x+1,y+1),(x,y),(x+1,y+1),(x,y+1)):
+                    normal=[-.04*a,-.04*b,1.0]
+                    length=math.sqrt(sum(value*value for value in normal))
+                    vertices.append(dict(position=[a,b,.02*(a*a+b*b)],
+                                         uv=[a/10,b/10],normal=[value/length for value in normal],
+                                         weights=[['Pelvis',1.0]]))
+        scene={'version':1,'objects':[{'name':'curved','material':'white','vertices':vertices}]}
+        output,report=reduce_scene(scene,120,10,blender=Path(os.environ['DONOR_TEST_BLENDER']))
+        self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),120)
+        self.assertEqual(report['blender'].split()[0],'5.2.2')
+
+
+if __name__=='__main__': unittest.main()

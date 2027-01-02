@@ -20,22 +20,83 @@ public sealed class BridgeClient
     public static readonly TimeSpan ConvertTimeout = TimeSpan.FromMinutes(12);
 
     private readonly string bridgePath;
+    private readonly Func<LauncherInputs>? resolveDonorInputs;
     private readonly Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run;
 
     public BridgeClient(ModStudioLayout layout)
     {
         bridgePath = layout.BridgePath;
+        resolveDonorInputs = () => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot);
         var client = new ContentToolClient(layout.PythonExecutable);
         run = (arguments, timeout, cancellation) =>
-            client.RunAsync(arguments, cancellation, timeout);
+            client.RunAsync(arguments, cancellation, timeout, DonorImportFeature.ChildEnvironment);
     }
 
     // The runner seam exercises argument construction and error handling without Python or Blender.
     public BridgeClient(string bridgePath,
-        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run)
+        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run,
+        Func<LauncherInputs>? resolveDonorInputs = null)
     {
         this.bridgePath = bridgePath;
         this.run = run;
+        this.resolveDonorInputs = resolveDonorInputs;
+    }
+
+    // Executable and stock paths come exclusively from the launcher settings resolver.
+    // Request JSON can never choose either executable or enable the feature.
+    public Task<JsonObject> ImportDonorAsync(string request, string? blender = null,
+        CancellationToken cancellation = default, string? plainColor = null,
+        string? uvGeneration = null) =>
+        SendDonorAsync("donor-import", request, false, blender, cancellation, plainColor, uvGeneration);
+
+    public Task<JsonObject> ReadControllerAsync(string request,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("mw3-read-controller", request, true, null, cancellation);
+
+    public Task<JsonObject> FitDonorAsync(string request, string? blender = null,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("donor-fit", request, false, blender, cancellation);
+
+    public Task<JsonObject> PrepareExportAsync(string request, string? blender = null,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("prepare-export", request, true, blender, cancellation);
+
+    private Task<JsonObject> SendDonorAsync(string operation, string request,
+        bool needsStock, string? blender, CancellationToken cancellation,
+        string? plainColor = null, string? uvGeneration = null)
+    {
+        DonorImportFeature.RequireEnabled();
+        RequireLocalMachinePath(request, nameof(request));
+        if (!string.IsNullOrWhiteSpace(blender)) RequireLocalMachinePath(blender, nameof(blender));
+        var arguments = new List<string> { "-I", "-B", bridgePath, operation,
+            "--request", Path.GetFullPath(request) };
+        if (needsStock)
+        {
+            var inputs = resolveDonorInputs?.Invoke()
+                ?? throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+            if (string.IsNullOrWhiteSpace(inputs.RuntimeExecutable) || string.IsNullOrWhiteSpace(inputs.StockRoot))
+                throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+            RequireLocalMachinePath(inputs.RuntimeExecutable, nameof(inputs.RuntimeExecutable));
+            RequireLocalMachinePath(inputs.StockRoot, nameof(inputs.StockRoot));
+            arguments.AddRange(["--runtime", Path.GetFullPath(inputs.RuntimeExecutable),
+                "--install", Path.GetFullPath(inputs.StockRoot)]);
+        }
+        if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
+        if (operation == "donor-import")
+        {
+            if (!string.IsNullOrWhiteSpace(plainColor))
+                arguments.AddRange(["--plain-color", plainColor]);
+            if (!string.IsNullOrWhiteSpace(uvGeneration))
+                arguments.AddRange(["--uv-generation", uvGeneration]);
+        }
+        return SendPackAsync(arguments, BuildTimeout, cancellation);
+    }
+
+    private static void RequireLocalMachinePath(string path, string parameter)
+    {
+        PackLibrary.RequireOrdinaryPath(path);
+        if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path)!.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new ArgumentException("Donor machine paths require an absolute local path.", parameter);
     }
 
     public async Task<SourceInspection> InspectAsync(string projectPath, int lod,
