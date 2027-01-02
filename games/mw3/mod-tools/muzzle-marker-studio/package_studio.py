@@ -32,7 +32,8 @@ FILES = [
     ),
     *(
         MOD_TOOLS / name
-        for name in ("pack_builder.py", "editor/config.py", "editor/core/extract_assets_3d.py")
+        for name in ("pack_builder.py", "mech_controller_io.py", "editor/config.py",
+                     "editor/core/extract_assets_3d.py")
     ),
     *(
         Path("tools/packs") / name

@@ -2,8 +2,8 @@
 
 P13 of the donor-import plan. The project-root normal-maps.json names output materials
 by identity, never by a guessed pattern: prepare_mech_normals.prepare consumes the
-conversion's BWTEX1 and writes only BWNRM2, refusing any recipe whose keys are not
-exactly the BWTEX1 image names. This module adds the project-side contract on top:
+conversion's BWTEX1 and writes only BWNRM2. The recipe names exactly the union of
+both LODs' materials, and each bake uses that LOD's share. This module also requires:
 
 - every supplied map is baked at strength 10.20 (the 12x-equivalent setting), never a
   runtime tier value;
@@ -37,9 +37,11 @@ for _path in _search_paths:
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from donor_bases import BasesError, _check, _hash, _verified_file, _verified_record  # noqa: E402
+from donor_bases import (  # noqa: E402
+    BasesError, InputSnapshot, _check, _hash, _verified_file, _verified_record,
+)
 from mech_model_converter.data import safe_name  # noqa: E402
-from mw3_donor import decode, local_path  # noqa: E402
+from mw3_donor import MAX_JSON, decode, local_path  # noqa: E402
 from normal_materials import NO_NORMAL, pixel_hash  # noqa: E402
 from prepare_mech_normals import prepare  # noqa: E402
 
@@ -192,11 +194,18 @@ def prepare_surfaces(request):
     _check(not raw_output.exists() and not raw_output.is_symlink(), "output",
            "Output already exists; choose a fresh build directory.")
 
-    recipe = _validate_recipe(decode(recipe_path.read_bytes(), MAX_RECIPE_BYTES),
+    inputs = InputSnapshot()
+    recipe = _validate_recipe(decode(inputs.read(recipe_path, "recipe", MAX_RECIPE_BYTES),
+                                     MAX_RECIPE_BYTES),
                               recipe_path.parent)
+    maps = {}
+    for entry in recipe.values():
+        if entry is not None and entry["file"] not in maps:
+            maps[entry["file"]] = inputs.read(recipe_path.parent / entry["file"],
+                                               "normal map", MAX_MAP_BYTES)
 
     conversion_report_path = _verified_file(conversion, "report.json", "conversion")
-    conversion_report = decode(conversion_report_path.read_bytes())
+    conversion_report = decode(inputs.read(conversion_report_path, "conversion report", MAX_JSON))
     _check(isinstance(conversion_report, dict) and conversion_report.get("version") == 1,
            "conversion report", "Expected conversion report v1.")
     model = conversion_report.get("model")
@@ -208,21 +217,27 @@ def prepare_surfaces(request):
 
     outputs = {}
     verification = {}
+    textures_by_lod = []
+    material_names = []
     for lod, lod_report in enumerate(lods):
-        _check(lod_report.get("lod") == lod, "conversion report", "LOD identity mismatch.")
-        textures_path = _verified_record(conversion, lod_report["bwtex"],
-                                         f"conversion LOD {lod} bwtex")
-        textures = textures_path.read_bytes()
+        _check(isinstance(lod_report, dict) and lod_report.get("lod") == lod,
+               "conversion report", "Expected an object with matching LOD identity.")
+        textures_path = _verified_record(conversion, lod_report.get("bwtex"),
+                                         f"conversion LOD {lod} bwtex", inputs=inputs)
+        textures = inputs.files[textures_path]
+        textures_by_lod.append(textures)
+        material_names.append(_bwtex1_image_names(textures))
+    _check(set(recipe) == set(material_names[0]) | set(material_names[1]), "recipe",
+           "The recipe must name exactly the union of both models' converted output materials.")
+
+    for lod, textures in enumerate(textures_by_lod):
         batch_names = _bwtex1_batch_names(textures)
-        # The recipe binds the exact converted output materials by identity: every
-        # BWTEX1 image name, no more, no less (prepare enforces the same set).
-        _check(set(recipe) == set(_bwtex1_image_names(textures)), f"LOD {lod}",
-               "The recipe must name exactly the converted output materials.")
-        baked = prepare(textures, recipe, recipe_path.parent)
+        lod_recipe = {name: recipe[name] for name in material_names[lod]}
+        baked = prepare(textures, lod_recipe, recipe_path.parent, map_bytes=maps)
         _check(baked[:8] == b"BWNRM2\0\0", f"LOD {lod}", "The bake must write only BWNRM2.")
         name = f"{model}-lod{lod}.bwnrm2"
         outputs[name] = baked
-        verification[name] = _verify_bwnrm2(baked, batch_names, recipe)
+        verification[name] = _verify_bwnrm2(baked, batch_names, lod_recipe)
 
     report = {
         "version": 1,
@@ -236,10 +251,17 @@ def prepare_surfaces(request):
         },
         "verification": verification,
         "inputs": {
-            "recipe": {"path": recipe_path.name, "sha256": _hash(recipe_path),
-                       "bytes": recipe_path.stat().st_size},
-            "conversion_report": {"path": "report.json", "sha256": _hash(conversion_report_path),
-                                  "bytes": conversion_report_path.stat().st_size},
+            "recipe": {"path": recipe_path.name, **inputs.record(recipe_path)},
+            "conversion_report": {"path": "report.json", **inputs.record(conversion_report_path)},
+            "textures": {
+                row["bwtex"]["path"]: {"path": row["bwtex"]["path"],
+                    **inputs.record(conversion / row["bwtex"]["path"])}
+                for row in lods
+            },
+            "normal_maps": {
+                relative: {"path": relative, **inputs.record(recipe_path.parent / relative)}
+                for relative in sorted(maps)
+            },
         },
         "tools": [
             {"name": path.name, "sha256": _hash(path)}
@@ -252,8 +274,7 @@ def prepare_surfaces(request):
     # Record the recipe binding per LOD explicitly and readably.
     report["recipe_binding"] = {
         f"LOD {lod}": {name: (None if recipe[name] is None else recipe[name]["file"])
-                       for name in _bwtex1_batch_names(_verified_record(
-                           conversion, lods[lod]["bwtex"], "conversion").read_bytes())}
+                       for name in _bwtex1_batch_names(textures_by_lod[lod])}
         for lod in (0, 1)
     }
     report_bytes = _dump_json(report)
