@@ -1409,6 +1409,83 @@ void check_terrain_surface_normals(SDL_Window *window,
             "A terrain texture and normal map the card freed did not come back the same");
   }
 
+  // #1421: the next mission in the same world keeps what the card holds, here the
+  // terrain texture and its normal map, and draws it without sending it again.
+  const auto textures_sent = [&] {
+    // In ascending order: the records are kept in a map.
+    return cc_mw3_re::testing::preload_test_state(*renderer).completed_texture_handles;
+  };
+  // As GameEngine::missions_start does: the producer is told first, which clears
+  // the renderer's work, and then the renderer itself.
+  const auto start_next_mission = [&] {
+    auto *const previous_renderer = zvid::render3d();
+    zvid::set_render3d(renderer.get());
+    zvid::producer_mission_changed(platform::MissionIdentity{});
+    renderer->mission_changed(platform::MissionIdentity{});
+    zvid::set_render3d(previous_renderer);
+  };
+  const auto sent_before_change = textures_sent();
+  const auto page_loads_before_change = renderer->asset_statistics().world_normal_page_loads;
+  require(sent_before_change.size() >= 2 &&
+              std::count(sent_before_change.begin(), sent_before_change.end(), tex) == 1,
+          "The terrain draw did not record its texture and normal map as sent");
+  start_next_mission();
+  const auto sent_after_change = textures_sent();  // the mission's preload may add more
+  require(std::includes(sent_after_change.begin(), sent_after_change.end(),
+                        sent_before_change.begin(), sent_before_change.end()),
+          "A mission change forgot textures the card still holds");
+  renderer->clear(true, 0, 0, 0);
+  quad(*renderer, 0, 64, .5f, 0xffffffff, state);
+  require(renderer->read_back(&pixels, &width, &height) && pixels == normal_pixels,
+          "Terrain kept on the card drew differently after a mission change");
+  require(renderer->asset_statistics().world_normal_page_loads == page_loads_before_change,
+          "A mission change read a normal map the card still holds from disk again");
+
+  // A texture the card has freed by then must not count as sent: it has to go up
+  // again and look the same.
+  for (unsigned blank_frame = 0; blank_frame < 2; ++blank_frame) {
+    renderer->clear(true, 0, 0, 0);
+    quad(*renderer, 0, 64, .5f, 0xffffffff);
+    require(renderer->read_back(&pixels, &width, &height),
+            "Could not read back a frame without the terrain texture");
+  }
+  cc_mw3_re::testing::free_unused_textures(*renderer, 0);
+  start_next_mission();
+  const auto sent_after_loss = textures_sent();
+  require(std::count(sent_after_loss.begin(), sent_after_loss.end(), tex) == 0,
+          "A mission change recorded a texture the card had freed as sent");
+  renderer->clear(true, 0, 0, 0);
+  quad(*renderer, 0, 64, .5f, 0xffffffff, state);
+  require(renderer->read_back(&pixels, &width, &height) && pixels == normal_pixels,
+          "Terrain the card had freed did not come back after a mission change");
+
+  // A lost mission played again keeps its number and its world, so the renderer
+  // takes its short way in; that has to keep the textures as well.
+  platform::MissionIdentity replayed_mission{};
+  replayed_mission.world_index = 0;
+  replayed_mission.number = 2;
+  const auto start_replayed_mission = [&] {
+    auto *const previous_renderer = zvid::render3d();
+    zvid::set_render3d(renderer.get());
+    zvid::producer_mission_changed(replayed_mission);
+    const auto admission =
+        renderer->prepare_mission_scene_for_drawable(replayed_mission, true, 64, 64, 64, 64);
+    zvid::set_render3d(previous_renderer);
+    require(admission == platform::MissionAdmission::kReady,
+            "The mission to play again was not admitted");
+  };
+  start_replayed_mission();
+  const auto sent_before_replay = textures_sent();
+  require(std::count(sent_before_replay.begin(), sent_before_replay.end(), tex) == 1,
+          "The first start of the mission forgot the terrain texture");
+  start_replayed_mission();
+  const auto sent_after_replay = textures_sent();
+  require(std::includes(sent_after_replay.begin(), sent_after_replay.end(),
+                        sent_before_replay.begin(), sent_before_replay.end()),
+          "Playing a mission again forgot textures the card still holds");
+  // Leave the mission, so the checks below start as they did before it.
+  renderer->prepare_mission_scene_for_drawable(platform::MissionIdentity{}, false, 0, 0, 0, 0);
+  renderer->mission_changed(platform::MissionIdentity{});
   stats = renderer->asset_statistics();
 
   // Verify reset_scene_resources invalidates epoch and stale texture slot
