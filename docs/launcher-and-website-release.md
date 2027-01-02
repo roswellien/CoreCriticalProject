@@ -108,7 +108,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
      -SigningDlib '<external Azure signing Dlib>' `
      -SigningMetadata '<external Azure signing metadata>' `
      -Mech3AxArchive '<path to mech3ax-v0.7.0-rc3-windows.zip>' `
-     -Mech3AxSource '<path to the source ZIP of that version>' `
+     -Mech3AxSource '<path to mech3ax-cbb838fd8b628417abe61dee6132c350a2375f33.zip>' `
      -Mech3AxNotices '<path to the notices of its built-in libraries>'
    ```
 

@@ -9,7 +9,7 @@
   "notice_sha256": "7cee20db1478637c3859dd2c10028dfd0e42abd2c1810df992043d20e5713c06",
   "source_zip": {
     "name": "mech3ax-v0.7.0-rc3-source.zip",
-    "sha256": null
+    "sha256": "cc3e72744fb3b12ad3440ea89b7ebe9dd3d92f638fcb3d9c2198d312cd1b3829"
   },
   "library_notices": {
     "name": "mech3ax-v0.7.0-rc3-library-notices.txt",
