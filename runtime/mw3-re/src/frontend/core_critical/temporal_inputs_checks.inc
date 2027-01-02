@@ -366,27 +366,33 @@ struct ScopedCommandBaselineProbe {
   PFN_vkCmdClearColorImage orig_clear_img{};
   PFN_vkQueueSubmit orig_submit{};
   OffCommandSummary summary{};
+  std::mutex counting; // the motion replay is recorded by a second thread
 
   static VKAPI_ATTR VkResult VKAPI_CALL wrap_begin_cmd(
       VkCommandBuffer cb, const VkCommandBufferBeginInfo *info) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.begin_cmd;
     return active->orig_begin_cmd(cb, info);
   }
   static VKAPI_ATTR VkResult VKAPI_CALL wrap_end_cmd(VkCommandBuffer cb) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.end_cmd;
     return active->orig_end_cmd(cb);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_begin_rp(
       VkCommandBuffer cb, const VkRenderPassBeginInfo *info, VkSubpassContents contents) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.begin_render_pass;
     active->orig_begin_rp(cb, info, contents);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_end_rp(VkCommandBuffer cb) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.end_render_pass;
     active->orig_end_rp(cb);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_set_vp(
       VkCommandBuffer cb, uint32_t first, uint32_t count, const VkViewport *vps) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.set_viewport;
     for (uint32_t i = 0; i < count; ++i)
       if (vps[i].x != 0.f || vps[i].y != 0.f)
@@ -397,11 +403,13 @@ struct ScopedCommandBaselineProbe {
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_set_sc(
       VkCommandBuffer cb, uint32_t first, uint32_t count, const VkRect2D *scs) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.set_scissor;
     active->orig_set_sc(cb, first, count, scs);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_bind_pipe(
       VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     if (bp == VK_PIPELINE_BIND_POINT_COMPUTE)
       ++active->summary.bind_compute_pipeline;
     else
@@ -411,17 +419,20 @@ struct ScopedCommandBaselineProbe {
   static VKAPI_ATTR void VKAPI_CALL wrap_clear_att(
       VkCommandBuffer cb, uint32_t att_count, const VkClearAttachment *atts,
       uint32_t rect_count, const VkClearRect *rects) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.clear_attachments;
     active->orig_clear_att(cb, att_count, atts, rect_count, rects);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_draw(
       VkCommandBuffer cb, uint32_t vcount, uint32_t icount, uint32_t firstv, uint32_t firsti) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.draw;
     active->summary.draw_vertex_sum += vcount;
     active->orig_draw(cb, vcount, icount, firstv, firsti);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_dispatch(
       VkCommandBuffer cb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.dispatch;
     active->orig_dispatch(cb, gx, gy, gz);
   }
@@ -430,29 +441,34 @@ struct ScopedCommandBaselineProbe {
       VkDependencyFlags flags, uint32_t mbc, const VkMemoryBarrier *mbs,
       uint32_t bmbc, const VkBufferMemoryBarrier *bmbs,
       uint32_t imbc, const VkImageMemoryBarrier *imbs) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.pipeline_barrier;
     active->orig_barrier(cb, src, dst, flags, mbc, mbs, bmbc, bmbs, imbc, imbs);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_copy_i2b(
       VkCommandBuffer cb, VkImage img, VkImageLayout layout, VkBuffer buf,
       uint32_t count, const VkBufferImageCopy *regions) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.copy_image_to_buffer;
     active->orig_copy_i2b(cb, img, layout, buf, count, regions);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_copy_b2i(
       VkCommandBuffer cb, VkBuffer buf, VkImage img, VkImageLayout layout,
       uint32_t count, const VkBufferImageCopy *regions) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.copy_buffer_to_image;
     active->orig_copy_b2i(cb, buf, img, layout, count, regions);
   }
   static VKAPI_ATTR void VKAPI_CALL wrap_clear_img(
       VkCommandBuffer cb, VkImage img, VkImageLayout layout, const VkClearColorValue *color,
       uint32_t count, const VkImageSubresourceRange *ranges) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.clear_color_image;
     active->orig_clear_img(cb, img, layout, color, count, ranges);
   }
   static VKAPI_ATTR VkResult VKAPI_CALL wrap_submit(
       VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence f) {
+    const std::lock_guard<std::mutex> lock(active->counting);
     ++active->summary.queue_submit;
     return active->orig_submit(q, count, submits, f);
   }

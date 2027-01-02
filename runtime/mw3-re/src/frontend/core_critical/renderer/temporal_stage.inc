@@ -995,7 +995,7 @@ void reserve_temporal_replay(const Scene &s) {
   // A previous pose is used only when it has as many bones as the current one.
   std::size_t bone_count = 1;
   for (const auto &draw : s.draws)
-    if (draw.model && draw.model->skin)
+    if (draw.model && draw.model->skin && !model_skipped_this_frame(draw))
       bone_count += draw.model->skin->current.size();
   const VkDeviceSize bone_bytes = bone_count * sizeof(mw34::skinning::Bone);
   if (skinRange && bone_bytes > skinRange)
@@ -1669,7 +1669,8 @@ void replay_temporal_draws(VkCommandBuffer commands, const Scene &s,
 // helper while the render thread records the picture. Until the helper has finished, the render
 // thread leaves alone the scene, the model buffers, the model history and every temporal member
 // this reaches, and this touches nothing else that changes. It may make pipelines: Vulkan lets
-// threads share the pipeline cache, and temporal_mask_pipelines_ is used only here.
+// threads share the pipeline cache, and temporal_mask_pipelines_ is used only here. The commands
+// are left open for the render thread, which adds the GPU timings and ends them.
 void record_temporal_replay(const Scene &s, const std::vector<std::uint32_t> &skin_offsets,
                             const std::vector<VkDescriptorSet> &drawSets,
                             const std::vector<VkDescriptorSet> &skin_sets, VkDescriptorSet sunSet,
@@ -1683,7 +1684,6 @@ void record_temporal_replay(const Scene &s, const std::vector<std::uint32_t> &sk
   for (const bool reactive : {false, true})
     replay_temporal_draws(commands, s, drawSets, skin_sets, sunSet, visibility_flags,
                           temporal_objects, readback_out, reactive);
-  check(f.vkEndCommandBuffer(commands), "end temporal replay");
   // Set after both replays: each clears its own targets on the frame's first scene.
   temporal_mask_initialized_this_frame_ = true;
 }

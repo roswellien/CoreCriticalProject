@@ -4676,17 +4676,21 @@ private:
                              0, nullptr);
     }
     in_attachment_layout = !readback_out;
+    temporal_replay_helper_.finish();
+    // The replay follows the picture, whose uploads and GPU-written vertices it draws.
+    const std::array<VkCommandBuffer, 2> scene_commands{cmd, temporal_slot_.replay_commands};
+    // The GPU timings end with the last commands, so that they include the replay.
+    const VkCommandBuffer last_commands = scene_commands[records_temporal_replay ? 1 : 0];
     if (profile_queries)
-      f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+      f.vkCmdWriteTimestamp(last_commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             profile_queries, 1);
-    scene_trace.on_before_cmd_end(cmd);
+    scene_trace.on_before_cmd_end(last_commands);
+    if (records_temporal_replay)
+      check(f.vkEndCommandBuffer(last_commands), "end temporal replay");
     const VkResult scene_end_r = f.vkEndCommandBuffer(cmd);
     scene_trace.on_cmd_ended(scene_end_r);
     check(scene_end_r, "end");
-    temporal_replay_helper_.finish();
     check(f.vkResetFences(device, 1, &fence), "reset fence");
-    // The replay follows the picture, whose uploads and GPU-written vertices it draws.
-    const std::array<VkCommandBuffer, 2> scene_commands{cmd, temporal_slot_.replay_commands};
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = records_temporal_replay ? 2 : 1;
