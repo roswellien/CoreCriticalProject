@@ -60,13 +60,13 @@ void flush() override {
                      "pending_bytes=%zu recycled_scenes=%zu; first packet total=%zu scene=%zu "
                      "vertices=%zu color_depth=%zu draws=%zu order=%zu textures=%zu "
                      "texture_pixels=%zu geometry=%zu lit_normals=%zu raw_fog=%zu height=%zu emissions=%zu "
-                     "clears=%zu budget=%zu\n",
+                     "clears=%zu native_alpha=%zu budget=%zu\n",
                      staging_first_flush_packets_, staging_first_flush_bytes_,
                      recycled_scene_count_for_test(), local_bytes, terms.scene, terms.vertices,
                      terms.color_depth, terms.draws, terms.order, terms.textures,
                      terms.texture_pixels, terms.geometry, terms.lit_normals, terms.raw_fog,
                      terms.height_metadata + terms.height_packet, terms.emissions, terms.clears,
-                     local_staging_budget_);
+                     terms.native_alpha, local_staging_budget_);
       }
       // A packet whose own bytes exceed the allowance must not end the game: its memory is
       // already allocated by the time it is flushed, so refusing it saves nothing. A mission's
@@ -92,12 +92,12 @@ void flush() override {
                        "known so far); next packet terms: scene=%zu vertices=%zu "
                        "color_depth=%zu draws=%zu order=%zu textures=%zu texture_pixels=%zu "
                        "emissions=%zu geometry=%zu lit_normals=%zu raw_fog=%zu height_metadata=%zu "
-                       "clears=%zu height_packet=%zu (capacity based)\n",
+                       "clears=%zu height_packet=%zu native_alpha=%zu (capacity based)\n",
                        early_packets, early_pending_bytes, local_bytes, local_staging_budget_,
                        terms.scene, terms.vertices, terms.color_depth, terms.draws,
                        terms.order, terms.textures, terms.texture_pixels, terms.emissions,
                        terms.geometry, terms.lit_normals, terms.raw_fog, terms.height_metadata,
-                       terms.clears, terms.height_packet);
+                       terms.clears, terms.height_packet, terms.native_alpha);
         }
       }
       // The staging area is empty now if this packet is oversized (any earlier packet was
@@ -147,14 +147,14 @@ void flush() override {
                        "mission); terms: scene=%zu vertices=%zu color_depth=%zu draws=%zu "
                        "order=%zu textures=%zu texture_pixels=%zu emissions=%zu geometry=%zu "
                        "lit_normals=%zu raw_fog=%zu height_metadata=%zu clears=%zu "
-                       "height_packet=%zu (capacity based)\n",
+                       "height_packet=%zu native_alpha=%zu (capacity based)\n",
                        local_bytes, local_staging_budget_, oversized_terms.scene,
                        oversized_terms.vertices, oversized_terms.color_depth, oversized_terms.draws,
                        oversized_terms.order, oversized_terms.textures,
                        oversized_terms.texture_pixels, oversized_terms.emissions,
                        oversized_terms.geometry, oversized_terms.lit_normals,
                        oversized_terms.raw_fog, oversized_terms.height_metadata,
-                       oversized_terms.clears, oversized_terms.height_packet);
+                       oversized_terms.clears, oversized_terms.height_packet, oversized_terms.native_alpha);
         }
       }
       std::lock_guard<std::mutex> lock(recycle_mutex_);
@@ -209,6 +209,10 @@ private:
     // packets and ordered upload receipts have separate lifetimes.
     for (auto &entry : textures_)
       entry.scene_index = entry.sharp_index = no_binding;
+    if (scene_.draws.empty()) {
+      producer_alpha_outputs_.clear();
+      producer_alpha_packet_bytes_ = producer_alpha_table_bytes_ = 0;
+    }
   }
 
   struct PendingLocalPacket {
@@ -297,7 +301,16 @@ private:
         scene_.textures.swap(recycled.textures);
         scene_.order.swap(recycled.order);
         scene_.clears.swap(recycled.clears);
-        recycled_scenes_.pop_back();
+        ++scene_storage_adoptions_;
+        // The pool entry now holds the storage this scene had, usually megabytes adopted
+        // at the last flush. Keep it for the next scene: dropping it here returned that
+        // memory to Windows at every scene start, about 3% of the main thread's time.
+        const bool entry_holds_storage =
+            recycled.vertices.capacity() != 0 || recycled.screen_2d_records.capacity() != 0 ||
+            recycled.draws.capacity() != 0 || recycled.textures.capacity() != 0 ||
+            recycled.order.capacity() != 0 || recycled.clears.capacity() != 0;
+        if (!entry_holds_storage)
+          recycled_scenes_.pop_back();
         invalidate_scene_bindings();
       }
     }
@@ -308,11 +321,11 @@ private:
   struct PacketByteTerms {
     std::size_t scene{}, vertices{}, screen_2d{}, color_depth{}, draws{}, order{}, textures{},
         texture_pixels{}, emissions{}, geometry{}, lit_normals{}, raw_fog{}, height_metadata{},
-        clears{}, height_packet{};
+        clears{}, height_packet{}, native_alpha{};
     std::size_t total() const {
       return scene + vertices + screen_2d + color_depth + draws + order + textures +
              texture_pixels + emissions + geometry + lit_normals + raw_fog + height_metadata +
-             clears + height_packet;
+             clears + height_packet + native_alpha;
     }
   };
 static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
@@ -337,8 +350,17 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
   // A model drawn thousands of times shares one geometry (and one lit-normal array): charge each
   // distinct allocation once per packet, not once per draw.
   std::unordered_set<const void *> counted_geometry, counted_lit_normals, counted_raw_fog,
-      counted_palettes;
+      counted_palettes, counted_alpha;
   for (const auto &draw : scene.draws) {
+    if (draw.native_alpha && counted_alpha.insert(draw.native_alpha.get()).second) {
+      const auto capacity = draw.native_alpha->input.capacity();
+      if (capacity > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t))
+        throw std::runtime_error("Native alpha packet byte count overflow");
+      const auto bytes = capacity * sizeof(std::uint32_t);
+      if (bytes > std::numeric_limits<std::size_t>::max() - terms.native_alpha)
+        throw std::runtime_error("Native alpha packet byte count overflow");
+      terms.native_alpha += bytes;
+    }
     if (draw.model && draw.model->geometry) {
       const auto &geometry = *draw.model->geometry;
       if (counted_geometry.insert(&geometry).second)
@@ -382,7 +404,7 @@ static std::size_t checked_packet_total(const PacketByteTerms &terms) {
   for (const std::size_t term :
        {terms.scene, terms.vertices, terms.screen_2d, terms.color_depth, terms.draws, terms.order,
         terms.textures, terms.texture_pixels, terms.emissions, terms.geometry, terms.lit_normals,
-        terms.raw_fog, terms.height_metadata, terms.clears, terms.height_packet}) {
+        terms.raw_fog, terms.height_metadata, terms.clears, terms.height_packet, terms.native_alpha}) {
     if (term > std::numeric_limits<std::size_t>::max() - total)
       throw std::runtime_error("Packet byte count overflow");
     total += term;

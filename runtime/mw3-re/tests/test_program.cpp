@@ -16,6 +16,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include "frontend/sdl/sdl_fit.h"
 #include <map>
 #include <cstdio>
@@ -45,6 +46,9 @@
 #include "gamez/zentity/zent_manager.h"
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zclass/cls_di.h"
+#include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_world.h"
+#include "mech3/zai_nav.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/camera.h"
@@ -288,6 +292,12 @@ bool data_is_12() {
 // As a new process: the last test's game forgotten (mech3/new_game.h).
 void reset_process_state() {
   crt::rand_fixed_seed() = 1u;  // the clock seeds the game's rand: a fixed seed makes the runs repeat
+  // A test that starts a network game must end it (mech3::net_end) while its world still stands.
+  // Most tests also call this last, so the one that forgot fails here; one that does not call it
+  // fails the next test that does. Its game is ended so that later tests do not fail too (#1227).
+  const bool network_game_left_running = mech3::program_net_running();
+  EXPECT(!network_game_left_running);
+  if (network_game_left_running) end_leaked_network_game();
   mech3::forget_closed_game();
 }
 
@@ -13423,6 +13433,151 @@ TEST(mission_c1m1_nav_waynet_headless) {
   mech3::options() = mech3::Options{};
 }
 
+template <typename Visit> void visit_models(zcls::Node* n, Visit visit) {
+  if (!n) return;
+  if (n->model) visit(*n->model);
+  for (int32_t i = 0; i < n->child_count(); ++i) visit_models(n->children[i], visit);
+}
+// Every model placed in the world: its children's and its cells'.
+template <typename Visit> void visit_world_models(zcls::Node* world, Visit visit) {
+  visit_models(world, visit);
+  auto* w = static_cast<zcls::World*>(world->data);
+  for (int32_t z = 0; z < w->get<int32_t>(0x8c); ++z)
+    for (int32_t x = 0; x < w->get<int32_t>(0x88); ++x) {
+      zcls::Partition& part = w->rows[z][x];
+      for (int32_t i = 0; i < part.get<int16_t>(0x3a); ++i) visit_models(part.nodes[i], visit);
+    }
+}
+
+// The polygon each model is tested from first, which the last query leaves behind, put back to 0:
+// where a wall has two polygons in one place, it decides which one answers.
+void forget_first_polygon(zmod::Model& model) { std::memset(model.header + 0x58, 0, 4); }
+
+// Whether a polygon names a vertex the model has not got: its place would be whatever the model
+// tested before it left behind, which a kept model does not leave.
+bool has_a_corner_past_its_vertices(const zmod::Model& model) {
+  uint32_t polygons, vertices;
+  std::memcpy(&polygons, model.header + 0x10, 4);
+  std::memcpy(&vertices, model.header + 0x14, 4);
+  for (uint32_t i = 0; i < polygons; ++i) {
+    const zmod::Polygon& p = model.polygons[i];
+    for (uint32_t corner = 0; corner < (p.flags & 0xff); ++corner)
+      if (p.vertex_indices[corner] >= vertices) return true;
+  }
+  return false;
+}
+
+// The pilots' walking map built with the world's boxes and placed models kept (zcls::SteadyWorld,
+// in the same batches as nav::service builds it) is cell for cell the one built without, round the
+// player's start.
+// MW3_NAV_MISSION=<directory index>:<mission number> plays another mission than c1m1.
+TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_nav_steady_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FastClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    const char* mission = std::getenv("MW3_NAV_MISSION");
+    if (mission) std::sscanf(mission, "%d:%d", &l.index, &l.number);
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0, cells = 0, walls = 0, different = 0, models = 0, broken_models = 0;
+    struct Took {
+      double all_ms = 0, longest_batch_ms = 0;
+    } plain_took, steady_took;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      if (++frames != 3) return;
+      namespace nav = mech3::ai::nav;
+      zcls::Node* world = mech3::world_hooks().world;
+      float at[9] = {};
+      mech3::hud_object_place(engine.object_of(engine.field32(engine.pilot(), 0x14)), at);
+      visit_world_models(world, [&](const zmod::Model& model) {
+        ++models;
+        broken_models += has_a_corner_past_its_vertices(model);
+      });
+      const int tile_x = nav::tile_of(nav::cell_of(at[0]));
+      const int tile_z = nav::tile_of(nav::cell_of(at[2]));
+      auto build = [&](nav::Grid& grid, bool keep_world) {
+        constexpr int kPlacesInABatch = 768;  // the queue's share of a frame
+        Took took;
+        visit_world_models(world, forget_first_polygon);
+        grid.reset(&nav::zcls_world());
+        for (int z = -1; z <= 1; ++z)
+          for (int x = -1; x <= 1; ++x)
+            for (bool done = false; !done;) {
+              const auto start = std::chrono::steady_clock::now();
+              {
+                std::optional<zcls::SteadyWorld> kept;
+                if (keep_world) kept.emplace();
+                int steps = kPlacesInABatch;
+                done = grid.build(tile_x + x, tile_z + z, &steps);
+              }
+              const std::chrono::duration<double, std::milli> batch =
+                  std::chrono::steady_clock::now() - start;
+              const double ms = batch.count();
+              took.all_ms += ms;
+              took.longest_batch_ms = std::max(took.longest_batch_ms, ms);
+            }
+        return took;
+      };
+      nav::Grid plain, steady;
+      plain_took = build(plain, false);
+      steady_took = build(steady, true);
+      for (const auto& [key, tile] : plain.all()) {
+        const nav::Tile& other = *steady.all().at(key);
+        for (size_t i = 0; i < tile->cells.size(); ++i) {
+          const nav::Cell &a = tile->cells[i], &b = other.cells[i];
+          ++cells;
+          walls += (a.flags & (nav::kWallE | nav::kWallS)) != 0;
+          different += std::memcmp(&a.y, &b.y, 4) != 0 || std::memcmp(&a.depth, &b.depth, 4) != 0 ||
+                       a.flags != b.flags || a.east != b.east || a.south != b.south;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.limit = 1200;
+    pump.stop = [&] { return frames > 3; };
+    app.run(pump);
+    std::fprintf(stderr,
+                 "  walking map: %d cells, %d walled, %d different; plain %.0f ms, longest batch %.2f; "
+                 "steady %.0f ms, longest %.2f; %d models, %d broken\n",
+                 cells, walls, different, plain_took.all_ms, plain_took.longest_batch_ms,
+                 steady_took.all_ms, steady_took.longest_batch_ms, models, broken_models);
+    EXPECT(cells > 0);
+    EXPECT(models > 0 && broken_models == 0);
+    if (!mission) EXPECT(walls > 0);  // c1m1's start has some, c4m2's none
+    EXPECT(different == 0);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
 // A field base lost in a campaign (0x004590b0; docs/vehicles.md, A mobile
 // field base lost): c1m1 with a campaign game behind the pilot, five spare
 // mechs and gear carried; the player shoots mobilehq_03 down. Two bases
@@ -14213,6 +14368,9 @@ TEST(reference_files_keys_are_the_readers_headless) {
   static const M kMissions[] = {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 1}, {2, 2}, {2, 3},
                                 {2, 4}, {2, 5}, {2, 6}, {3, 1}, {3, 2}, {3, 3}, {4, 4}, {4, 5}, {4, 6}, {5, 1}};
   RefRun run;
+  // The turrets' PITCH is looked up only with TURRET PITCH on, which is off by default (BT-67).
+  const auto options_before = zfix::options();
+  zfix::options().fixed = true, zfix::options().turret_pitch = true;
   // The menus first (their dialogs: dialog.zrd, the dlg*.zrd files): each
   // main menu screen opened, and the game options' three pages, in a fresh
   // app each, 20 frames on the screen.
@@ -14344,6 +14502,7 @@ TEST(reference_files_keys_are_the_readers_headless) {
     mech3::player_controls_instance() = nullptr;
     mech3::options() = mech3::Options{};
   }
+  zfix::options() = options_before;
   EXPECT(launched == static_cast<int>(std::size(kMissions)));
   for (const std::string& soil : zmod::soil_names()) run.names["weapons.zrd"].insert(soil);
   for (const ref::File& f : ref::files()) {
@@ -26479,6 +26638,7 @@ static void net_respawn_run(bool respawn, bool* died, bool* back, float* health,
     pump.limit = 2600;
     pump.stop = [&] { return *back || core_frames > 1500; };  // about 8 ms a frame here: 7.1 s dead is ~900
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26584,6 +26744,7 @@ TEST(net_mobile_base_stations_c1mp1_headless) {
       pump.limit = 2400;
       pump.stop = [&] { return core_frames >= 5; };
       app.run(pump);
+      mech3::net_end();  // as the quit box does (#1227)
       mech3::missions().cleanup(false);
       app.stop_game();
       app.exit_instance();
@@ -26687,6 +26848,7 @@ TEST(net_chat_panel_c1mp1_headless) {
     pump.limit = 2400;
     pump.stop = [&] { return core_frames >= 13 + 120 || down_at; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26841,6 +27003,7 @@ TEST(net_remote_pose_follows_the_states_c1mp1_headless) {
     pump.limit = 3000;
     pump.stop = [&] { return core_frames >= 5 + 241; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -26928,6 +27091,7 @@ TEST(program_hooks_set_in_a_network_game_headless) {
     pump.limit = 2400;
     pump.stop = [&] { return core_frames >= 60; };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();

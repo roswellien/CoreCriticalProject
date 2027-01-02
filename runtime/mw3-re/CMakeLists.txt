@@ -1018,6 +1018,8 @@ add_executable(mw3tests
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
   tests/test_live_view.cpp  # ours (#751)
+  tests/test_shadow_plan.cpp
+  tests/test_texture_rgba.cpp
   tests/test_fixed_clock.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp

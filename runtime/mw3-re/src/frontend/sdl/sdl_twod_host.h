@@ -148,7 +148,7 @@ class SdlTwodHost : public ztwod::Host {
     std::vector<std::vector<std::pair<uint16_t, uint16_t>>> rows;
   };
   struct HudTextSource {
-    uint64_t pixels_hash{}, cached_signature{};
+    uint64_t pixels_hash{}, base_hash{}, cached_signature{};  // of `drawn`, `base`, `cached`
     int cached_scale{};
     std::vector<uint16_t> base;
     // The image's pixels right after the last DrawTextA (for HudTextRecolour).

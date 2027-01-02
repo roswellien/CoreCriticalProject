@@ -4760,6 +4760,7 @@ void check_terrain_tile_indices() {
 }
 
 #include "geometry_checks.inc"
+#include "native_alpha_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
 #include "parallax_checks.inc"
@@ -5107,7 +5108,7 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1104 &&
+  require(sizeof(mw34::sun::Uniform) == 1120 &&
               offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
@@ -5239,7 +5240,7 @@ void check_campaign_lighting_and_policy() {
              a.emission_regions == b.emission_regions &&
              a.geometry_fog0 == b.geometry_fog0 &&
              a.geometry_fog1 == b.geometry_fog1 &&
-             a.tiled_lights == b.tiled_lights &&
+             a.tiled_lights == b.tiled_lights && a.wrap_offset == b.wrap_offset &&
              a.pom_params == b.pom_params && a.pom_uv == b.pom_uv &&
              a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy &&
              a.hemisphere == b.hemisphere;
@@ -8374,7 +8375,10 @@ int main(int argc, char **argv) {
   bool temporal_inputs_check = false;
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
-  bool geometry_check = false, screen_2d_check = false, ultrawide_check = false;
+  bool native_alpha_omission_check = false;
+  bool native_alpha_review_check = false, alpha_accounting_check = false, alpha_versions_check = false;
+  bool native_alpha_arithmetic_check = false, native_alpha_check = false, geometry_check = false, sorted_alpha_check = false, screen_2d_check = false,
+       ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
        menu_ripple_check = false, lens_flare_check = false, native_sky_check = false;
@@ -8402,6 +8406,20 @@ int main(int argc, char **argv) {
       native_wsi = true;
     else if (option == "--prepared")
       prepared_check = true;
+    else if (option == "--native-alpha-arithmetic")
+        native_alpha_arithmetic_check = true;
+    else if (option == "--alpha-review")
+        native_alpha_review_check = true;
+    else if (option == "--alpha-accounting")
+        alpha_accounting_check = true;
+    else if (option == "--alpha-versions")
+        alpha_versions_check = true;
+    else if (option == "--native-alpha")
+        native_alpha_check = true;
+    else if (option == "--native-alpha-omission")
+        native_alpha_omission_check = true;
+    else if (option == "--sorted-alpha")
+        sorted_alpha_check = true;
     else if (option == "--geometry")
       geometry_check = true;
     else if (option == "--screen-2d")
@@ -8571,6 +8589,7 @@ int main(int argc, char **argv) {
       check_hemisphere_mid_scene_flush(window, backend);
       check_flattened_models(window, backend);
       check_scene_bindings(window, backend);
+      check_geometry_cleanup_slices(window, backend);
     } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
       check_parallax(window, backend);
@@ -8579,35 +8598,62 @@ int main(int argc, char **argv) {
       check_ultrawide(window, backend);
     else if (screen_2d_check)
       check_gpu_screen_2d(window, backend);
-    else if (geometry_check) {
-      check_terrain_tile_indices();
-      check_radial_world_visibility();
-      check_radial_model_views(window, backend);
-      check_campaign_fog_color();
-      check_model_sky_eye();
-      check_distance_fog(window, backend);
-      check_owned_rigid_capture(window, backend);
-      check_strict_geometry(window, backend);
-      check_gpu_screen_2d(window, backend);
-      const auto gpu = check_native_geometry(window, backend);
-      const auto reference = check_native_geometry(window, backend, true);
-      require(gpu.size() == reference.size(),
-              "Geometry comparison lost a scenario");
-      for (std::size_t frame = 0; frame < gpu.size(); ++frame) {
-        require(gpu[frame].size() == reference[frame].size(),
-                "Geometry comparison lost pixels");
-        for (std::size_t pixel = 0; pixel < gpu[frame].size(); ++pixel)
-          for (unsigned shift : {0U, 8U, 16U})
-            require(std::abs(int((gpu[frame][pixel] >> shift) & 255) -
-                             int((reference[frame][pixel] >> shift) & 255)) <=
-                        2,
-                    "GPU/reference transform, fog, clipping or normal debug "
-                    "mismatch");
-      }
-      check_gpu_prepared(window, backend);
-      check_gpu_prepared_batch_extensions(window, backend);
-      check_gpu_prepared_cockpit(window, backend);
-      check_gpu_prepared_skin_eviction(window, backend);
+    else if (alpha_accounting_check)
+        check_native_alpha_packet_bytes();
+    else if (alpha_versions_check)
+        check_sorted_model_alpha(window, backend, true);
+    else if (native_alpha_review_check)
+        check_native_alpha_polygons(window, backend, false, 0, false, true);
+    else if (native_alpha_arithmetic_check) {
+        check_native_alpha_contract();
+        check_native_alpha_arithmetic(window, backend);
+    } else if (native_alpha_omission_check) {
+        check_native_alpha_contract();
+        check_native_alpha_polygons(window, backend, true);
+    } else if (native_alpha_check) {
+        check_native_alpha_contract();
+        check_native_alpha_polygons(window, backend, false, 0, true);
+        check_native_alpha_polygons(window, backend);
+        check_native_alpha_polygons(window, backend, false, 1);
+        check_native_alpha_polygons(window, backend, false, 2);
+        check_native_alpha_arithmetic(window, backend);
+    } else if (sorted_alpha_check) {
+        check_native_alpha_contract();
+        check_native_alpha_arithmetic(window, backend);
+        check_sorted_model_alpha(window, backend);
+        check_native_transparent_colours(window, backend);
+    } else if (geometry_check) {
+        check_native_alpha_packet_bytes();
+        check_native_alpha_contract();
+        check_native_alpha_arithmetic(window, backend);
+        check_sorted_model_alpha(window, backend);
+        check_native_transparent_colours(window, backend);
+        check_terrain_tile_indices();
+        check_radial_world_visibility();
+        check_radial_model_views(window, backend);
+        check_campaign_fog_color();
+        check_model_sky_eye();
+        check_distance_fog(window, backend);
+        check_owned_rigid_capture(window, backend);
+        check_strict_geometry(window, backend);
+        check_gpu_screen_2d(window, backend);
+        const auto gpu = check_native_geometry(window, backend);
+        const auto reference = check_native_geometry(window, backend, true);
+        require(gpu.size() == reference.size(), "Geometry comparison lost a scenario");
+        for (std::size_t frame = 0; frame < gpu.size(); ++frame) {
+            require(gpu[frame].size() == reference[frame].size(),
+                    "Geometry comparison lost pixels");
+            for (std::size_t pixel = 0; pixel < gpu[frame].size(); ++pixel)
+                for (unsigned shift : {0U, 8U, 16U})
+                    require(std::abs(int((gpu[frame][pixel] >> shift) & 255) -
+                                     int((reference[frame][pixel] >> shift) & 255)) <= 2,
+                            "GPU/reference transform, fog, clipping or normal debug "
+                            "mismatch");
+        }
+        check_gpu_prepared(window, backend);
+        check_gpu_prepared_batch_extensions(window, backend);
+        check_gpu_prepared_cockpit(window, backend);
+        check_gpu_prepared_skin_eviction(window, backend);
     } else if (prepared_check) {
       if (material_check && threaded_checks) {
         check_sealed_environment(window, backend);
@@ -8623,7 +8669,7 @@ int main(int argc, char **argv) {
       check_frame_renderer_menu_handoff(backend);
       check_prepared(window, backend, quality, material_check);
     } else if (quality_check)
-      check_quality(window, backend, quality);
+        check_quality(window, backend, quality);
     else {
       check_hemisphere_mid_scene_flush(window, backend);
       check_flattened_models(window, backend);

@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <vector>
 
+#include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zrender/zrndr_span.h"
 
 // What the scene walk asks the model renderer before drawing a node: the
@@ -47,6 +49,24 @@ int32_t set_view_polygon(const float (*points)[3], int32_t count);  // 0x0054fe8
 int32_t inside_view_polygon(const float point[3], float tolerance); // 0x0054ff40
 
 // --- Projected-shadow casters (docs/render-shadows.md) ---
+struct Model;
+
+// Ours (#1150): a shadow's image that is not painted yet, with all it will be painted from.
+// Nearly all ground is drawn by the graphics card, which never looks at these images, so most
+// are never needed. The models belong to the caster's node: a plan is good for the frame it is
+// made in and for as long as the game stands still after it (photo mode).
+struct ShadowPlan {
+  struct Part {
+    const Model* model = nullptr;
+    zmth::Mat34 to_world = {};
+    bool is_identity = false;      // to_world's flag on the matrix stack
+    uint32_t model_flags = 0;      // the model's header fields that a level of detail changes
+    float morph_factor = 0;
+  };
+  bool waiting = false;            // the image is still to be painted and uploaded
+  std::vector<Part> parts;         // in the order they are painted
+};
+
 // A caster record, 0x8c bytes (made by 0x00542c20 for each mech near the
 // player, filled by 0x00542e70): the node casting, the box its shadow covers
 // on the ground and the texture drawn over the receivers inside it.
@@ -68,6 +88,7 @@ struct ShadowCaster {
   uint8_t unknown_64[0x20] = {};   // +0x64
   ShadowCaster* prev = nullptr;    // +0x84
   ShadowCaster* next = nullptr;    // +0x88
+  ShadowPlan plan;                 // ours, after the original's fields
 };
 ShadowCaster*& caster_list();      // 0x0064fbe0  the head, newest first
 
@@ -91,6 +112,7 @@ struct ShadowState {
   uint32_t black = 0;              // 0x0064fbd8  pack(0, 0, 0): a new caster's colour
   uint32_t white = 0;              // 0x0064fbdc  pack(255, 255, 255), never read
   ShadowCaster* current = nullptr; // 0x0073ff84  the caster whose image is being drawn
+  bool planning = false;           // ours: shadow_model adds to current's plan, and draws nothing
   // Not in the original: the x87 precision the image's polygon filler
   // (0x0055d010) runs at. In play on Windows 11 + DDrawCompat the shadows
   // show (2026-10-20), so the FPU is at 53 bits there: k53, the
@@ -114,6 +136,11 @@ void shadow_enable(ShadowCaster* c, int32_t on);           // 0x00542e60
 // node's silhouette slid down the light onto the ground, blurred into the
 // image. 1 (nothing drawn) unless the light points down; 0 when drawn.
 int32_t shadow_draw(ShadowCaster* c, const float light[3], float ground);  // 0x00542e70
+// Ours (#1150): shadow_draw and shadow_upload in two halves, with the same image in the end.
+// shadow_plan does all but the painting. shadow_use_image paints and uploads what is waiting; to
+// be called before the caster's texture is used, also in the middle of a model's drawing.
+int32_t shadow_plan(ShadowCaster* c, const float light[3], float ground);
+void shadow_use_image(ShadowCaster* c);
 void shadow_node(zcls::Node* node);   // 0x005432d0  by class (inlined in 0x00542e70)
 void shadow_model(zcls::Node* node);  // 0x00543330  the node's model into the current image
 

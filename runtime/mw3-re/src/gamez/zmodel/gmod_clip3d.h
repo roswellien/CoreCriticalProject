@@ -46,6 +46,9 @@ Clip3dBuffers& clip3d_buffers();
 // ECX = the clip struct, EDX = &count. Each returns false to drop the polygon
 // and rewrites the buffers and count when the near plane cuts it. They differ
 // only in what they carry along: the draw paths of 0x0053f2e0 they serve.
+// Position-only scratch overload for native transparent sort-key measurement.
+bool clip3d_depth(const ClipPlanes &clip, int32_t &count, Clip3dBuffers &buffers,
+                  bool bounded = false);
 bool clip3d_flat(const ClipPlanes& clip, int32_t& count);         // 0x005275e0 untextured
 bool clip3d_lit(const ClipPlanes& clip, int32_t& count);          // 0x00527a30 untextured, lit/fogged
 bool clip3d_textured(const ClipPlanes& clip, int32_t& count);     // 0x00527fd0 textured

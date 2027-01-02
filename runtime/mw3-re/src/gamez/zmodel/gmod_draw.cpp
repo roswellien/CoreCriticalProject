@@ -1,3 +1,4 @@
+#include "frontend/core_critical/renderer/geometry/native_alpha_profile.hpp"
 #include "gamez/zmodel/gmod_draw.h"
 #include "platform/render3d.h"
 #include "gamez/zmodel/gmod_geometry.h"
@@ -5,6 +6,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <string>
+
 #include <cstring>
 #include <optional>
 #include <stdexcept>
@@ -39,6 +44,29 @@ DrawBuffers g_buf;
 DrawState g_state;
 DrawTable g_table;
 DrawHooks g_hooks;
+bool g_measuring_alpha_keys = false;
+// Opt-in visibility control for a live pixel pair: removing one named alpha
+// texture must change actual pixels before that view can prove it is visible.
+// Empty by default; never selected by a launcher/gameplay setting.
+bool debug_hidden_alpha_polygon(const Polygon &polygon) {
+    static const std::string hidden = [] {
+        const char *value = std::getenv("MW34_DEBUG_ALPHA_HIDE");
+        return value ? std::string(value) : std::string{};
+    }();
+    if (hidden.empty() || hidden.size() >= 20 || !polygon.material ||
+        !(polygon.material->flags & 1) || !polygon.material->texture ||
+        !polygon.material->texture->surface)
+        return false;
+    const auto *texture = static_cast<const zvid::D3DTexture *>(polygon.material->texture->surface);
+    return texture->type == 4 &&
+           std::strncmp(polygon.material->texture->name, hidden.c_str(), 20) == 0;
+}
+
+int32_t depth_key(float depth) {
+    int32_t bits;
+    std::memcpy(&bits, &depth, sizeof bits);
+    return bits;
+}
 
 constexpr double kVisible = 0.003921569;  // 0x005ce1f8, 1/255
 
@@ -129,20 +157,21 @@ void priority_bias(int32_t priority, int32_t count) {
 
 // n = (b0 - b1) x (b2 - b1) of the first three camera-space vertices, and
 // n . b0 (the camera is at the origin).
-float backface(float n[3]) {
-  const float(*v)[3] = clip3d_buffers().cam;
-  const float e2x = v[2][0] - v[1][0], e2y = v[2][1] - v[1][1], e2z = v[2][2] - v[1][2];
-  const float e0x = v[0][0] - v[1][0], e0y = v[0][1] - v[1][1], e0z = v[0][2] - v[1][2];
-  float a = e0y * e2z, b = e0z * e2y;
-  n[0] = a - b;
-  a = e0z * e2x, b = e0x * e2z;
-  n[1] = a - b;
-  a = e0x * e2y, b = e0y * e2x;
-  n[2] = a - b;
-  const float px = n[0] * v[0][0], py = n[1] * v[0][1], pz = n[2] * v[0][2];
-  const float s = px + py;
-  return s + pz;
+float backface_of(const float (*v)[3], float n[3]) {
+    const float e2x = v[2][0] - v[1][0], e2y = v[2][1] - v[1][1], e2z = v[2][2] - v[1][2];
+    const float e0x = v[0][0] - v[1][0], e0y = v[0][1] - v[1][1], e0z = v[0][2] - v[1][2];
+    float a = e0y * e2z, b = e0z * e2y;
+    n[0] = a - b;
+    a = e0z * e2x, b = e0x * e2z;
+    n[1] = a - b;
+    a = e0x * e2y, b = e0y * e2x;
+    n[2] = a - b;
+    const float px = n[0] * v[0][0], py = n[1] * v[0][1], pz = n[2] * v[0][2];
+    const float s = px + py;
+    return s + pz;
 }
+
+float backface(float n[3]) { return backface_of(clip3d_buffers().cam, n); }
 
 int32_t alpha_of(const Material& m) {
   const float a = static_cast<float>(m.alpha) * g_state.opacity;
@@ -326,7 +355,7 @@ void collect_shadows(int32_t count, const float n[3]) {
   }
   float ground[kClipVerts][2];
   for (int32_t c = casters.count - 1; c >= 0; --c) {
-    const ShadowCaster& s = *casters.list[c];
+    ShadowCaster& s = *casters.list[c];
     if (lowest > s.box_max[1]) continue;  // the whole polygon above the caster's top
     const float f0 = n[0] * s.slope_cam[0], f1 = n[1] * s.slope_cam[1], f2 = n[2] * s.slope_cam[2];
     const float f01 = f0 + f1;
@@ -374,6 +403,7 @@ void collect_shadows(int32_t count, const float n[3]) {
       const float v = ground[i][1] - z0;
       uv[i].v = v * s.scale[1];
     }
+    shadow_use_image(&s);
     out.texture[out.count] = s.texture;
     if (++out.count >= kShadowSets) return;
   }
@@ -607,24 +637,29 @@ class NearCutScope {
 // previous polygon's normal on to the lighting.
 void draw_polygon(Model& m, Polygon& p, uint32_t needs, bool receiver, int32_t projected, bool cache,
                   float n[3]) {
-  DrawState& s = g_state;
-  DrawBuffers& b = g_buf;
-  Clip2D& d = clip2d();
-  const int32_t count = static_cast<int32_t>(p.flags & 0xff);
-  // FIX (bug): the original's copies are do-whiles (0 vertices would run 2^32
-  // times) into 64-vertex buffers with no bound; shipped polygons stay inside.
-  if (count == 0 || count > kPolyVerts) return;
-  float(*cam)[3] = clip3d_buffers().cam;
-  for (int32_t j = 0; j < count; ++j) copy3(cam[j], b.cam[p.vertex_indices[count - 1 - j]]);
-  const NearCutScope near_cut(s.clip, cam, count);
-  const bool strip = (p.flags >> 10) & 1;
-  if (!strip) {
-    const float dist = backface(n);
-    if (!(-s.backface > dist)) {
-      if (!(p.flags & 0x100) || !(dist > s.backface)) return;
-      n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
+    if (debug_hidden_alpha_polygon(p))
+        return;
+    DrawState &s = g_state;
+    DrawBuffers &b = g_buf;
+    Clip2D &d = clip2d();
+    const int32_t count = static_cast<int32_t>(p.flags & 0xff);
+    // FIX (bug): the original's copies are do-whiles (0 vertices would run 2^32
+    // times) into 64-vertex buffers with no bound; shipped polygons stay inside.
+    if (count == 0 || count > kPolyVerts)
+        return;
+    float(*cam)[3] = clip3d_buffers().cam;
+    for (int32_t j = 0; j < count; ++j)
+        copy3(cam[j], b.cam[p.vertex_indices[count - 1 - j]]);
+    const NearCutScope near_cut(s.clip, cam, count);
+    const bool strip = (p.flags >> 10) & 1;
+    if (!strip) {
+        const float dist = backface(n);
+        if (!(-s.backface > dist)) {
+            if (!(p.flags & 0x100) || !(dist > s.backface))
+                return;
+            n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
+        }
     }
-  }
   zvid::device_state().primitive = 6 - (strip ? 1 : 0);
   if (s.vertex_shading && field<uint32_t>(m, 0x18) && (p.flags & 0x200)) {
     for (int32_t j = 0; j < count; ++j) copy3(b.poly_normal[j], b.normals[p.normal_indices[count - 1 - j]]);
@@ -657,14 +692,14 @@ void draw_polygon(Model& m, Polygon& p, uint32_t needs, bool receiver, int32_t p
     }
   } material_scope;
   if (auto *renderer = zvid::render3d();
-      renderer && renderer->wants_material_context()) {
-    platform::MaterialDrawContext context;
-    context.model = &m;
-    context.material = &mat;
-    context.texture_entry = mat.texture;
-    context.polygon = static_cast<uint32_t>(&p - m.polygons);
-    material_scope.renderer = renderer;
-    renderer->begin_material_draw(context);
+      renderer && !g_measuring_alpha_keys && renderer->wants_material_context()) {
+      platform::MaterialDrawContext context;
+      context.model = &m;
+      context.material = &mat;
+      context.texture_entry = mat.texture;
+      context.polygon = static_cast<uint32_t>(&p - m.polygons);
+      material_scope.renderer = renderer;
+      renderer->begin_material_draw(context);
   }
   int32_t spot = projected && !texture_alpha(mat) ? 1 : 0;
   if (strip && spot) spot = g_hooks.projected_strip ? g_hooks.projected_strip(g_hooks.ctx, count) : 0;
@@ -934,6 +969,7 @@ void draw_points(Model& m) {
 
 DrawBuffers& draw_buffers() { return g_buf; }
 DrawState& draw_state() { return g_state; }
+bool alpha_polygon_hidden(const Polygon &polygon) { return debug_hidden_alpha_polygon(polygon); }
 
 // Mech3.exe 1.2 @ 0x0053cef0, 0x0053cf00, 0x00526df0, 0x00526a00
 void set_bfe_tolerance(float v) { g_state.backface = v; }
@@ -1050,17 +1086,17 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
     zmth::load_model_view();
   }
   s.default_model = type == 0 ? 1 : 0;
-  // The owned geometry handoff precedes every rendering-related vertex loop.
-  // This initial family has no model lights, morphs or material cycles.
+  // The owned handoff precedes native colour work and TL emission. Qualified
+  // alpha models run the original position/fog prelude inside submit_geometry.
   // Ours (#1003): carved terrain walls go to the GPU path first; the CPU then
   // draws the model's other polygons below, so the whole-model handoff is
   // skipped for it.
   const std::vector<uint8_t>* carved = draw_detail_walls_on_gpu(*node);
   platform::CpuDrawDiagnostic cpu_diag{};
-  if (!carved && submit_geometry(*node, &cpu_diag)) {
-    s.clip.mask = mask;
-    zvid::device_state().primitive = 6;
-    return 0;
+  if (!carved && submit_geometry(*node, &cpu_diag, mask)) {
+      s.clip.mask = mask;
+      zvid::device_state().primitive = 6;
+      return 0;
   }
   if (carved) {
     if (auto* renderer = zvid::render3d(); renderer &&
@@ -1204,6 +1240,272 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   }
   zvid::device_state().primitive = 6;
   return 0;
+}
+
+// Nonzero retained point slots need the uncut count/reset contract. With all
+// 64 slots at positive zero, near copies and uniform tail fill preserve zero.
+// Position-only measurement must also prove finite nonnegative screen weights
+// before publication. The 3D wrapper copies all 64 input records first, so no
+// stale private tail can reintroduce point.
+bool alpha_model_wait_free(const Model &m, uint32_t mask) {
+    bool zero_points = true;
+    for (const auto &work : clip2d().work) {
+        uint32_t bits;
+        std::memcpy(&bits, &work.light[1], 4);
+        if (bits)
+            zero_points = false;
+    }
+    const auto &projection = zmth::projection();
+    const auto rect = screen(g_state.clip);
+    auto &matrix = zmth::matrix_stack();
+    for (uint32_t i = 0; i < m.count(0x14); ++i) {
+        float v[3];
+        if (matrix.is_identity())
+            copy3(v, m.vertices + 3 * i);
+        else
+            transform_point(m.vertices + 3 * i, matrix.matrix().m, v);
+        for (float value : v)
+            if (!std::isfinite(value) || std::abs(value) > 1e6f)
+                return false;
+        if (!(v[2] >= g_state.clip.near_z)) {
+            if (!zero_points)
+                return false;
+            continue;
+        }
+        if (mask & 15) {
+            const float w = projection.near_z / v[2];
+            const float x = (projection.fx_near * v[0]) * w + projection.cx;
+            const float y = (v[1] * projection.fy_near) * w + projection.cy;
+            // The clipper tests every edge whenever any screen bit invokes it.
+            const bool inside = x >= rect.left && x < rect.right && y >= rect.top &&
+                                y < rect.bottom;
+            if (!inside && !zero_points)
+                return false;
+        }
+    }
+    return true;
+}
+uint32_t prepare_alpha_model(const Model &m) {
+    cc::geometry::alpha::profile::Scope timer(cc::geometry::alpha::profile::prelude);
+    uint32_t needs = model_needs(m.count(8), reinterpret_cast<const float *>(m.header + 0x48),
+                                 field<float>(m, 0x54));
+    transform_vertices(m, m.count(0x14));
+    if ((needs & 1) && !fog_vertices(int32_t(m.count(0x14))))
+        needs &= ~1u;
+    if (g_state.vertex_shading && m.count(0x18)) {
+        zmth::rotate_points_to(reinterpret_cast<const zmth::Vec3 *>(m.normals),
+                               reinterpret_cast<zmth::Vec3 *>(g_buf.normals), m.count(0x18));
+        for (uint32_t i = 0; i < m.count(0x18); ++i)
+            normalize(g_buf.normals[i]);
+    }
+    return needs;
+}
+void finish_alpha_model(const Model &m, uint32_t needs, bool fresh_bake) {
+    if (fresh_bake)
+        for (uint32_t i = 0; i < m.count(0x10); ++i)
+            if (!(m.polygons[i].flags & 256))
+                lighting().vertex_normals = !(m.count(8) & 32) && (m.polygons[i].flags & 512);
+    for (uint32_t i = 0; i < m.count(0x10); ++i) {
+        const auto &p = m.polygons[i];
+        if (alpha_polygon_hidden(p))
+            continue;
+        float cam[kPolyVerts][3], normal[3];
+        const unsigned count = p.flags & 255;
+        for (unsigned j = 0; j < count; ++j)
+            copy3(cam[j], g_buf.cam[p.vertex_indices[count - 1 - j]]);
+        const float distance = backface_of(cam, normal);
+        if (!(-g_state.backface > distance) && !((p.flags & 256) && distance > g_state.backface))
+            continue;
+        g_buf.poly_normals = g_state.vertex_shading && m.count(0x18) && (p.flags & 512) ? 1 : 0;
+        if (needs & 2) {
+            lighting().vertex_normals = g_buf.poly_normals;
+            // shade_polygon clears point slots before any directional work. Uncut
+            // clippers do not change those slots; fog-only draws preserve them.
+            for (unsigned j = 0; j < count; ++j)
+                clip2d().work[j].light[1] = 0;
+        }
+        clip2d().shadow.count = 0;
+        bool enters_3d = (g_state.clip.mask & 48) != 0;
+        if (zfix::options().fixed && !(g_state.clip.mask & 16))
+            for (unsigned j = 0; j < count; ++j)
+                if (!(cam[j][2] >= g_state.clip.near_z))
+                    enters_3d = true;
+        if (enters_3d)
+            clip3d_buffers().shadow_count = 0;
+    }
+}
+
+// Native position-only key production. Scratch TL slots carry sx/sy/sz only;
+// neither attributes nor a TL vertex stream are submitted to any renderer.
+std::vector<cc::geometry::TransparentPiece>
+measure_transparent_geometry(Model &model, const cc::geometry::Resource &resource, uint32_t mask,
+                             bool cross_check, bool alpha_perspective) {
+    cc::geometry::alpha::profile::Scope timer(cc::geometry::alpha::profile::measure, alpha_perspective);
+    auto &stack = zmth::matrix_stack();
+    const auto &projection = zmth::projection();
+    std::vector<cc::geometry::TransparentPiece> pieces;
+    for (const auto &range : resource.ranges) {
+        auto &polygon = model.polygons[range.polygon];
+        if (debug_hidden_alpha_polygon(polygon))
+            continue;
+        if (!(polygon.material->flags & 1))
+            continue;
+        const auto *texture =
+            static_cast<const zvid::D3DTexture *>(polygon.material->texture->surface);
+        if (texture->type != 4)
+            continue;
+        const int total = polygon.flags & 255;
+        Clip3dBuffers camera;
+        for (int j = 0; j < total; ++j) {
+            const auto index = polygon.vertex_indices[total - 1 - j];
+            const auto *source = model.vertices + 3 * index;
+            if (stack.is_identity())
+                copy3(camera.cam[j], source);
+            else
+                transform_point(source, stack.matrix().m, camera.cam[j]);
+        }
+        ClipPlanes clip = g_state.clip;
+        clip.mask = mask;
+        if (zfix::options().fixed && !(clip.mask & 0x10))
+            for (int j = 0; j < total; ++j)
+                if (!(camera.cam[j][2] >= clip.near_z)) {
+                    clip.mask |= 0x1f;
+                    break;
+                }
+        const bool strip = (polygon.flags & 0x400) != 0;
+        const bool split = strip && !(clip.mask == 0 && !texture_alpha(*polygon.material));
+        const auto first_piece = pieces.size();
+        const auto saved_camera = camera;
+        const auto measure = [&](int count, uint32_t first, uint32_t indices, bool two_sided) {
+            float normal[3];
+            const float distance = backface_of(camera.cam, normal);
+            if (!(-g_state.backface > distance) && !(two_sided && distance > g_state.backface))
+                return;
+            const ScreenClip rect = screen(clip);
+            // Prove all corners strictly inside with generous roundoff headroom.
+            // Only the fixed first corner then needs a native float depth division.
+            bool inside = true;
+            for (int j = 0; j < count; ++j) {
+                const auto *v = camera.cam[j];
+                if (!(v[2] >= clip.near_z && v[2] < clip.far_z && v[2] > 0)) {
+                    inside = false;
+                    break;
+                }
+                // Bound every operand away from overflow/subnormal arithmetic.
+                // Outside this fast domain the native clip path below is exact.
+                const auto bounded = [](float value) {
+                    const double magnitude = std::abs(double(value));
+                    return magnitude == 0 || (magnitude >= 1e-6 && magnitude <= 1e6);
+                };
+                if (!bounded(projection.near_z) || !bounded(projection.fx_near) ||
+                    !bounded(projection.fy_near) || !bounded(projection.cx) ||
+                    !bounded(projection.cy) || !bounded(v[0]) || !bounded(v[1]) || !bounded(v[2])) {
+                    inside = false;
+                    break;
+                }
+                const double w = double(projection.near_z) / v[2];
+                const double px = double(projection.fx_near) * v[0] * w;
+                const double py = double(v[1]) * projection.fy_near * w;
+                const double x = px + projection.cx, y = py + projection.cy;
+                // 64 eps exceeds the error of divide/multiply/multiply/add in
+                // every native rounding mode, including cancellation at centre.
+                const double margin =
+                    64.0 * std::numeric_limits<float>::epsilon() *
+                    (1.0 + std::abs(px) + std::abs(py) + std::abs(double(projection.cx)) +
+                     std::abs(double(projection.cy)));
+                if (!(x > rect.left + margin && x < rect.right - margin && y > rect.top + margin &&
+                      y < rect.bottom - margin)) {
+                    inside = false;
+                    break;
+                }
+            }
+            if (inside) {
+                const float depth = projection.near_z / camera.cam[0][2];
+                pieces.push_back(
+                    {range.polygon, first, indices, uint32_t(count), depth_key(depth)});
+                return;
+            }
+            bool native_colour_clip = false;
+            if (clip.mask & 0x10)
+                for (int j = 0; j < count; ++j)
+                    native_colour_clip |= !(camera.cam[j][2] >= clip.near_z);
+            if ((clip.mask & 0x30) && !clip3d_depth(clip, count, camera, true))
+                return;
+            Clip2D projected;
+            for (int j = 0; j < count; ++j) {
+                auto &out = projected.tl[j];
+                const float w = projection.near_z / camera.cam[j][2];
+                out.sz = w;
+                const float ax = projection.fx_near * camera.cam[j][0];
+                const float bx = ax * w;
+                out.sx = bx + projection.cx;
+                const float ay = camera.cam[j][1] * projection.fy_near;
+                const float by = ay * w;
+                out.sy = by + projection.cy;
+                if (clip.mask & 0xf)
+                    native_colour_clip |= !(out.sx >= rect.left && out.sx < rect.right &&
+                                            out.sy >= rect.top && out.sy < rect.bottom);
+            }
+            if ((clip.mask & 0xf) && !clip2d_depth(rect, &count, projected, alpha_perspective))
+                return;
+            pieces.push_back({range.polygon, first, indices, uint32_t(count),
+                              depth_key(projected.tl[0].sz), native_colour_clip});
+        };
+        if (split) {
+            for (int k = total - 1, parity = 1; k >= 2; --k, ++parity) {
+                const int a = k - (parity & 1) - 1, b = (parity & 1) + k - 2;
+                copy3(camera.cam[0], saved_camera.cam[k]);
+                copy3(camera.cam[1], saved_camera.cam[a]);
+                copy3(camera.cam[2], saved_camera.cam[b]);
+                measure(3, range.first + uint32_t(k - 2) * 3, 3, false);
+            }
+        } else {
+            measure(total, range.first, range.count, (polygon.flags & 0x100) != 0);
+        }
+        // Opt-in development cross-check against the unchanged full native textured
+        // producer, including its real strip splitting and attribute-carrying clips.
+        if (cross_check) {
+            if (model.count(0x14) > uint32_t(kModelVerts))
+                throw std::runtime_error(
+                    "Transparent key cross-check exceeds native model capacity");
+            struct Restore {
+                DrawBuffers buffers = g_buf;
+                Clip3dBuffers camera = clip3d_buffers();
+                Clip2D projected = clip2d();
+                DrawTable table = g_table;
+                DrawState state = g_state;
+                int32_t primitive = zvid::device_state().primitive;
+                ~Restore() {
+                    g_buf = buffers;
+                    clip3d_buffers() = camera;
+                    clip2d() = projected;
+                    g_table = table;
+                    g_state = state;
+                    zvid::device_state().primitive = primitive;
+                    g_measuring_alpha_keys = false;
+                }
+            } restore;
+            std::vector<std::pair<int32_t, uint32_t>> native;
+            g_table = {};
+            g_table.ctx = &native;
+            g_table.textured = [](void *ctx, int32_t count, void *, float, int32_t) {
+                static_cast<decltype(native) *>(ctx)->emplace_back(depth_key(clip2d().tl[0].sz),
+                                                                   uint32_t(count));
+            };
+            g_state.clip.mask = mask;
+            g_measuring_alpha_keys = true;
+            transform_vertices(model, model.count(0x14));
+            float normal[3]{};
+            draw_polygon(model, polygon, 0, false, 0, false, normal);
+            if (native.size() != pieces.size() - first_piece)
+                throw std::runtime_error("Transparent sort-key native piece count mismatch");
+            for (size_t j = 0; j < native.size(); ++j)
+                if (native[j] !=
+                    std::pair{pieces[first_piece + j].key, pieces[first_piece + j].vertices})
+                    throw std::runtime_error("Transparent sort-key native key mismatch");
+        }
+    }
+    return pieces;
 }
 
 }  // namespace zmod

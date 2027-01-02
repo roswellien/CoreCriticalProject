@@ -18,7 +18,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
   `build_catalog.py` still requires both packages.
 - In step 7, upload only the new runtime objects; confirm the reused launcher
   objects already exist with the same size and SHA-256. Add only the new
-  runtime paths to `PUBLIC_OBJECTS` and retain all existing entries.
+  runtime paths to the Worker's route list and retain all existing entries.
 - Verify the protected Setup listing (step 10) only if it changed.
 
 1. **Start from reviewed source.** Merge the release PR from `develop` to
@@ -238,15 +238,25 @@ For an MW3-RE runtime-only update with no new launcher or installer:
 
    Compare readback byte count and SHA-256 to the local receipt.
 
-   Then extend the existing Worker's `PUBLIC_OBJECTS` allowlist with the new
-   update metadata/package paths and exact byte counts from `publication.json`,
-   retaining every existing entry. In the Cloudflare dashboard, open Workers &
-   Pages → `core-critical-updates` → Settings → Variables and Secrets. Copy the
-   current `PUBLIC_OBJECTS` JSON object, add one entry for each new object
+   Then extend the existing Worker's allowlist with the new update
+   metadata/package paths and exact byte counts from `publication.json`,
+   retaining every existing entry. The allowlist is spread over the text
+   bindings `PUBLIC_OBJECTS`, `PUBLIC_OBJECTS_EXTRA`, `PUBLIC_OBJECTS_EXTRA_2`
+   and so on, because Cloudflare limits each one to 5,120 bytes. In the
+   Cloudflare dashboard, open Workers & Pages → `core-critical-updates` →
+   Settings → Variables and Secrets. Copy the JSON object from the
+   highest-numbered of those bindings and add one entry for each new object
    listed in `publication.json` using `public_path` as the property name and
-   `key` and `bytes` as the value, then save and deploy. Keep the `UPDATES` R2
-   binding connected to `core-critical-playtests`; never replace the allowlist
-   with only the new release. The Worker source is tracked at
+   `key` and `bytes` as the value. If the result is over 5,120 bytes, leave
+   that binding unchanged and put the new entries in a new binding with the
+   next number instead (see
+   [Route list bindings](../tools/update-service/README.md#route-list-bindings)).
+   Before creating the first numbered binding, deploy the tracked Worker source
+   and confirm that an existing update route still downloads; an older Worker
+   ignores numbered bindings and would answer 404 for their routes. Then save
+   and deploy. Keep the `UPDATES` R2 binding connected to `core-critical-playtests`;
+   never replace the allowlist with only the new release or edit an earlier
+   binding. The Worker source is tracked at
    `tools/update-service/worker.mjs`. The Worker returns 404 for unlisted
    paths, so only now download each new update object through the Worker and
    verify full SHA-256, byte count and a resumed Range request.
