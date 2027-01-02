@@ -144,3 +144,33 @@ References:
 - [Pages monorepos](https://developers.cloudflare.com/pages/configuration/monorepos/)
 - [Pages Functions](https://developers.cloudflare.com/pages/functions/get-started/)
 - [Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/)
+
+## Public server list
+
+`GET /api/servers` lists the dedicated servers that run now, for the launcher. Server managers
+(`tools/server-manager`) report to `POST /api/servers` every minute, and only for servers whose
+operator switched that on. `POST /api/servers/ID/address` tells the address of one server that a
+player selected.
+
+- The list never holds an address, a port or a place. Somebody who selects a server does get its
+  address, because the game needs it to connect.
+- The address comes from the connection. Names are plain text from strangers: show them as text.
+- `ping_estimate_ms` is worked out from the delays and places that Cloudflare knows of both ends.
+  It is `null` when one of them is unknown.
+- Nothing is stored about visitors. Counting how many addresses one asks for happens in
+  Cloudflare's cache and is forgotten after 10 minutes.
+
+It has a database of its own, bound as `SERVER_LIST_DB`. Until that exists, the list answers with
+HTTP 503 and the rest of the site works as before. To set it up, in `website/`:
+
+```powershell
+npx --yes wrangler@4.151.0 d1 create corecritical-server-list
+npx --yes wrangler@4.151.0 d1 execute corecritical-server-list --remote --file migrations/server-list/0001_server_hosts.sql
+```
+
+Then add the binding with the new database's id to `wrangler.jsonc`.
+
+The free plan allows 100,000 written rows a day for the whole account. So there is room for 40
+machines; the limits are in `functions/_lib/server-list/hosts.js`. To keep a machine out, put its
+address into the variable `SERVER_LIST_BLOCKED_ADDRESSES` (several with commas); it is gone from
+the list within 150 seconds.
