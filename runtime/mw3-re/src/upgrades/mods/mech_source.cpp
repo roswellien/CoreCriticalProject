@@ -1519,6 +1519,15 @@ namespace {
 void safe_tree(const fs::path &root) {
     mech_donor_export_detail::validate_local_path(root, "inventory path");
 }
+bool same_archive_bytes(std::ifstream &archive, const zutl_zar::Entry &first,
+                        const zutl_zar::Entry &second) {
+    if (first.length != second.length) return false;
+    std::string first_bytes(first.length, '\0'), second_bytes(second.length, '\0');
+    archive.seekg(first.start).read(first_bytes.data(), first.length);
+    archive.seekg(second.start).read(second_bytes.data(), second.length);
+    require(bool(archive), "stock archive member cannot be read");
+    return first_bytes == second_bytes;
+}
 void stock_archive_bounds(const fs::path &path) {
     std::ifstream footer(path, std::ios::binary | std::ios::ate);
     require(footer && footer.tellg() >= 8, "stock archive has no footer");
@@ -1533,16 +1542,21 @@ void stock_archive_bounds(const fs::path &path) {
     } archive;
     require(zutl_zar::open_resolved(archive.value, content_io::utf8(path)), "stock archive is corrupt");
     const auto end = zutl_zar::data_end(archive.value);
-    std::set<std::string> names;
+    std::map<std::string, int> members;
     for (int i = 0; i < archive.value.count; ++i) {
+        check_collection_time();
         const auto &entry = archive.value.entries[i];
         const auto nul = std::find(std::begin(entry.name), std::end(entry.name), '\0');
         require(nul != std::end(entry.name) && nul != std::begin(entry.name), "invalid stock member name");
         const auto name = std::string(std::begin(entry.name), nul);
-        require(pack_relative_path_valid(zutl::host(name.c_str())) &&
-                    names.insert(content_io::lower(name)).second, "unsafe or ambiguous stock member name");
+        require(pack_relative_path_valid(zutl::host(name.c_str())), "unsafe stock member name");
         require(entry.start <= end && entry.length <= end - entry.start && entry.length <= 64u * 1024 * 1024,
                 "stock archive member byte bounds");
+        // MW3's own sound banks list 37 sounds two or three times. That is harmless while every
+        // copy is the same, because then it doesn't matter which one the game plays.
+        const auto [earlier, is_new] = members.try_emplace(content_io::lower(name), i);
+        require(is_new || same_archive_bytes(footer, archive.value.entries[earlier->second], entry),
+                "ambiguous stock member name: " + name);
     }
 }
 std::map<std::string, Json> inventory_files(const fs::path &source) {
