@@ -16,8 +16,13 @@
             <TextBlock x:Name="CancellationNote" TextWrapping="Wrap" Margin="0,4,0,0" />
         </StackPanel>
         <StatusBar x:Name="StatusStrip" DockPanel.Dock="Bottom" Style="{StaticResource StudioStatusBar}">
-            <TextBlock x:Name="Status" Text="Create or open a mech project to begin."
-                       TextWrapping="Wrap" />
+            <DockPanel>
+                <Button x:Name="OpenResultButton" DockPanel.Dock="Right" Content="Open folder"
+                        Click="OpenConvertedFolder" Padding="8,2" Margin="12,0,0,0"
+                        Visibility="Collapsed" Style="{StaticResource StudioButton}" />
+                <TextBlock x:Name="Status" Text="Create or open a mech project to begin."
+                           TextWrapping="Wrap" VerticalAlignment="Center" />
+            </DockPanel>
         </StatusBar>
         <Grid Margin="12">
             <Grid.RowDefinitions>

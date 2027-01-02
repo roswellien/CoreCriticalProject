@@ -183,6 +183,7 @@ internal static class ThemeChecks
             ["ImportButton"] = "StudioButton",
             ["ConvertButton"] = "StudioButton",
             ["ExportButton"] = "StudioButton",
+            ["OpenResultButton"] = "StudioButton",
             ["InstallButton"] = "StudioPrimaryButton",
             ["CancelButton"] = "StudioButton",
             ["MaximizeButton"] = "WindowChromeButtonStyle"

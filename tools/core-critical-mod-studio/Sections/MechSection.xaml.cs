@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Text.Json.Nodes;
@@ -29,6 +30,8 @@ public partial class MechSection : UserControl
     private bool loadingEditors;
     private ConversionErrorTarget? errorTarget;
     private string? errorDetails;
+    private string? convertedFolder;
+    private bool hasUnsavedChanges;
 
     public MechSection()
     {
@@ -43,7 +46,20 @@ public partial class MechSection : UserControl
     internal event Action<MechProject>? ProjectOpened;
 
     internal MechProject? Project { get; private set; }
-    internal bool HasUnsavedChanges { get; set; }
+    internal bool HasUnsavedChanges
+    {
+        get => hasUnsavedChanges;
+        set
+        {
+            hasUnsavedChanges = value;
+            // After an edit the converted files no longer belong to the project.
+            if (value && convertedFolder is not null)
+            {
+                HideConversionResult();
+                Status.Text = ConversionResultText.Outdated;
+            }
+        }
+    }
     internal bool IsBusy { get; private set; }
     internal bool IsClosed { get; private set; }
     internal ExportRun? CheckedExport { get; private set; }
@@ -53,6 +69,8 @@ public partial class MechSection : UserControl
     internal Func<ModStudioLayout, BridgeClient> CreateBridge { get; set; } =
         tools => new BridgeClient(tools);
     internal Func<LauncherInputs>? ResolveLauncherInputs { get; set; }
+    internal Action<string> OpenFolder { get; set; } = folder =>
+        Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true })?.Dispose();
     internal Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
         Task<InstallAndTestResult>>? InstallPack { get; set; }
 
@@ -497,10 +515,7 @@ public partial class MechSection : UserControl
             }, cancellation.Token);
             conversions = result.Runs;
             ClearFeedback();
-            Status.Text = $"Conversion succeeded: {result.Run.Directory}";
-            var warnings = result.Run.Warnings.Concat(result.Cleanup).ToList();
-            Details.Text = $"Output: {result.Run.Directory}\n"
-                + (warnings.Count == 0 ? "No conversion warnings." : string.Join("\n", warnings));
+            ShowConversionResult(result.Run.Directory, result.Run.Warnings, result.Cleanup);
         }
         catch (OperationCanceledException)
         {
@@ -511,6 +526,34 @@ public partial class MechSection : UserControl
         }
         catch (Exception error) { ShowConversionError(error); }
         finally { EndOperation(); }
+    }
+
+    internal void ShowConversionResult(string directory, IReadOnlyList<string> converterNotes,
+        IReadOnlyList<string> cleanupWarnings)
+    {
+        Status.Text = ConversionResultText.Status;
+        Details.Text = ConversionResultText.Describe(directory, converterNotes, cleanupWarnings);
+        convertedFolder = directory;
+        OpenResultButton.Visibility = Visibility.Visible;
+    }
+
+    private void HideConversionResult()
+    {
+        convertedFolder = null;
+        OpenResultButton.Visibility = Visibility.Collapsed;
+    }
+
+    private void OpenConvertedFolder(object sender, RoutedEventArgs e)
+    {
+        if (convertedFolder is not { } folder) return;
+        try
+        {
+            // Opening a missing folder would show some other folder instead of an error.
+            if (!Directory.Exists(folder))
+                throw new DirectoryNotFoundException("The result folder no longer exists. Convert again.");
+            OpenFolder(folder);
+        }
+        catch (Exception error) { ShowError(error); }
     }
 
     private CancellationTokenSource BeginOperation()
@@ -717,6 +760,7 @@ public partial class MechSection : UserControl
 
     private void ClearFeedback()
     {
+        HideConversionResult();
         if (errorDetails is not null) Status.Text = "Feedback cleared.";
         errorTarget = null;
         errorDetails = null;
