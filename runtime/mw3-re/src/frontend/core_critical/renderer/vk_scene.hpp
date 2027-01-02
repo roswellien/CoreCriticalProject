@@ -8900,6 +8900,10 @@ private:
       si.anisotropyEnable = VK_TRUE;
       si.maxAnisotropy = float(anisotropy());
       si.maxLod = VK_LOD_CLAMP_NONE;
+      // Half a step towards the next larger copy. Without it grass and roads at middle
+      // distance looked too soft; a whole step gives little more and may shimmer.
+      // The owner chose this from pictures of all three.
+      si.mipLodBias = -.5f;
       ++af_samplers;
     }
     VkSampler s{};

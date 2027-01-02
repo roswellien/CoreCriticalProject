@@ -583,7 +583,9 @@ void check_radial_model_views(SDL_Window *window, sdlfe::RendererBackend backend
 // pixel of distant ground picks one texel of the full-size picture and flickers.
 void check_model_texture_filtering(SDL_Window *window, sdlfe::RendererBackend backend) {
     // Left half black, right half white. The square below fits one whole copy of
-    // the picture into each pixel, so a filtered pixel is mid grey.
+    // the picture into each pixel, so the exact average would be mid grey (127). Filtering
+    // leans half a step to the sharper side (Renderer::sampler), which blends in the two
+    // pixel copy of the picture: 159. An unfiltered read gives plain white (255).
     constexpr int texture_size = 64;
     std::vector<std::uint8_t> halves(texture_size * texture_size * 4, 255);
     for (int y = 0; y < texture_size; ++y)
@@ -629,8 +631,7 @@ void check_model_texture_filtering(SDL_Window *window, sdlfe::RendererBackend ba
                     "Filtered model readback extent changed");
             const auto green = (pixels[16 * 32 + 16] >> 8) & 255U;
             const bool filtering_on = std::string_view(anisotropy) != "1";
-            // Without filtering the pixel reads one texel, which is in the white half.
-            const bool right_shade = filtering_on ? green >= 112 && green <= 143 : green >= 248;
+            const bool right_shade = filtering_on ? green >= 148 && green <= 170 : green >= 248;
             const std::string message = std::string("Model texture filtering is wrong: geometry=") +
                                         mode + " anisotropy=" + anisotropy +
                                         " green=" + std::to_string(green);
