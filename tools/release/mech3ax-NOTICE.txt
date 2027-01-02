@@ -2,10 +2,12 @@ Mech3AX v0.7.0-rc3: notice for the shipped programs
 ====================================================
 
 unzbd.exe and rezbd.exe in this folder are Mech3AX v0.7.0-rc3 by the Mech3AX
-authors. We ship them unchanged, exactly as they were released, under the
+authors, built from commit cbb838fd8b628417abe61dee6132c350a2375f33 of
+https://github.com/TerranMechworks/mech3ax. We ship them unchanged, exactly as they were released, under the
 EUPL-1.2 licence in the LICENSE file beside them. Their source is in the ZIP
-beside them (mech3ax-v0.7.0-rc3-source.zip), together with the list of the
-Rust libraries built into them (mech3ax-v0.7.0-rc3-library-notices.txt).
+beside them (mech3ax-v0.7.0-rc3-source.zip), together with the notices and
+licences of the Rust libraries built into them
+(mech3ax-v0.7.0-rc3-library-notices.txt).
 
 The licence of Core Critical (MIT, in the project's LICENSE) does not cover
 these programs. The Mech3AX project doesn't endorse Core Critical.

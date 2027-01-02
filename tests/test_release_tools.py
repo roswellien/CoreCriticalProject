@@ -62,6 +62,7 @@ def mech3ax_fixture(root: Path):
         "licence": "EUPL-1.2",
         "source_commit": "cbb838fd8b628417abe61dee6132c350a2375f33",
         "archive_folder": folder,
+        "notice_sha256": hashlib.sha256(mech3ax.NOTICE.read_bytes()).hexdigest(),
         "source_zip": {
             "name": "source.zip",
             "sha256": hashlib.sha256(b"fixture source zip").hexdigest(),
@@ -195,7 +196,8 @@ class InstallerBundleTests(unittest.TestCase):
         for source in (installer, wrapper, self.read("build_ccupdate.ps1")):
             self.assertIn("mod_studio_included", source)
             self.assertIn("mod_tools_included", source)
-        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel"):
+        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel",
+                       "Mech3AxArchive", "Mech3AxSource", "Mech3AxNotices"):
             self.assertRegex(wrapper, rf"{option}\s*=\s*\${option}")
         self.assertNotIn("-Encoding utf8NoBOM", wrapper)
         self.assertIn("[Text.UTF8Encoding]::new($false)", wrapper)
@@ -514,6 +516,68 @@ class Mech3AxPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing key"):
             mech3ax.read_pins(self.pins)
 
+    def test_pins_without_the_licence_or_readme_are_refused(self):
+        for name in ("unzbd.exe", "rezbd.exe", "LICENSE", "README.md"):
+            with self.subTest(name=name):
+                original = self.pins.read_bytes()
+                self.rewrite_pins(lambda document: document.update(files=[
+                    entry for entry in document["files"] if entry["name"] != name]))
+                with self.assertRaisesRegex(ValueError, "must be exactly"):
+                    self.collect()
+                self.pins.write_bytes(original)
+
+    def test_release_commands_cannot_choose_other_pins(self):
+        for module in (builder, mech3ax):
+            self.assertNotRegex(Path(module.__file__).read_text(encoding="utf-8"),
+                                r'"--(mech3ax-)?pins"')
+
+    def test_changed_notice_is_refused(self):
+        changed = self.root / "changed-notice.txt"
+        changed.write_bytes(mech3ax.NOTICE.read_bytes() + b"changed")
+        with patch.object(mech3ax, "NOTICE", changed):
+            with self.assertRaisesRegex(ValueError, "NOTICE.txt does not match"):
+                self.collect()
+
+    def test_committed_pins_match_the_committed_notice(self):
+        pins = mech3ax.read_pins()
+        self.assertEqual(pins["notice_sha256"],
+                         hashlib.sha256(mech3ax.NOTICE.read_bytes()).hexdigest())
+        self.assertTrue(all(entry["sha256"] for entry in pins["files"]))
+
+    def test_release_inputs_are_checked_before_anything_is_signed(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not shell:
+            self.skipTest("PowerShell is unavailable")
+        helpers = ROOT / "tools/mw3-remaster-launcher/native_preview_helpers.ps1"
+        script = self.root / "inputs.ps1"
+        script.write_text("""param($Helpers, $Pins, $Archive, $Source, $Notices)
+$ErrorActionPreference = 'Stop'
+. $Helpers
+try {
+    Assert-Mech3AxReleaseInputs -PinsPath $Pins -Archive $Archive -SourceZip $Source `
+        -LibraryNotices $Notices
+    Write-Output 'ACCEPTED'
+} catch { Write-Output $_.Exception.Message }
+""", encoding="utf-8")
+
+        def check(source=self.source_zip):
+            result = subprocess.run(
+                [shell, "-NoProfile", "-NonInteractive", "-File", str(script), str(helpers),
+                 str(self.pins), str(self.archive), str(source), str(self.notices)],
+                capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        self.assertIn("ACCEPTED", check())
+        self.assertIn("requires -Mech3AxArchive", check(source=""))
+        self.assertIn("Missing Mech3AX input file", check(source=self.root / "gone.zip"))
+        self.assertIn("does not match the source_zip", check(source=self.notices))
+        self.rewrite_pins(lambda document: document["source_zip"].update({"sha256": None}))
+        self.assertIn("no sha256 for source_zip", check())
+        release = (helpers.parent / "build_launcher_release.ps1").read_text(encoding="utf-8")
+        self.assertLess(release.index("Assert-Mech3AxReleaseInputs"),
+                        release.index("'sign_native_preview.ps1'"))
+
     def test_verify_accepts_a_staged_folder_and_refuses_extra_or_changed_files(self):
         staged = self.root / "staged"
         for relative, data in self.collect().items():
@@ -525,35 +589,43 @@ class Mech3AxPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected file"):
             mech3ax.verify(staged, pins_path=self.pins)
         (staged / "extra.txt").unlink()
+        (staged / "empty").mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected folder"):
+            mech3ax.verify(staged, pins_path=self.pins)
+        (staged / "empty").rmdir()
         (staged / "unzbd.exe").write_bytes(b"changed program")
         with self.assertRaisesRegex(ValueError, "changed"):
             mech3ax.verify(staged, pins_path=self.pins)
 
     def test_command_line_stage_and_verify(self):
         staged = self.root / "cli-staged"
-        script = Path(mech3ax.__file__)
+        # The command line has no option for other pins, so a copy beside the fixture pins is run.
+        script = self.root / "mech3ax_package.py"
+        shutil.copy2(mech3ax.__file__, script)
+        shutil.copy2(mech3ax.NOTICE, self.root / mech3ax.NOTICE.name)
         stage = subprocess.run(
             [sys.executable, "-I", "-B", str(script), "stage",
              "--archive", str(self.archive), "--source-zip", str(self.source_zip),
-             "--library-notices", str(self.notices), "--pins", str(self.pins),
+             "--library-notices", str(self.notices),
              "--output", str(staged)],
             capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(stage.returncode, 0, stage.stdout + stage.stderr)
         verify = subprocess.run(
             [sys.executable, "-I", "-B", str(script), "verify",
-             "--folder", str(staged), "--pins", str(self.pins)],
+             "--folder", str(staged)],
             capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
         (staged / "extra.txt").write_bytes(b"extra")
         broken = subprocess.run(
             [sys.executable, "-I", "-B", str(script), "verify",
-             "--folder", str(staged), "--pins", str(self.pins)],
+             "--folder", str(staged)],
             capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(broken.returncode, 1)
-        self.assertIn("Unexpected file", broken.stderr)
+        # build_installer.ps1 can only repeat what is on standard output.
+        self.assertIn("Unexpected file", broken.stdout)
 
 
 class ReleaseToolsTests(unittest.TestCase):
@@ -723,6 +795,27 @@ class ReleaseToolsTests(unittest.TestCase):
                 setup.write_settings(settings, {
                     "schema_version": 1, "mech3ax_dir": str(root / "own tools")})
                 self.assertEqual(config.tool_directory(), root / "own tools")
+
+    @unittest.skipUnless(sys.platform == "win32", "Setup needs Windows")
+    def test_setup_needs_only_the_game_folder_with_the_shipped_converters(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            shipped = root / "tools" / "third-party" / "mech3ax"
+            shipped.mkdir(parents=True)
+            python = root / "tools" / ".venv-mod-tools" / "Scripts" / "python.exe"
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"authored fixture only")
+            settings = root / "settings.json"
+            with patch.dict(os.environ, {"MW34_MOD_TOOLS_CONFIG": str(settings)}), \
+                    patch.object(setup, "SHIPPED_TOOL_DIR", shipped), \
+                    patch.object(setup, "ROOT", root / "tools"), \
+                    patch.object(setup, "validate_inputs") as validate, \
+                    patch.object(setup.venv, "EnvBuilder"), \
+                    patch.object(setup.subprocess, "run"):
+                self.assertEqual(setup.main(["--game-root", str(root / "game")]), 0)
+            validate.assert_called_once_with(root / "game", shipped)
+            # A saved path to the shipped copy would be wrong after the tools are moved.
+            self.assertNotIn("mech3ax_dir", json.loads(settings.read_text(encoding="utf-8")))
 
     def test_setup_rejects_unknown_converter_without_executing_it(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -577,6 +577,18 @@ internal static class MapViewChecks
             && panel.SetMech3AxButton.Visibility == Visibility.Visible,
             "A failed load doesn't say why, or doesn't offer what helps.");
 
+        // The copy that comes with the Mod Tools works without a choice, so nothing asks for one.
+        panel.Layout = new ModStudioLayout(root, Path.Combine(root, "tools"), "python.exe",
+            IsInstalled: false);
+        Directory.CreateDirectory(panel.Layout.ShippedMech3AxPath);
+        foreach (var program in new[] { "unzbd.exe", "rezbd.exe" })
+            File.WriteAllText(Path.Combine(panel.Layout.ShippedMech3AxPath, program), "");
+        await panel.ShowBaseAsync(c2);
+        Require(panel.RetryButton.Visibility == Visibility.Visible
+            && panel.SetMech3AxButton.Visibility == Visibility.Collapsed,
+            "The view asks for the Mech3AX folder although the shipped copy is there.");
+        panel.Layout = null;
+
         await panel.ShowBaseAsync(MapBases.Find("t1"));
         Require(panel.Message.Text.Contains("plain grid")
             && panel.RetryButton.Visibility == Visibility.Collapsed

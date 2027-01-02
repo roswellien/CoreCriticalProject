@@ -396,16 +396,6 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
     }
     if (!(Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'Select an installed Inno Setup ISCC.exe compiler. No compiler is downloaded or installed by this build.' }
-    if ($IncludeModStudio -and (-not $Mech3AxArchive -or -not $Mech3AxSource -or
-            -not $Mech3AxNotices)) {
-        throw 'IncludeModStudio requires -Mech3AxArchive, -Mech3AxSource and -Mech3AxNotices: ' +
-            'the original Mech3AX archive, its source ZIP and its library notices'
-    }
-    foreach ($mech3axInput in @($Mech3AxArchive, $Mech3AxSource, $Mech3AxNotices)) {
-        if ($mech3axInput -and !(Test-Path -LiteralPath $mech3axInput -PathType Leaf)) {
-            throw "Missing Mech3AX input file: $mech3axInput"
-        }
-    }
     if ($InstallerVersion -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$') { throw 'Invalid installer version' }
     $id = [Guid]::Parse($InstallerId).ToString().ToUpperInvariant()
     $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -414,6 +404,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         foreach ($signingPath in @($WindowsSignTool, $SigningDlib, $SigningMetadata)) {
             if (!$signingPath -or !(Test-Path -LiteralPath $signingPath -PathType Leaf)) { throw 'Provide all three Windows signing inputs' }
         }
+    }
+    if ($IncludeModStudio) {
+        Assert-Mech3AxReleaseInputs -PinsPath (Join-Path $PSScriptRoot '../release/mech3ax.json') `
+            -Archive $Mech3AxArchive -SourceZip $Mech3AxSource -LibraryNotices $Mech3AxNotices
     }
     New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
     # Keep release validation builds separate from a running development launcher.

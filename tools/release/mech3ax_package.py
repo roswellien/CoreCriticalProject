@@ -13,7 +13,6 @@ import hashlib
 import json
 import re
 from pathlib import Path
-import sys
 import zipfile
 
 PINS = Path(__file__).with_name("mech3ax.json")
@@ -31,12 +30,16 @@ TOP_KEYS = {
     "licence",
     "source_commit",
     "archive_folder",
+    "notice_sha256",
     "source_zip",
     "library_notices",
     "files",
 }
 ENTRY_KEYS = {"archive_name", "name", "sha256"}
 SIDE_KEYS = {"name", "sha256"}
+# The programs may only be passed on together with their licence and readme, so a pin
+# document that leaves one out is refused.
+REQUIRED_FILES = {"unzbd.exe", "rezbd.exe", "LICENSE", "README.md"}
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
@@ -88,6 +91,7 @@ def read_pins(path: Path = PINS) -> dict:
     commit = document["source_commit"]
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise PinError(f"{path}:source_commit must be a 40-digit hex commit.")
+    _check_sha256(document["notice_sha256"], f"{path}:notice_sha256")
     for key in ("source_zip", "library_notices"):
         _check_keys(document[key], SIDE_KEYS, f"{path}:{key}")
         _check_name(document[key]["name"], f"{path}:{key}.name")
@@ -101,8 +105,14 @@ def read_pins(path: Path = PINS) -> dict:
         _check_name(entry["name"], f"{path}:files[].name")
         _check_sha256(entry["sha256"], f"{path}:files[].sha256")
         # Only the two programs are used and agreed on, so the archive's DLL stays out.
-        if entry["archive_name"].lower().endswith(".dll"):
-            raise PinError(f"{path}: the runtime DLL is never packaged: {entry['archive_name']}")
+        for name in (entry["archive_name"], entry["name"]):
+            if name.lower().endswith(".dll"):
+                raise PinError(f"{path}: the runtime DLL is never packaged: {name}")
+    names = [entry["name"] for entry in files]
+    if len(names) != len(set(names)):
+        raise PinError(f"Duplicate shipped Mech3AX name in {path}.")
+    if set(names) != REQUIRED_FILES:
+        raise PinError(f"{path}:files must be exactly {', '.join(sorted(REQUIRED_FILES))}.")
     return document
 
 
@@ -152,8 +162,6 @@ def collect(
                 _check_bytes(entry["archive_name"], data, entry["sha256"],
                              f"mech3ax.json files[] {entry['name']}")
                 shipped = SHIPPED_PREFIX + entry["name"]
-                if shipped in collected:
-                    raise PinError(f"Duplicate shipped Mech3AX name: {entry['name']}")
                 collected[shipped] = data
     except zipfile.BadZipFile as error:
         raise PinError(f"{archive} is not a readable ZIP archive: {error}") from error
@@ -176,11 +184,12 @@ def collect(
         collected[shipped] = data
 
     notice = NOTICE.read_bytes()
+    _check_bytes(NOTICE_NAME, notice, pins["notice_sha256"], "mech3ax.json notice_sha256")
     collected[SHIPPED_PREFIX + NOTICE_NAME] = notice
     return collected
 
 
-def verify(folder: Path, *, pins_path: Path = PINS, notice_path: Path = NOTICE) -> None:
+def verify(folder: Path, *, pins_path: Path = PINS) -> None:
     """Check an already staged folder: every pinned file with the right hash, and no other file."""
     pins = read_pins(pins_path)
     expected: dict[str, str] = {}
@@ -190,15 +199,18 @@ def verify(folder: Path, *, pins_path: Path = PINS, notice_path: Path = NOTICE) 
     for key in ("source_zip", "library_notices"):
         pin = pins[key]
         expected[pin["name"]] = _required_pin(pin["sha256"], f"mech3ax.json {key}")
-    expected[NOTICE_NAME] = _sha256(Path(notice_path).read_bytes())
+    expected[NOTICE_NAME] = _required_pin(
+        pins["notice_sha256"], "mech3ax.json notice_sha256")
 
     staged = Path(folder)
     if not staged.is_dir():
         raise PinError(f"The staged Mech3AX folder does not exist: {staged}")
+    for path in sorted(staged.rglob("*")):
+        if not path.is_file():
+            raise PinError(f"Unexpected folder in the staged Mech3AX folder: {path.name}")
     actual = {
         path.relative_to(staged).as_posix(): _sha256(path.read_bytes())
         for path in sorted(staged.rglob("*"))
-        if path.is_file()
     }
     for name, digest in sorted(actual.items()):
         if name not in expected:
@@ -210,9 +222,8 @@ def verify(folder: Path, *, pins_path: Path = PINS, notice_path: Path = NOTICE) 
             raise PinError(f"Missing file in the staged Mech3AX folder: {name}")
 
 
-def _stage(archive: Path, source_zip: Path, library_notices: Path, output: Path,
-           pins_path: Path) -> None:
-    collected = collect(archive, source_zip, library_notices, pins_path=pins_path)
+def _stage(archive: Path, source_zip: Path, library_notices: Path, output: Path) -> None:
+    collected = collect(archive, source_zip, library_notices)
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise PinError(f"The Mech3AX output folder is not empty: {output}")
@@ -220,7 +231,7 @@ def _stage(archive: Path, source_zip: Path, library_notices: Path, output: Path,
     for relative, data in sorted(collected.items()):
         destination = output / relative[len(SHIPPED_PREFIX):]
         destination.write_bytes(data)
-    verify(output, pins_path=pins_path)
+    verify(output)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -231,24 +242,21 @@ def main(argv: list[str] | None = None) -> int:
     stage.add_argument("--source-zip", type=Path, help="The Mech3AX source ZIP")
     stage.add_argument("--library-notices", type=Path, help="The built-in Rust library notices")
     stage.add_argument("--output", type=Path, required=True, help="Fresh output folder")
-    stage.add_argument("--pins", type=Path, default=PINS,
-                       help="Pin document (default: mech3ax.json beside this module)")
     check = commands.add_parser("verify", help="Verify an already staged folder")
     check.add_argument("--folder", type=Path, required=True,
                        help="The staged third-party/mech3ax folder")
-    check.add_argument("--pins", type=Path, default=PINS,
-                       help="Pin document (default: mech3ax.json beside this module)")
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
-            _stage(args.archive, args.source_zip, args.library_notices, args.output, args.pins)
+            _stage(args.archive, args.source_zip, args.library_notices, args.output)
             print(f"Staged Mech3AX into {args.output}")
         else:
-            verify(args.folder, pins_path=args.pins)
+            verify(args.folder)
             print(f"Verified {args.folder}")
         return 0
     except (OSError, PinError, zipfile.BadZipFile) as error:
-        print(f"Mech3AX packaging failed: {error}", file=sys.stderr)
+        # On standard output, because build_installer.ps1 repeats these lines in its own error.
+        print(f"Mech3AX packaging failed: {error}")
         return 1
 
 

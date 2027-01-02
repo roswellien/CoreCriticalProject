@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import unittest
 import tempfile
 import zipfile
@@ -69,6 +72,23 @@ class TestPackager(unittest.TestCase):
                     self.assertTrue(any(n.endswith("bin/" + tool_file) for n in names), tool_file)
                 self.assertTrue(any("editor/web/index.html" in n for n in names))
                 self.assertTrue(any("README.txt" in n for n in names))
+
+    def test_extracted_package_finds_its_own_programs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            tools, pins = authored_mech3ax(root)
+            with mock.patch.object(packager, "tool_directory", return_value=tools):
+                zip_path = package_studio(mode="lightweight", version="9.9.9",
+                                          output_dir=root / "out", mech3ax_pins=pins)
+            with zipfile.ZipFile(zip_path) as package:
+                package.extractall(root / "extracted")
+            (extracted,) = (root / "extracted").iterdir()
+            environment = {**os.environ, "MW34_MOD_TOOLS_CONFIG": str(root / "no-settings.json")}
+            found = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "from editor.config import tool_directory; print(tool_directory())"],
+                cwd=extracted, env=environment, capture_output=True, text=True, check=True)
+            self.assertEqual(Path(found.stdout.strip()), extracted / "bin")
 
     def test_programs_without_licence_notices_or_source_are_refused(self):
         for missing in ("LICENSE", "NOTICE.txt", "LIBRARY-NOTICES.txt", "source.zip"):

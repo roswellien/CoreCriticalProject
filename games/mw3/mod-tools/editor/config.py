@@ -129,8 +129,8 @@ def tool_directory() -> Path:
     if (SHIPPED_TOOL_DIR / "unzbd.exe").is_file():
         return SHIPPED_TOOL_DIR.resolve()
 
-    # Check for bundled bin directory (e.g. in packaged standalone distribution)
-    package_bin = (Path(__file__).resolve().parents[2] / "bin").resolve()
+    # package_studio.py puts the programs in bin/, beside the editor/ folder of this file.
+    package_bin = (Path(__file__).resolve().parents[1] / "bin").resolve()
     if (package_bin / "unzbd.exe").is_file():
         return package_bin
 

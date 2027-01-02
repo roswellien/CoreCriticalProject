@@ -120,11 +120,13 @@ def main(argv: list[str] | None = None) -> int:
         tools = own_tools
         if not own_tools and SHIPPED_TOOL_DIR.is_dir():
             tools = SHIPPED_TOOL_DIR
-        if not game or not tools:
+        missing = [
+            option for option, value in (("--game-root", game), ("--mech3ax-dir", tools))
+            if not value
+        ]
+        if missing:
             parser.error(
-                "Supply --game-root and --mech3ax-dir on first setup; without a saved folder, "
-                "the shipped third-party/mech3ax folder is used when it is there. "
-                "See docs/setup-mod-tools.md."
+                f"Supply {' and '.join(missing)} on first setup. See docs/setup-mod-tools.md."
             )
         game_root, tool_dir = Path(game).resolve(), Path(tools).resolve()
         validate_inputs(game_root, tool_dir)

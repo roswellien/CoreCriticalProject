@@ -53,7 +53,7 @@ def build(output_dir: Path, *, root: Path = ROOT, manifest: Path = MANIFEST,
 
     Explicit inputs and third-party pins are checked before creating the ZIP.
     The Mech3AX programs come from the given archive and are pinned in
-    mech3ax.json; they land under third-party/mech3ax/ like in an install.
+    mech3ax.json (tests pass their own pins); they land under third-party/mech3ax/ like in an install.
     Sorted entries, fixed timestamps and file-mode metadata make repeated builds
     reproducible with the same inputs/tooling. Outputs remain review candidates;
     this function neither uploads them nor asserts editor/gameplay readiness.
@@ -136,16 +136,10 @@ def main() -> int:
         required=True,
         help="The list of Rust libraries built into the Mech3AX programs",
     )
-    parser.add_argument(
-        "--mech3ax-pins",
-        type=Path,
-        help="Pin document override (default: mech3ax.json beside this script)",
-    )
     args = parser.parse_args()
     try:
         print(build(args.output_dir, mech3ax_archive=args.mech3ax_archive,
-                    mech3ax_source=args.mech3ax_source, mech3ax_notices=args.mech3ax_notices,
-                    mech3ax_pins=args.mech3ax_pins))
+                    mech3ax_source=args.mech3ax_source, mech3ax_notices=args.mech3ax_notices))
         return 0
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Package build failed: {error}\n")

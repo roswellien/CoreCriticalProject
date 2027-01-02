@@ -37,6 +37,10 @@ foreach ($inputFile in $releaseInputFiles) {
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing release input file: $inputFile" }
     Assert-UnlinkedPath -Path $inputFile -IncludeParents
 }
+if ($IncludeModStudio) {
+    Assert-Mech3AxReleaseInputs -PinsPath (Join-Path $PSScriptRoot '../release/mech3ax.json') `
+        -Archive $Mech3AxArchive -SourceZip $Mech3AxSource -LibraryNotices $Mech3AxNotices
+}
 if ($PillowWheel) {
     # Validate the supplied requirements pin before any native signing side effects.
     & {

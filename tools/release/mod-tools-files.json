@@ -52,6 +52,7 @@
     "launchers/Play MW3 - Mission Editor.cmd",
     "launchers/Play MW3 - Visual Map Studio.cmd",
     "launchers/Setup Mod Tools.cmd",
+    "tools/release/mech3ax-NOTICE.txt",
     "tools/release/mech3ax.json",
     "tools/release/mech3ax_package.py",
     "tools/release/mod-tools-requirements.txt",
