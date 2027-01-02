@@ -46,7 +46,8 @@ other formatting are removed. Discord allows 2,000 characters per message, so
 bullets that don't fit are left out whole, and the message says how many more
 are in the full notes. A bullet with a bare web address is left out too.
 Performance figures must be measured, with the PC they come from named in the
-notes.
+notes. [Performance test PCs](../../docs/performance-test-pcs.md) has the hardware
+and ready-made wording.
 
 ## Verify and activate
 
