@@ -145,9 +145,8 @@ target_link_libraries(mw3platform_nonwin_check PRIVATE SDL3::SDL3)
 target_link_libraries(mw3ccvulkan_checks PRIVATE mw3sdl mw3platform_nonwin_check mw3scene_binding_slot_checks)
 target_include_directories(mw3ccvulkan_checks PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}/tests")
 set(MW3_FIDELITYFX_SDK_DIR "" CACHE PATH
-  "Kits/FidelityFX folder of a local FidelityFX SDK; enables MW34_FSR=1 and mw3ccvulkan_checks --fsr-probe")
-# Player packages never contain or look for the SDK.
-if(MW3_FIDELITYFX_SDK_DIR AND NOT MW3_PACKAGE)
+  "Kits/FidelityFX folder of a local FidelityFX SDK; enables FSR upscaling and mw3ccvulkan_checks --fsr-probe")
+if(MW3_FIDELITYFX_SDK_DIR)
   if(NOT EXISTS "${MW3_FIDELITYFX_SDK_DIR}/api/include/ffx_api.h")
     message(FATAL_ERROR "MW3_FIDELITYFX_SDK_DIR must contain api/include/ffx_api.h")
   endif()
@@ -156,8 +155,13 @@ if(MW3_FIDELITYFX_SDK_DIR AND NOT MW3_PACKAGE)
     target_include_directories(${fsr_target} PRIVATE
       "${MW3_FIDELITYFX_SDK_DIR}/api/include"
       "${MW3_FIDELITYFX_SDK_DIR}/upscalers/include")
-    target_compile_definitions(${fsr_target} PRIVATE MW3_FIDELITYFX_SDK
-      "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
+    target_compile_definitions(${fsr_target} PRIVATE MW3_FIDELITYFX_SDK)
+    # A player package finds AMD's DLLs in its own folder and must not carry a path of the
+    # computer that built it.
+    if(NOT MW3_PACKAGE OR fsr_target STREQUAL "mw3ccvulkan_checks")
+      target_compile_definitions(${fsr_target} PRIVATE
+        "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
+    endif()
     if(WIN32)
       target_link_libraries(${fsr_target} PRIVATE wintrust)
     endif()

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "frontend/sdl/log.h"
+#include "platform/sha256.hpp"
 #include "renderer/fsr_sdk_files.hpp"
 
 #include <ffx_api.h>
@@ -23,6 +24,32 @@ namespace {
 
 constexpr std::string_view kFsr4 = "4.";
 constexpr std::string_view kFsr3 = "3.1.";
+
+// SDK 2.4.0. A new SDK version needs new values here and in
+// tools/fidelityfx-probe/dependencies.json.
+constexpr std::string_view kLoaderSha256 =
+    "38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9";
+constexpr std::string_view kUpscalerSha256 =
+    "4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7";
+
+// Players get AMD's two DLLs in the runtime's resources folder; a development build reads them
+// from the local SDK it was configured with.
+std::filesystem::path dll_folder() {
+#ifdef MW3_PACKAGE_BUILD
+    return executable_folder().parent_path() / "resources" / "fidelityfx";
+#else
+    return std::filesystem::path(MW3_FIDELITYFX_SDK_DIR_CONFIGURED).make_preferred() /
+           "signedbin";
+#endif
+}
+
+// A hash, and not the signature, because checking a certificate for revocation needs the
+// network, and FSR has to work without one.
+void verify_dll(const std::filesystem::path &path, std::string_view expected_sha256) {
+    if (platform::integrity::sha256_file(path) != expected_sha256)
+        throw std::runtime_error("FSR: " + path.filename().string() +
+                                 " is not the version this game was built for");
+}
 
 struct LibraryHandle {
     HMODULE handle{};
@@ -161,16 +188,15 @@ bool available() noexcept { return true; }
 Upscaler::Upscaler(const Device &device, Generation generation)
     : implementation_(std::make_unique<Implementation>()) {
     auto &self = *implementation_;
-    const std::filesystem::path signed_folder =
-        std::filesystem::path(MW3_FIDELITYFX_SDK_DIR_CONFIGURED).make_preferred() / "signedbin";
-    self.loader_path = signed_folder / "amd_fidelityfx_loader_vk.dll";
-    self.upscaler_path = signed_folder / "amd_fidelityfx_upscaler_vk.dll";
+    const std::filesystem::path folder = dll_folder();
+    self.loader_path = folder / "amd_fidelityfx_loader_vk.dll";
+    self.upscaler_path = folder / "amd_fidelityfx_upscaler_vk.dll";
     reject_stray_sdk_dlls();
     // Denying write sharing keeps the bytes that were checked the bytes that get loaded.
     self.loader_guard = std::make_unique<SdkFileGuard>(self.loader_path);
     self.upscaler_guard = std::make_unique<SdkFileGuard>(self.upscaler_path);
-    verify_sdk_signature(self.loader_path);
-    verify_sdk_signature(self.upscaler_path);
+    verify_dll(self.loader_path, kLoaderSha256);
+    verify_dll(self.upscaler_path, kUpscalerSha256);
     self.upscaler_library.handle = Implementation::load(self.upscaler_path);
     verify_loaded_sdk_module(self.upscaler_library.handle, self.upscaler_path);
     self.loader_library.handle = Implementation::load(self.loader_path);

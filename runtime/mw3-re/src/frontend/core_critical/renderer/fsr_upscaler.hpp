@@ -1,9 +1,10 @@
 #pragma once
-// AMD FSR 4 or 3.1 temporal upscaling for the Vulkan scene renderer (development only, #869).
+// AMD FSR 4 or 3.1 temporal upscaling for the Vulkan scene renderer (#869).
 // This header names no FidelityFX type, so every file that includes the renderer sees the same
 // class whether or not the build was given the SDK.
 #include <array>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include <vulkan/vulkan_core.h>
@@ -37,13 +38,19 @@ struct Frame {
     bool reset{};                   // drop the history: camera cut or missing frame
 };
 
-// Sharpening when MW34_FSR_SHARPNESS does not choose one. Enlarging softens fine texture, and 0.5
+// Sharpening when nobody chose one. Enlarging softens fine texture, and 0.5
 // brings it back to about the detail of a full-size picture. At full size nothing was softened.
 constexpr float default_sharpness(VkExtent2D render_size, VkExtent2D output_size) noexcept {
     const bool enlarges =
         render_size.width < output_size.width || render_size.height < output_size.height;
     return enlarges ? 0.5f : 0.f;
 }
+
+// FSR cannot run on this computer. The renderer then starts again without it.
+class Unavailable : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
 
 // Which FSR generation to run.
 enum class Generation {

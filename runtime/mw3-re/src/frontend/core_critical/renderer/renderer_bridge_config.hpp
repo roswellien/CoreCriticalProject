@@ -108,8 +108,9 @@ struct RendererBridgeConfig {
   // Temporal
   bool temporal_inputs{false};
   bool temporal_jitter{false};
-  // FSR temporal upscaling of the world (#869), development only. Implies both
-  // settings above; --cc-world-scale chooses the size the world is drawn at.
+  // FSR temporal upscaling of the world (#869), from --cc-upscaler fsr or, in
+  // development builds, MW34_FSR=1. Implies both settings above;
+  // world_scale_percent is the size the world is drawn at.
   bool fsr{false};
   // 0 off to 1 strongest; unset leaves the choice to mw34::fsr::default_sharpness.
   std::optional<float> fsr_sharpness;

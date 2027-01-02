@@ -579,12 +579,12 @@ public:
     if (bridge_config.fsr) {
       if (!mw34::fsr::available())
         throw std::runtime_error(
-            "MW34_FSR=1 needs a build configured with MW3_FIDELITYFX_SDK_DIR");
+            "FSR needs a build configured with MW3_FIDELITYFX_SDK_DIR");
       if (!bridge_config.temporal_inputs || !bridge_config.temporal_jitter)
         throw std::runtime_error("FSR requires temporal inputs and jitter");
       // FSR is the anti-aliasing: a second filter would blur or double its work.
       if (quality.fxaa || quality.samples_x != 1 || quality.samples_y != 1)
-        throw std::runtime_error("MW34_FSR=1 requires --aa off");
+        throw std::runtime_error("FSR requires anti-aliasing off");
     }
     if (!bridge_config.temporal_dump_frames.empty() && !bridge_config.temporal_inputs)
       throw std::runtime_error(
@@ -639,6 +639,8 @@ public:
   std::array<std::uint64_t, 3> fsr_totals_for_test() const {
     return {fsr_dispatches_, fsr_resets_, fsr_skipped_frames_};
   }
+  Quality quality_for_test() const { return quality_settings; }
+  const cc_mw3_re::RendererBridgeConfig &bridge_config_for_test() const { return bridge_config; }
   std::string fsr_version_for_test() const { return fsr_ ? fsr_->version() : std::string{}; }
   void (*temporal_dispatch_probe_for_test)(){};
 #ifndef MW3_PACKAGE_BUILD
@@ -2507,6 +2509,9 @@ public:
     f.vkGetPhysicalDeviceProperties(gpu, &p);
     return p.limits.maxImageDimension2D;
   }
+  // Call after max_texture_dimension(), which chooses the GPU. Throws mw34::fsr::Unavailable
+  // when FSR is wanted and cannot run there.
+  void check_upscaler() { require_working_fsr(); }
   bool gpu_models() const { return use_gpu_models; }
   bool use_native_geometry{};
   std::uint64_t retired_model_buffers{};
@@ -7747,7 +7752,7 @@ private:
       f.vkGetPhysicalDeviceFeatures(gpu, &supported);
       if (!supported.shaderStorageImageReadWithoutFormat ||
           !supported.shaderStorageImageWriteWithoutFormat || !supported.shaderInt16)
-        throw std::runtime_error(
+        throw mw34::fsr::Unavailable(
             "FSR requires 16-bit shader integers and storage images without declared formats");
       enabled.shaderInt16 = VK_TRUE;
       enabled.shaderStorageImageReadWithoutFormat = VK_TRUE;
@@ -7859,7 +7864,7 @@ private:
         if (std::none_of(props.begin(), props.end(), [&](const auto &entry) {
               return !std::strcmp(entry.extensionName, derivatives);
             }))
-          throw std::runtime_error(std::string("FSR requires ") + derivatives);
+          throw mw34::fsr::Unavailable(std::string("FSR requires ") + derivatives);
         deviceExtensions.push_back(derivatives);
         fsr_derivative_features_.computeDerivativeGroupLinear = VK_TRUE;
         fsr_derivative_features_.pNext = const_cast<void *>(dci.pNext);

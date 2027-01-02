@@ -1,5 +1,5 @@
-// Included inside mw34::vkscene::Renderer. FSR temporal upscaling of the world picture (#869),
-// development only: nothing here allocates or records unless bridge_config.fsr is set.
+// Included inside mw34::vkscene::Renderer. FSR temporal upscaling of the world picture (#869).
+// Nothing here allocates or records unless bridge_config.fsr is set.
 //
 // end_gameplay_world() runs it between the last world draw and the first HUD draw:
 //   1. prepare_fsr_inputs() resolves this frame's motion early and copies the world colour.
@@ -104,21 +104,46 @@ void ensure_fsr_targets(const mw34::fsr::Frame &frame) {
   fsr_output_size_ = frame.output_size;
 }
 
+std::unique_ptr<mw34::fsr::Upscaler> create_fsr() {
+  using mw34::fsr::Generation;
+  const int forced = bridge_config.fsr_generation.value_or(0);
+  if (forced == 4 && !fsr4_enabled_)
+    throw std::runtime_error("FSR: this GPU offers no FSR 4, its Vulkan features are missing");
+  Generation generation = fsr4_enabled_ ? Generation::best : Generation::fsr3;
+  if (forced == 4)
+    generation = Generation::fsr4;
+  else if (forced == 3)
+    generation = Generation::fsr3;
+  return std::make_unique<mw34::fsr::Upscaler>(
+      mw34::fsr::Device{gpu, device, f.vkGetDeviceProcAddr}, generation);
+}
+
+// Finds out at startup whether FSR runs here, while the renderer can still start without it.
+// The first world frame would be too late: everything is sized for FSR by then.
+void require_working_fsr() {
+  // Without a window to choose a GPU for there is no device yet; the first world frame then
+  // creates FSR instead.
+  if (!bridge_config.fsr || fsr_ || !device)
+    return;
+  VkPhysicalDeviceProperties properties{};
+  f.vkGetPhysicalDeviceProperties(gpu, &properties);
+  if (storage_image_limit(properties) < kMotionStorageImages)
+    throw mw34::fsr::Unavailable("FSR requires 5 compute storage images");
+  try {
+    auto upscaler = create_fsr();
+    // Creating a context builds AMD's shaders, which is where an unsuitable driver fails.
+    // Any size will do; the first world frame replaces this context with one of its own size.
+    upscaler->prepare({640, 360}, {1280, 720});
+    fsr_ = std::move(upscaler);
+  } catch (const std::exception &error) {
+    throw mw34::fsr::Unavailable(error.what());
+  }
+}
+
 // The caller has waited for all submitted work.
 void ensure_fsr(mw34::fsr::Frame &frame) {
-  if (!fsr_) {
-    using mw34::fsr::Generation;
-    const int forced = bridge_config.fsr_generation.value_or(0);
-    if (forced == 4 && !fsr4_enabled_)
-      throw std::runtime_error("FSR: this GPU offers no FSR 4, its Vulkan features are missing");
-    Generation generation = fsr4_enabled_ ? Generation::best : Generation::fsr3;
-    if (forced == 4)
-      generation = Generation::fsr4;
-    else if (forced == 3)
-      generation = Generation::fsr3;
-    fsr_ = std::make_unique<mw34::fsr::Upscaler>(
-        mw34::fsr::Device{gpu, device, f.vkGetDeviceProcAddr}, generation);
-  }
+  if (!fsr_)
+    fsr_ = create_fsr();
   ensure_fsr_targets(frame);
   if (fsr_->prepare(frame.render_size, frame.output_size)) {
     frame.reset = true;

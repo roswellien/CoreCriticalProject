@@ -54,7 +54,8 @@ the same inputs (P2-P3) and are out of scope here.
 | P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
 | P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and CPU-drawn or blended cockpit parts stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
 | P4 | FSR dispatch before the HUD | First development version behind `MW34_FSR=1`: FSR 4.1.2, or 3.1.6 where FSR 4 is not offered, upscales or anti-aliases the live world picture. See [P4 first dispatch](#p4-first-dispatch). |
-| P5-P6 | Settings and deployment, frame generation | Not started; P5 needs the owner's approval. |
+| P5 | Settings and deployment | In progress, approved by the owner on 2027-01-01: see [P5 player settings](#p5-player-settings). |
+| P6 | Frame generation | Not started; needs the owner's approval. |
 
 ## SDK choice
 
@@ -382,10 +383,10 @@ Same development-only switch as P2b and P3a. Nothing consumes these planes yet.
 
 ### P4 first dispatch
 
-Development builds only. Configure with `-DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>` and start
+The development switch, which stays beside the player settings. Configure with `-DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>` and start
 the game with `MW34_FSR=1 --cc-aa off`. It switches on temporal inputs and jitter.
 `--cc-world-scale` chooses the mode: 67 is about Quality, 100 is anti-aliasing only. Package
-builds and benchmark runs never use it, and a build without the SDK refuses to start with it.
+builds and benchmark runs ignore it, and a build without the SDK refuses to start with it.
 
 - **Order.** `end_gameplay_world()` receives the frame's camera packet, captures depth, resolves
   motion on a copy of the camera history, copies the world colour, promotes the world as usual,
@@ -420,8 +421,29 @@ builds and benchmark runs never use it, and a build without the SDK refuses to s
   `MW34_FSR_SHARPNESS` (0 to 1) overrides both.
 - **Not done.** A check that fails when GPU-drawn geometry loses its filtering, CPU-drawn object
   motion, a live check of cockpit motion, FSR 4 in combat, sky motion, sun flares, the zoom
-  window's own jitter, live play on the integrated GPU, and any speed measurement. Nothing here
-  is a player setting.
+  window's own jitter, live play on the integrated GPU, and any speed measurement.
+
+### P5 player settings
+
+The launcher's Graphics tab passes the player's choice as ordinary game options:
+
+| Option | Values |
+| --- | --- |
+| `--cc-upscaler` | `off` (default) or `fsr` |
+| `--cc-upscale-mode` | `native` 100%, `quality` 67%, `balanced` 59%, `performance` 50% of each dimension |
+| `--cc-upscale-sharpness` | `auto`, or 0 to 100 percent |
+| `--cc-fsr-version` | `auto`, or `3` to keep to FSR 3.1 |
+
+- **Fallback.** The game tries FSR while it starts: device features, AMD's files and one context,
+  which builds AMD's shaders. If any of that fails, it logs the reason and starts with the
+  player's `--cc-aa` choice at full resolution. `MW34_FSR=1` stays strict and refuses to start.
+- **Files.** A packaged game reads the two DLLs from `resources/fidelityfx/` and checks their
+  SHA-256 before loading them. It does not check the signature, because that needs the network
+  to ask about revoked certificates.
+- **Capability.** The runtime declares `fsr-upscaling` v1 only when the game was built with the
+  SDK and the DLLs are staged. The launcher disables its settings without it.
+- **Camera history** is recorded in packaged builds only while FSR is on.
+- **Not done.** The player is not told on screen about a fallback; only the log says it.
 
 ## Ordered implementation PRs
 

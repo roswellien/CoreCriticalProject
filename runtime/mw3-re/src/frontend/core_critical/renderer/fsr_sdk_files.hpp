@@ -1,6 +1,6 @@
 #pragma once
 // Safe loading of AMD's signed FidelityFX DLLs, shared by the FSR probe and the FSR upscaler.
-// The DLLs come from a developer's local copy of the SDK and are never part of this repository.
+// The DLLs come from a local copy of the SDK and are never part of this repository.
 #if defined(_WIN32)
 
 #include <windows.h>
@@ -97,7 +97,7 @@ inline std::filesystem::path verify_loaded_sdk_module(HMODULE module,
     return loaded_path;
 }
 
-inline void reject_stray_sdk_dlls() {
+inline std::filesystem::path executable_folder() {
     std::vector<wchar_t> executable(32768);
     const DWORD length =
         GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
@@ -106,9 +106,11 @@ inline void reject_stray_sdk_dlls() {
         throw std::runtime_error("Cannot locate FSR host executable: error=" +
                                  std::to_string(error));
     }
-    const auto folder =
-        std::filesystem::path(std::wstring(executable.data(), length)).parent_path();
-    for (const auto &entry : std::filesystem::directory_iterator(folder)) {
+    return std::filesystem::path(std::wstring(executable.data(), length)).parent_path();
+}
+
+inline void reject_stray_sdk_dlls() {
+    for (const auto &entry : std::filesystem::directory_iterator(executable_folder())) {
         auto name = entry.path().filename().wstring();
         std::transform(name.begin(), name.end(), name.begin(), [](wchar_t letter) {
             return letter >= L'A' && letter <= L'Z' ? wchar_t(letter + (L'a' - L'A')) : letter;

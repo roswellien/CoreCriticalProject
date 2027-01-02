@@ -8479,8 +8479,12 @@ int main(int argc, char **argv) {
   if (fsr_upscale_check) {
     int result = 1;
 #if defined(MW3_FIDELITYFX_SDK)
+    auto *fsr_window = SDL_CreateWindow("FSR checks", 32, 32,
+                                        SDL_WINDOW_HIDDEN | (native_wsi ? SDL_WINDOW_VULKAN : 0));
     try {
-      check_fsr_upscale();
+      require(fsr_window != nullptr, SDL_GetError());
+      check_fsr_upscale(fsr_window, native_wsi ? sdlfe::RendererBackend::core_critical_wsi
+                                               : sdlfe::RendererBackend::core_critical_dxgi);
       std::puts("PASS FSR upscale");
       result = 0;
     } catch (const std::exception &error) {

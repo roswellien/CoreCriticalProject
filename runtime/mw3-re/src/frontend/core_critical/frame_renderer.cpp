@@ -127,15 +127,11 @@ std::atomic<std::size_t> &active_camera_history_renderers() {
 class CameraHistoryEnableScope {
 public:
   explicit CameraHistoryEnableScope(bool enable) {
-#ifndef MW3_PACKAGE_BUILD
     if (enable) {
       active_ = true;
       if (active_camera_history_renderers().fetch_add(1) == 0)
         zcls::interp::set_camera_history_enabled(true);
     }
-#else
-    (void)enable;
-#endif
   }
   ~CameraHistoryEnableScope() {
     if (active_ && active_camera_history_renderers().fetch_sub(1) == 1)
@@ -285,6 +281,47 @@ struct FixtureTraceRun {
 FixtureTraceRun& fixture_trace_run() {
   static FixtureTraceRun state;
   return state;
+}
+
+// FSR is the anti-aliasing: a second filter would blur its picture or double its work.
+sdlfe::CoreCriticalQuality quality_with_upscaler(sdlfe::CoreCriticalQuality quality,
+                                                 const sdlfe::CoreCriticalAssets &assets) {
+  if (assets.upscaler == "fsr")
+    quality.antialiasing = "off";
+  return quality;
+}
+
+// AMD's render sizes, in percent of each output dimension.
+unsigned upscale_mode_percent(const std::string &mode) {
+  if (mode == "native")
+    return 100;
+  if (mode == "quality")
+    return 67;
+  if (mode == "balanced")
+    return 59;
+  if (mode == "performance")
+    return 50;
+  throw std::runtime_error(
+      "--cc-upscale-mode supports native, quality, balanced or performance");
+}
+
+// The player's upscaler choice (--cc-upscaler). Runs after the development controls, which a
+// package build has cleared.
+void configure_upscaler(RendererBridgeConfig &config, const sdlfe::CoreCriticalAssets &assets) {
+  if (assets.upscaler == "off")
+    return;
+  if (assets.upscaler != "fsr")
+    throw std::runtime_error("--cc-upscaler supports off or fsr");
+  if (assets.benchmark_run)
+    throw std::runtime_error("Benchmark requires --cc-upscaler off");
+  if (assets.world_scale_percent != 100)
+    throw std::runtime_error("--cc-upscale-mode already chooses the size --cc-world-scale sets");
+  config.fsr = config.temporal_inputs = config.temporal_jitter = true;
+  config.world_scale_percent = upscale_mode_percent(assets.upscale_mode);
+  if (assets.upscale_sharpness)
+    config.fsr_sharpness = *assets.upscale_sharpness;
+  if (assets.fsr3_only)
+    config.fsr_generation = 3;
 }
 
 vk::Renderer::Quality parse_quality(const sdlfe::CoreCriticalQuality &quality) {
@@ -656,7 +693,8 @@ public:
                                  cc_mw3_re::platform::get_window_hwnd(window))),
         hwnd_(cc_mw3_re::platform::get_window_hwnd(window)),
         native_wsi_(backend == sdlfe::RendererBackend::core_critical_wsi),
-        quality_(parse_quality(quality)), lighting_(parse_lighting(assets)),
+        quality_(parse_quality(quality_with_upscaler(quality, assets))),
+        lighting_(parse_lighting(assets)),
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
         display_mode_(assets.display_mode),
         sun_explicit_(assets.sun_explicit),
@@ -667,7 +705,7 @@ public:
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
-        camera_history_scope_(bridge_config_.temporal_inputs && !benchmark_run_),
+        camera_history_scope_(std::in_place, bridge_config_.temporal_inputs && !benchmark_run_),
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
@@ -711,6 +749,12 @@ public:
     if (dev_zoom_stats_enabled_)
       MW3_LOG(I, "mw3: test switch MW3_TEST_ZOOM_STATS=1\n");
 #endif
+    if (assets.upscaler != "off") {
+      auto without_upscaler = assets;
+      without_upscaler.upscaler = "off";
+      without_upscaler_ = WithoutUpscaler{parse_quality(quality),
+                                          configure_bridge(backend, quality, without_upscaler)};
+    }
     initialize_renderer();
     if (assets.render_thread) {
       constexpr std::size_t kMaxJobs = 16; // Room for one typical gameplay frame avoids producer blocking partway through the frame
@@ -5108,6 +5152,26 @@ private:
     display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (display_mode_ != sdlfe::DisplayMode::automatic)
       MW3_LOG(I, "Core lighting: capture display override hdr=%d\n", display_hdr_ ? 1 : 0);
+    try {
+      create_renderer(replacing_renderer);
+    } catch (const mw34::fsr::Unavailable &error) {
+      // A player's graphics card may not run FSR, which is no reason to refuse to start. The
+      // development switch has nothing to fall back to and stays strict.
+      if (!without_upscaler_)
+        throw;
+      MW3_LOG(W,
+              "FSR cannot run on this computer: %s. Using the chosen anti-aliasing at full "
+              "resolution instead.\n",
+              error.what());
+      quality_ = without_upscaler_->quality;
+      bridge_config_ = without_upscaler_->bridge_config;
+      without_upscaler_.reset();
+      camera_history_scope_.reset(); // only the upscaler needed it
+      create_renderer(replacing_renderer);
+    }
+  }
+
+  void create_renderer(bool replacing_renderer) {
     auto source = native_wsi_ ? sdl_surface(window_, window_state_tracker_)
                               : vk::Renderer::WindowSurface{};
     // Never migrate GPU handles across a recreated device: invalidate the old
@@ -5142,6 +5206,7 @@ private:
     renderer_->set_terrain_shadow_sources(terrain_shadow_sources(terrain_detail_));
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
+    renderer_->check_upscaler();
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
       throw std::runtime_error("Core Critical DXGI transport is unavailable");
     }
@@ -6048,7 +6113,8 @@ private:
   cc_mw3_re::platform::NativeWindowHandle native_window_;
   HWND hwnd_;
   const bool native_wsi_;
-  const vk::Renderer::Quality quality_;
+  // Changes only when FSR turns out not to run here (initialize_renderer).
+  vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
   // Ours (#997): the campaign table's rain for the loaded mission (0 none),
   // how wet the world is, and the game clock it was last advanced to.
@@ -6109,10 +6175,17 @@ private:
   std::optional<FlareView> pending_flare_view_;
   bool sun_glare_{}, sun_visible_last_frame_{}, flare_world_drawn_{};
   bool gameplay_frame_{};
-  // Validate the original request before sanitizing or loading prepared models.
-  const RendererBridgeConfig bridge_config_;
+  // Validate the original request before sanitizing or loading prepared models. Changes only
+  // together with quality_.
+  RendererBridgeConfig bridge_config_;
+  // What to start with when the player's upscaler cannot run on this computer.
+  struct WithoutUpscaler {
+    vk::Renderer::Quality quality;
+    RendererBridgeConfig bridge_config;
+  };
+  std::optional<WithoutUpscaler> without_upscaler_;
   sdlfe::benchmark::Run* benchmark_run_{};
-  CameraHistoryEnableScope camera_history_scope_;
+  std::optional<CameraHistoryEnableScope> camera_history_scope_;
   std::optional<double> benchmark_time_;
   sdlfe::benchmark::EffectCounts benchmark_effects_;
   uint64_t benchmark_swapchain_{};
@@ -6260,8 +6333,9 @@ private:
 } // namespace
 
 RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
-                                      const sdlfe::CoreCriticalQuality &quality,
+                                      const sdlfe::CoreCriticalQuality &requested_quality,
                                       const sdlfe::CoreCriticalAssets &assets) {
+  const auto quality = quality_with_upscaler(requested_quality, assets);
   const bool pom_requested = assets.pom || assets.pom_quality != 0U;
   if (pom_requested &&
       (backend != sdlfe::RendererBackend::core_critical_dxgi &&
@@ -6397,6 +6471,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     config.temporal_dump_dir.clear();
   }
 #endif
+  configure_upscaler(config, assets);
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;
@@ -6662,6 +6737,13 @@ PreloadTestState preload_test_state(VulkanFrameRenderer &renderer) {
 }
 bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).texture_receipt_for_test(handle, sharp);
+}
+UpscalerTestState upscaler_state(VulkanFrameRenderer &renderer) {
+  const auto &backend = preload_impl(renderer).backend_for_test();
+  const auto &config = backend.bridge_config_for_test();
+  const auto quality = backend.quality_for_test();
+  return {config.fsr, config.temporal_inputs, quality.fxaa, quality.samples_x,
+          config.world_scale_percent, backend.fsr_version_for_test()};
 }
 bool scene_overlap(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().scene_overlap();

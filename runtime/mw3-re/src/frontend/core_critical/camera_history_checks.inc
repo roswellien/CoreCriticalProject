@@ -533,8 +533,9 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
   local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
 #ifdef MW3_PACKAGE_BUILD
   require(!cc_mw3_re::configure_bridge(backend).temporal_inputs, "camera-package enabled diagnostics");
-  zcls::interp::set_camera_history_enabled(true);
-  require(!zcls::interp::camera_history_enabled(), "camera-package setter enabled interp history");
+  // Only a player's FSR turns camera history on in a package; the development switch must not.
+  const auto renderer = make_check_renderer(window, backend);
+  require(!zcls::interp::camera_history_enabled(), "camera-package enabled interp history");
   return;
 #else
   require(cc_mw3_re::configure_bridge(backend).temporal_inputs, "camera-dev control is forced off");

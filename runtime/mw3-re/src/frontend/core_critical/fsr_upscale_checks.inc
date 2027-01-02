@@ -221,7 +221,82 @@ void check_fsr_scene_overlap() {
   }
 }
 
-void check_fsr_upscale() {
+// The player's options must reach the renderer, and a graphics card that cannot run FSR must
+// still start, with the anti-aliasing the player chose.
+void check_upscaler_options(SDL_Window *window, sdlfe::RendererBackend backend) {
+  sdlfe::CoreCriticalQuality quality;
+  quality.antialiasing = "ssaa2";
+  sdlfe::CoreCriticalAssets assets;
+  require(!cc_mw3_re::configure_bridge(backend, quality, assets).fsr,
+          "FSR was on without being asked for");
+
+  assets.upscaler = "fsr";
+  const std::array<std::pair<const char *, unsigned>, 4> modes{
+      {{"native", 100}, {"quality", 67}, {"balanced", 59}, {"performance", 50}}};
+  for (const auto &[mode, percent] : modes) {
+    assets.upscale_mode = mode;
+    const auto config = cc_mw3_re::configure_bridge(backend, quality, assets);
+    require(config.fsr && config.temporal_inputs && config.temporal_jitter &&
+                config.world_scale_percent == percent && config.samples_x == 1 && !config.fxaa,
+            "an upscale mode did not reach the renderer");
+    require(!config.fsr_sharpness && !config.fsr_generation,
+            "automatic sharpness or FSR version was not left to the upscaler");
+  }
+  assets.upscale_mode = "quality";
+  assets.upscale_sharpness = 0.25f;
+  assets.fsr3_only = true;
+  const auto chosen = cc_mw3_re::configure_bridge(backend, quality, assets);
+  require(chosen.fsr_sharpness == 0.25f && chosen.fsr_generation == 3,
+          "the chosen sharpness or FSR version did not reach the renderer");
+
+  const auto is_refused = [&](const sdlfe::CoreCriticalAssets &bad) {
+    try {
+      (void)cc_mw3_re::configure_bridge(backend, quality, bad);
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+    return false;
+  };
+  auto bad = assets;
+  bad.upscaler = "other";
+  require(is_refused(bad), "an unknown upscaler was accepted");
+  bad = assets;
+  bad.upscale_mode = "other";
+  require(is_refused(bad), "an unknown upscale mode was accepted");
+  bad = assets;
+  bad.world_scale_percent = 75;
+  require(is_refused(bad), "--cc-world-scale was accepted together with an upscale mode");
+  const auto benchmark_output = std::filesystem::temp_directory_path() /
+                                ("mw3-fsr-options-" + std::to_string(SDL_GetTicksNS()));
+  sdlfe::benchmark::Run benchmark({}, 0, 32, 32, benchmark_output, {});
+  bad = assets;
+  bad.benchmark_run = &benchmark;
+  require(is_refused(bad), "a benchmark accepted the upscaler");
+
+  {
+    const auto renderer = make_check_renderer(window, backend, quality, assets);
+    const auto state = cc_mw3_re::testing::upscaler_state(*renderer);
+    require(state.fsr && state.fsr_version.starts_with("3.1.") && state.samples_x == 1 &&
+                state.world_scale_percent == 67,
+            "the renderer did not start with the chosen FSR");
+    require(zcls::interp::camera_history_enabled(), "FSR runs without the camera history it needs");
+  }
+  struct LimitReset {
+    ~LimitReset() { mw34::vkscene::storage_image_limit_for_test.store(0); }
+  } limit_reset;
+  mw34::vkscene::storage_image_limit_for_test.store(4);
+  const auto renderer = make_check_renderer(window, backend, quality, assets);
+  const auto state = cc_mw3_re::testing::upscaler_state(*renderer);
+  require(!state.fsr && !state.temporal_inputs && state.fsr_version.empty() &&
+              state.samples_x == 2 && state.world_scale_percent == 100,
+          "without FSR the renderer did not use the chosen anti-aliasing at full resolution");
+  require(!zcls::interp::camera_history_enabled(),
+          "camera history stayed on after FSR turned out not to run");
+  std::fprintf(stderr, "fsr-upscale: player options and the start without FSR passed\n");
+}
+
+void check_fsr_upscale(SDL_Window *window, sdlfe::RendererBackend backend) {
+  check_upscaler_options(window, backend);
   check_fsr_scene_overlap();
   const std::string older = check_fsr_generation(3);
   require(older.starts_with("3.1."), "asking for FSR 3 ran another version");

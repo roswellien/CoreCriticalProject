@@ -34,6 +34,12 @@ _STRICT_VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][
 _LEGACY_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?')
 _SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 _COMMIT = re.compile(r'[0-9a-f]{40}')
+_FIDELITYFX_FILES = frozenset((
+    'resources/fidelityfx/amd_fidelityfx_loader_vk.dll',
+    'resources/fidelityfx/amd_fidelityfx_upscaler_vk.dll',
+    # AMD's licence allows the DLLs only together with its notice.
+    'licenses/fidelityfx/license.md',
+))
 _EXPLOSION_RESOURCES = frozenset((
     'resources/blast-sheets/dust_burst.mw3h',
     'resources/blast-sheets/fireball_dome.mw3h',
@@ -278,6 +284,8 @@ def _validate_schema2_manifest(manifest, runtime, version, minimum_launcher_vers
 
     if 'enhanced-explosions' in capabilities and not _EXPLOSION_RESOURCES.issubset(manifest_files):
         raise ValueError('Schema 2 enhanced-explosions runtime is missing declared explosion resources')
+    if 'fsr-upscaling' in capabilities and not _FIDELITYFX_FILES.issubset(manifest_files):
+        raise ValueError("Schema 2 fsr-upscaling runtime is missing AMD's FidelityFX files")
 
     if RUNTIME_VERSION_PATH not in manifest_files:
         raise ValueError('Schema 2 MW3-RE runtime is missing pinned metadata/runtime-version.txt')

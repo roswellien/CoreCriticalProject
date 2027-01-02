@@ -91,6 +91,10 @@ VkDeviceSize temporal_object_stride_{0};
 
 // temporal_motion.comp writes five images. Vulkan only guarantees four per stage.
 static constexpr std::uint32_t kMotionStorageImages = 5;
+static std::uint32_t storage_image_limit(const VkPhysicalDeviceProperties &properties) {
+  const std::uint32_t limit_for_test = storage_image_limit_for_test.load();
+  return limit_for_test ? limit_for_test : properties.limits.maxPerStageDescriptorStorageImages;
+}
 VkDescriptorSetLayout temporal_motion_set_layout_{};
 VkPipelineLayout temporal_motion_layout_{};
 VkPipeline temporal_motion_pipeline_{};
@@ -394,11 +398,7 @@ void init_temporal() {
     VkPhysicalDeviceProperties temporal_props{};
     f.vkGetPhysicalDeviceProperties(gpu, &temporal_props);
     temporal_object_validity_max_range_ = temporal_props.limits.maxStorageBufferRange;
-    const std::uint32_t limit_for_test = storage_image_limit_for_test.load();
-    const std::uint32_t storage_image_limit =
-        limit_for_test ? limit_for_test
-                       : temporal_props.limits.maxPerStageDescriptorStorageImages;
-    if (storage_image_limit < kMotionStorageImages)
+    if (storage_image_limit(temporal_props) < kMotionStorageImages)
       throw std::runtime_error("Temporal inputs require at least 5 compute storage images");
     if (use_native_geometry) {
       if (temporal_props.limits.maxPerStageDescriptorStorageBuffers < 3)
