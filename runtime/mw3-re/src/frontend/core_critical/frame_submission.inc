@@ -419,10 +419,13 @@ static std::size_t packet_bytes(const vk::Scene &scene) {
   return checked_packet_total(packet_byte_terms(scene));
 }
 static std::uint64_t packet_height_bytes(const vk::Scene &scene) {
+  // Thousands of draws share a few bindings, and a repeated binding adds nothing to the
+  // total. So pass each on once: copying its shared_ptr for every draw was slow.
+  static thread_local PointerSet listed_bindings; // Kept between calls, one per thread.
+  listed_bindings.clear();
   std::vector<std::shared_ptr<const mw34::materials::HeightBinding>> bindings;
-  bindings.reserve(scene.draws.size());
   for (const auto &draw : scene.draws)
-    if (draw.height_binding)
+    if (draw.height_binding && listed_bindings.insert(draw.height_binding.get()))
       bindings.push_back(draw.height_binding);
   return mw34::materials::height_binding_bytes(bindings);
 }

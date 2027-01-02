@@ -43,7 +43,7 @@ class PointerSet {
     // The entry holding the address, or the empty entry where it belongs.
     Entry &find(const void *address) {
         // Addresses of blocks share their low bits; the multiplication spreads the
-        // others over the top bits, which choose the starting entry.
+        // others over the upper half, which chooses the starting entry.
         const auto mixed = std::uint64_t(reinterpret_cast<std::uintptr_t>(address)) *
                            0x9e3779b97f4a7c15ULL;
         const std::size_t last = entries_.size() - 1;
