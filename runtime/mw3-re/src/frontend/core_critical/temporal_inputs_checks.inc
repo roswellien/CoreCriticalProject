@@ -5106,7 +5106,7 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
       }
 
       // 3c. Unlit gpu_vertices draws (sun_eligible = false, no temporal_identity)
-      // in record_temporal_mask_pass(): must bind a compatible set 1 via
+      // in replay_temporal_draws(): must bind a compatible set 1 via
       // temporal_model_vert_ without Vulkan validation errors when following an
       // object-motion draw in the same pass, with an only-object control.
       {
