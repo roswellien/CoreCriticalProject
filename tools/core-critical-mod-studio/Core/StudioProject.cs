@@ -116,6 +116,8 @@ public abstract class StudioProject
         return kind switch
         {
             ProjectKind.Mech => MechProject.OpenDetected(pinnedFolder),
+            ProjectKind.Map => MapProject.OpenDetected(pinnedFolder),
+            ProjectKind.Campaign => CampaignProject.OpenDetected(pinnedFolder),
             _ => throw new NotSupportedException(
                 $"Opening {kind.ToString().ToLowerInvariant()} projects is not supported yet.")
         };
@@ -182,6 +184,7 @@ public abstract class StudioProject
     {
         try
         {
+            MapProject.RequireWithinSizeLimit(handle, relativeName);
             return JsonFieldWriter.Parse(ProjectFileAccess.ReadAllBytes(handle), relativeName).Model;
         }
         catch (JsonException error)
@@ -294,6 +297,124 @@ public abstract class StudioProject
                         + "project.json or campaign.json.");
                 }
                 break;
+        }
+    }
+
+    /// <summary>One file a project creation wrote, with the exact bytes it wrote.</summary>
+    internal sealed record CreatedFile(string RelativePath, byte[] WrittenBytes);
+
+    /// <summary>
+    /// Refuses a by-name creation whose folder already exists in any form, even as an empty
+    /// folder that appeared meanwhile. By name the folder is always
+    /// &lt;work folder&gt;/&lt;kind folder&gt;/&lt;name&gt;, so at most the project folder and the
+    /// kind's subfolder may be missing: the work folder itself is never created again here.
+    /// </summary>
+    internal static void RequireFreshProjectFolder(
+        string folder, bool requireNewFolder, ProjectFileAccess.PinnedDirectoryPrefix prefix)
+    {
+        if (!requireNewFolder) return;
+        if (prefix.TargetExists || File.Exists(folder))
+            throw new IOException(
+                $"A project with this name already exists: {folder}. Choose another name.");
+        if (prefix.MissingSegments.Count > 2)
+            throw new IOException(
+                $"The work folder is no longer there, so \"{folder}\" can't be created. "
+                + "Choose the work folder again.");
+    }
+
+    /// <summary>
+    /// Removes only what a failed project creation made: its files, but only while their
+    /// bytes are still the ones written; then its subfolders from the deepest up; then the
+    /// folders the creation made, each only while empty. Everything goes through the
+    /// ancestor pin that <paramref name="createdPrefix"/> still holds, so the path can't be
+    /// swapped for a link meanwhile, every leaf is opened without following reparse points,
+    /// and a replaced file or folder is never deleted. Every cleanup error is swallowed, so
+    /// it can't hide the original failure.
+    /// </summary>
+    internal static void RemoveFailedCreation(
+        ProjectFileAccess.PinnedDirectoryPrefix createdPrefix,
+        IReadOnlyList<CreatedFile> writtenFiles,
+        IReadOnlyList<string>? createdSubfolders = null)
+    {
+        var ancestor = createdPrefix.ExistingAncestor;
+        var created = createdPrefix.MissingSegments;
+        try
+        {
+            var filesDeepestFirst = writtenFiles
+                .OrderByDescending(file =>
+                    file.RelativePath.Count(character => character == Path.DirectorySeparatorChar))
+                .ThenByDescending(file => file.RelativePath, StringComparer.Ordinal);
+            foreach (var file in filesDeepestFirst)
+                DeleteUnder(ancestor, created, file.RelativePath,
+                    (parent, leaf) => ProjectFileAccess.DeleteLeafIfBytesMatch(
+                        parent, leaf, file.WrittenBytes));
+            if (createdSubfolders is not null)
+            {
+                var deepestFirst = createdSubfolders
+                    .OrderByDescending(relative =>
+                        relative.Count(character => character == Path.DirectorySeparatorChar))
+                    .ThenByDescending(relative => relative, StringComparer.Ordinal);
+                foreach (var relative in deepestFirst)
+                    DeleteUnder(ancestor, created, relative,
+                        (parent, leaf) => ProjectFileAccess.DeleteEmptyDirectoryLeaf(parent, leaf));
+            }
+            // The folders the creation made, from the deepest up, each only while empty.
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    if (i == 0)
+                    {
+                        ProjectFileAccess.DeleteEmptyDirectoryLeaf(ancestor, created[0]);
+                    }
+                    else
+                    {
+                        using var parent = ProjectFileAccess.TryPinSubdirectory(
+                            ancestor, created.Take(i).ToList(), allowMissing: true);
+                        if (parent is not null)
+                            ProjectFileAccess.DeleteEmptyDirectoryLeaf(parent, created[i]);
+                    }
+                }
+                catch (Exception)
+                {
+                    // A cleanup step must never hide the original failure.
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // A cleanup step must never hide the original failure.
+        }
+
+        // Pins the parent of relativePath below the still-held ancestor and deletes the
+        // leaf there; a missing or linked segment just skips the step.
+        static void DeleteUnder(
+            ProjectFileAccess.PinnedDirectory ancestor,
+            IReadOnlyList<string> created,
+            string relativePath,
+            Action<ProjectFileAccess.PinnedDirectory, string> delete)
+        {
+            try
+            {
+                var directories = created.ToList();
+                var parent = Path.GetDirectoryName(relativePath);
+                if (parent is not null)
+                    directories.AddRange(parent.Split(
+                        Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries));
+                if (directories.Count == 0)
+                {
+                    delete(ancestor, Path.GetFileName(relativePath));
+                    return;
+                }
+                using var pinned = ProjectFileAccess.TryPinSubdirectory(
+                    ancestor, directories, allowMissing: true);
+                if (pinned is not null)
+                    delete(pinned, Path.GetFileName(relativePath));
+            }
+            catch (Exception)
+            {
+                // A cleanup step must never hide the original failure.
+            }
         }
     }
 }

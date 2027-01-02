@@ -523,3 +523,39 @@ function Invoke-NativePreviewVerifier {
         throw "LauncherChecks --verify-native-preview failed for $RuntimeDirectory (exit $LASTEXITCODE)"
     }
 }
+
+function Assert-Mech3AxReleaseInputs {
+    # Stops before any signing or building when the programs can't be shipped with their
+    # licence, notices and source. mech3ax_package.py checks the archive's files again later.
+    param(
+        [Parameter(Mandatory = $true)][string]$PinsPath,
+        [AllowEmptyString()][string]$Archive,
+        [AllowEmptyString()][string]$SourceZip,
+        [AllowEmptyString()][string]$LibraryNotices
+    )
+    if (!$Archive -or !$SourceZip -or !$LibraryNotices) {
+        throw 'IncludeModStudio requires -Mech3AxArchive, -Mech3AxSource and -Mech3AxNotices: ' +
+            'the original Mech3AX archive, its source ZIP and its library notices'
+    }
+    foreach ($inputFile in @($Archive, $SourceZip, $LibraryNotices)) {
+        if (!(Test-Path -LiteralPath $inputFile -PathType Leaf)) {
+            throw "Missing Mech3AX input file: $inputFile"
+        }
+    }
+    $pins = Get-Content -LiteralPath $PinsPath -Raw | ConvertFrom-Json
+    foreach ($entry in $pins.files) {
+        if (!$entry.sha256) { throw "mech3ax.json has no sha256 for $($entry.name) yet" }
+    }
+    $sideFiles = @(
+        @{ Key = 'source_zip'; Path = $SourceZip },
+        @{ Key = 'library_notices'; Path = $LibraryNotices }
+    )
+    foreach ($sideFile in $sideFiles) {
+        $pinned = $pins.($sideFile.Key).sha256
+        if (!$pinned) { throw "mech3ax.json has no sha256 for $($sideFile.Key) yet" }
+        $hash = (Get-FileHash -LiteralPath $sideFile.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $pinned) {
+            throw "$($sideFile.Path) does not match the $($sideFile.Key) checksum in mech3ax.json"
+        }
+    }
+}

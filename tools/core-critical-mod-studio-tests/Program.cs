@@ -28,6 +28,7 @@ if (args is [ThemeChecks.Argument, "studio"]) return await ThemeChecks.RunStudio
 var root = Path.Combine(Path.GetTempPath(), "ModStudioChecks-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 int passed = 0;
+var failedChecks = new List<string>();
 WpfTestApplication? wpf = null;
 try
 {
@@ -41,6 +42,97 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("the folder for a new project",
+        () => NewProjectFolderChecks.Run(Folder("new-project-folder")));
+    Check("the work folder and projects by name", WorkFolderChecks.Run);
+    Check("a texture can be loaded again", MapViewChecks.RunTextures);
+    await CheckAsync("the map ground is drawn again after leaving the section",
+        () => wpf.RunAsync("Ground after leaving",
+            application => MapDrawingChecks.RunLeavingAsync(application, Folder("map-draw-leave")),
+            TimeSpan.FromSeconds(60)));
+    await CheckAsync("the map ground is drawn after a brush stroke",
+        () => wpf.RunAsync("Ground after a stroke",
+            application => MapDrawingChecks.RunStrokeAsync(application, Folder("map-draw-stroke")),
+            TimeSpan.FromSeconds(60)));
+    Check("prepared map data", () => MapViewChecks.RunData(Folder("map-data")));
+    Check("map ground, camera and picking", () =>
+    {
+        MapViewChecks.RunGround();
+        MapViewChecks.RunCamera();
+        MapViewChecks.RunSavedView();
+        MapViewChecks.RunPicking();
+    });
+    await CheckAsync("the isometric view turns with a fixed tilt",
+        () => wpf.RunAsync("Isometric view",
+            _ => MapViewChecks.RunIsometricTurnAsync(), TimeSpan.FromSeconds(30)));
+    Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
+    Check("placing, moving, copying and deleting map objects",
+        () => MapEditorChecks.RunEditing(Folder("map-editing")));
+    Check("terrain brushes", SculptChecks.RunBrushes);
+    Check("terrain heights in a project", SculptChecks.RunSaving);
+    Check("a stroke is one undo step and takes its objects along",
+        () => SculptChecks.RunEditing(Folder("terrain-editing")));
+    Check("mission goals", () => MapMissionChecks.RunGoals(Folder("map-goals")));
+    Check("triggers are labelled by their action", MapMissionChecks.RunTriggerLabels);
+    Check("the briefing's limits", () => MapMissionChecks.RunBriefingLimits());
+    await CheckAsync("the mission tab",
+        () => wpf.RunAsync("Mission tab",
+            application => MapMissionChecks.RunPanelAsync(application, Folder("map-ui-mission")),
+            TimeSpan.FromSeconds(30)));
+    Check("the player's mech loadout", () => MapLoadoutChecks.RunDocument(Folder("map-loadout")));
+    Check("the stock values of a loadout", () => MapLoadoutChecks.RunStock(Folder("map-stock")));
+    await CheckAsync("map loadout bridge replies",
+        () => MapLoadoutChecks.RunBridgeAsync(Folder("map-loadout-bridge")));
+    await CheckAsync("the player's mech panel",
+        () => wpf.RunAsync("Loadout panel",
+            application => MapLoadoutChecks.RunPanelAsync(application, Folder("map-ui-loadout")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("a lancemate's name stays in its map",
+        () => wpf.RunAsync("Loadout of another map",
+            application => MapLoadoutChecks.RunOtherMapAsync(application, Folder("map-ui-lance")),
+            TimeSpan.FromSeconds(30)));
+    Check("a map's own lighting", () => MapLightingChecks.RunDocument(Folder("map-lighting")));
+    Check("the sun stands where the game has it", MapLightingChecks.RunDirection);
+    Check("every lighting field has a name", () => MapLightingChecks.RunNames());
+    await CheckAsync("the light tab",
+        () => wpf.RunAsync("Light tab",
+            application => MapLightingChecks.RunPanelAsync(application, Folder("map-ui-light")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("lighting follows the base",
+        () => wpf.RunAsync("Lighting of a base",
+            application => MapLightingChecks.RunBaseChangeAsync(application, Folder("map-ui-base")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("an old preset's lighting is corrected once",
+        () => wpf.RunAsync("Corrected lighting",
+            application => MapLightingChecks.RunCorrectionAsync(
+                application, Folder("map-ui-corrected")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the ground tab checks each stroke",
+        () => wpf.RunAsync("Ground tab",
+            application => SculptChecks.RunPanelAsync(application, Folder("terrain-ui")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map packs are built, checked and forgotten after an edit",
+        () => MapExportChecks.RunExportAsync(Folder("map-export")));
+    Check("only the installed map's own mission starts", MapExportChecks.RunChooseMission);
+    await CheckAsync("a map counts as running only when the log shows it",
+        () => MapExportChecks.RunLogAsync(Folder("map-log")));
+    await CheckAsync("a refused map stays installed and doesn't start",
+        () => MapExportChecks.RunPlayAsync(Folder("map-play")));
+    string? notRun = null;
+    if (MapExportChecks.FindRealGame() is { } realGame)
+        await CheckAsync("the real game uses a map that Studio installed",
+            () => MapExportChecks.RunRealGameAsync(
+                Folder("map-real-game"), AppContext.BaseDirectory, realGame));
+    else
+        notRun = "the real game uses a map that Studio installed";
+    Check("settings shared between sections",
+        () => MapViewChecks.RunSettings(Folder("map-settings")));
+    await CheckAsync("map bridge replies",
+        () => MapViewChecks.RunBridgeAsync(Folder("map-bridge")));
+    await CheckAsync("map view loads, fails, cancels and ignores late answers",
+        () => wpf.RunAsync("Map view", _ => MapViewChecks.RunPanelAsync(Folder("map-view")),
+            TimeSpan.FromSeconds(30)));
+    Check("map project document model, history, rules and import", () => MapProjectChecks.Run(Folder("map-project")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
@@ -66,6 +158,7 @@ try
     Check("blend import preflight before the bridge", BlendPreflight);
     Check("cancellation versus bridge deadline status", CancellationStatus);
     Check("installed and source tool layouts", LayoutModes);
+    Check("the Mech3AX folder choice", Mech3AxChoice);
     Check("normalized scene and version, size and vertex limits", SceneLimits);
     Check("source normalization and Z-up to Y-up display frame", ViewFrameChecks);
     Check("top-level field edits follow converter constraints", FieldEdits);
@@ -102,8 +195,109 @@ try
     await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
     await CheckAsync("install cancellation, launch argv, warnings and pack order stay session-local", InstallTransactionContract);
     await CheckAsync("Studio observes delayed and faulted sessions and disposes exactly once", StudioSessionObservation);
-    Console.WriteLine($"Mod Studio checks: {passed} passed.");
-    return 0;
+    Check("campaign project round trip, edits and validation",
+        () => CampaignChecks.RunProject(Folder("campaign-project")));
+    await CheckAsync("campaign bridge arguments, response validation and errors",
+        () => CampaignChecks.RunBridgeAsync(Folder("campaign-bridge")));
+    await CheckAsync("campaign exports and install-and-test hooks",
+        () => CampaignChecks.RunExportsAndInstallAsync(Folder("campaign-exports")));
+    await CheckAsync("campaign rail switching, layout and saved-only controls",
+        () => wpf.RunAsync("Campaign rail", CampaignSectionChecks.CheckRailAndLayout,
+            TimeSpan.FromSeconds(20)));
+    await CheckAsync("campaign editing, map missions, validation and odd JSON round-trip",
+        () => wpf.RunAsync("Campaign editing",
+            _ => CampaignSectionChecks.CheckProjectEditingAndPersistence(
+                Folder("campaign-ui-edit")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign save prompts, failed open and section switching",
+        () => wpf.RunAsync("Campaign switching",
+            _ => CampaignSectionChecks.CheckSwitchingAndSavePrompts(
+                Folder("campaign-ui-switch")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign export, install, cancel, failure and late-result handling",
+        () => wpf.RunAsync("Campaign export/install",
+            application => CampaignSectionChecks.CheckExportAndInstallLifecycle(
+                application, Folder("campaign-ui-export")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section opens a map project and shows its notes",
+        () => wpf.RunAsync("Map open",
+            application => MapSectionChecks.CheckOpen(application, Folder("map-ui-open")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section shows an error's message and its technical details",
+        () => wpf.RunAsync("Map error details",
+            application => MapSectionChecks.CheckErrorDetails(application, Folder("map-ui-error")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section edits each field with live rule errors",
+        () => wpf.RunAsync("Map fields",
+            application => MapSectionChecks.CheckFieldEditsAndErrors(
+                application, Folder("map-ui-fields")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map undo and redo from buttons, menu and keys, and the list after undo",
+        () => wpf.RunAsync("Map undo/redo",
+            application => MapSectionChecks.CheckUndoRedo(application, Folder("map-ui-undo")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map view follows the base and is saved with the project",
+        () => wpf.RunAsync("Map view and project",
+            application => MapSectionChecks.CheckMapView(application, Folder("map-ui-view")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map objects are edited from the map, the list and the keys",
+        () => wpf.RunAsync("Map object editing",
+            application => MapSectionChecks.CheckObjectEditing(application, Folder("map-ui-edit")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the export tab lists what it would leave out",
+        () => wpf.RunAsync("Map export tab",
+            application => MapExportChecks.RunPanelAsync(application, Folder("map-ui-export")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map object list filter",
+        () => wpf.RunAsync("Map filter",
+            application => MapSectionChecks.CheckListFilter(application, Folder("map-ui-filter")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("new map for each layout and base, with dialog cancels and a failed create",
+        () => wpf.RunAsync("Map new",
+            application => MapSectionChecks.CheckNewMap(application, Folder("map-ui-new")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the New Map dialog",
+        () => wpf.RunAsync("New Map dialog", _ => MapSectionChecks.CheckNewMapWindow(),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the question about a project that is already in the folder",
+        () => wpf.RunAsync("Open existing project dialog",
+            _ => MapSectionChecks.CheckOpenExistingWindow(), TimeSpan.FromSeconds(30)));
+    await CheckAsync("the work folder setup and the new-project windows",
+        () => wpf.RunAsync("Work folder windows",
+            WorkFolderWindowChecks.Run,
+            TimeSpan.FromSeconds(60)));
+    await CheckAsync("map import with its cancels and failures",
+        () => wpf.RunAsync("Map import",
+            application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section asks about unsaved changes before any dialog",
+        () => wpf.RunAsync("Map save question",
+            application => MapSectionChecks.CheckSaveQuestion(application, Folder("map-ui-saveq")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("switching between mech, campaign and map projects in both directions",
+        () => wpf.RunAsync("Map switching",
+            application => MapSectionChecks.CheckSwitching(application, Folder("map-ui-switch")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("closing with a map project open",
+        () => wpf.RunAsync("Map closing",
+            application => MapSectionChecks.CheckClosing(application, Folder("map-ui-close")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section automation names and minimum-size layout",
+        () => wpf.RunAsync("Map layout",
+            application => MapSectionChecks.CheckAutomationNamesAndMinSize(
+                application, Folder("map-ui-layout")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("no key changes a map while it is exported",
+        () => wpf.RunAsync("Map locked during export",
+            application => MapSectionChecks.CheckLockedDuringExport(
+                application, Folder("map-ui-locked")),
+            TimeSpan.FromSeconds(30)));
+    Check("map support metadata matches the real map_support.json and the templates",
+        () => MapSectionChecks.CheckSupportAgainstRealFile());
+    Console.WriteLine($"Mod Studio checks: {passed} passed, {failedChecks.Count} failed."
+        + (notRun is null ? "" : $" 1 NOT RUN: {notRun} (needs {MapExportChecks.RealGameNeeds})."));
+    foreach (var name in failedChecks) Console.WriteLine($"FAILED: {name}");
+    return failedChecks.Count == 0 ? 0 : 1;
 }
 catch (Exception error)
 {
@@ -186,16 +380,34 @@ void ViewFrameChecks()
 
 void Check(string name, Action action)
 {
-    action();
+    try { action(); }
+    catch (Exception error)
+    {
+        ReportFailure(name, error);
+        return;
+    }
     passed++;
     Console.WriteLine($"PASS {name}");
 }
 
 async Task CheckAsync(string name, Func<Task> action)
 {
-    await action();
+    try { await action(); }
+    catch (Exception error)
+    {
+        ReportFailure(name, error);
+        return;
+    }
     passed++;
     Console.WriteLine($"PASS {name}");
+}
+
+// The other checks still run after a failure, so that one run shows everything that is broken.
+void ReportFailure(string name, Exception error)
+{
+    failedChecks.Add(name);
+    Console.WriteLine($"FAIL {name}");
+    Console.WriteLine(error);
 }
 
 string Folder(string name)
@@ -568,7 +780,7 @@ async Task WindowExportLifecycle()
     var inputs = new LauncherInputs(new LauncherSettings(), fixture.Stock, Path.Combine(root, "runtime.exe"));
     await wpf!.RunAsync("WPF export/install fixture", async application =>
     {
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         // A check that fails with unsaved edits must not wait for a person to answer.
         window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
         var section = window.MechEditor;
@@ -819,7 +1031,7 @@ async Task WindowEditorFeedback()
     {
         // Initialize the real WPF controls without Show/Loaded: no render device,
         // tool discovery, picker or message box is involved.
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         // Closing with the edits this check leaves behind must not wait for a person to answer.
         window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
         var section = window.MechEditor;
@@ -933,7 +1145,7 @@ async Task WindowMalformedProjectData()
     var project = MechProject.Open(folder);
     await wpf!.RunAsync("WPF malformed-data fixture", async _ =>
     {
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         // A check that fails with unsaved edits must not wait for a person to answer.
         window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
         var section = window.MechEditor;
@@ -1129,6 +1341,8 @@ void LayoutModes()
     Require(installed.IsInstalled && installed.InstallRoot == install
         && installed.ToolsRoot == tools
         && installed.PythonExecutable == python, "Installed layout used the wrong root.");
+    Require(installed.ShippedMech3AxPath == Path.Combine(tools, "third-party", "mech3ax"),
+        "The shipped Mech3AX path is not under Tools/ModTools/third-party/mech3ax.");
     File.Delete(python);
     Expect<FileNotFoundException>(() => ModStudioLayout.Discover(app));
 
@@ -1146,6 +1360,47 @@ void LayoutModes()
     Require(discovered.TemplatePath == Path.Combine(source, "games", "mw3", "mod-tools",
         "templates", "hatamoto-26t"), "Template layout is wrong.");
     Expect<FileNotFoundException>(() => ModStudioLayout.Discover(executableDirectory, () => null));
+}
+
+void Mech3AxChoice()
+{
+    var settingsFile = Path.Combine(Folder("mech3ax-settings"), "settings.json");
+    var settings = new ModStudioSettings(settingsFile);
+
+    // No folder set and no shipped copy: today's message stays.
+    var none = MapTools.ResolveMech3Ax(settings, null);
+    Require(none is { Folder: null, Problem: not null }
+        && none.Problem.Contains("File › Set Mech3AX…", StringComparison.Ordinal),
+        "A checkout without the shipped folder lost the old message.");
+    var incomplete = Folder("incomplete-mech3ax");
+    File.WriteAllText(Path.Combine(incomplete, "unzbd.exe"), "authored fixture");
+    Require(MapTools.ResolveMech3Ax(settings, incomplete).Problem is not null,
+        "An incomplete shipped folder was accepted.");
+
+    // The shipped copy is the default while no folder is set.
+    var shipped = Folder("shipped-mech3ax");
+    File.WriteAllText(Path.Combine(shipped, "unzbd.exe"), "authored fixture");
+    File.WriteAllText(Path.Combine(shipped, "rezbd.exe"), "authored fixture");
+    var choice = MapTools.ResolveMech3Ax(settings, shipped);
+    Require(choice is { Folder: not null, Problem: null } && choice.Folder == shipped,
+        "The shipped copy is not the default Mech3AX folder.");
+
+    // A set folder wins over the shipped copy.
+    var own = Folder("own-mech3ax");
+    File.WriteAllText(Path.Combine(own, "unzbd.exe"), "authored fixture");
+    File.WriteAllText(Path.Combine(own, "rezbd.exe"), "authored fixture");
+    settings.Mech3Ax = own;
+    Require(MapTools.ResolveMech3Ax(settings, shipped).Folder == own,
+        "A set folder did not win over the shipped copy.");
+
+    // A set folder that lost its programs is reported, names the menu and is not switched.
+    var broken = Folder("broken-mech3ax");
+    settings.Mech3Ax = broken;
+    var problem = MapTools.ResolveMech3Ax(settings, shipped);
+    Require(problem is { Folder: null, Problem: not null }
+        && problem.Problem.Contains("unzbd.exe", StringComparison.Ordinal)
+        && problem.Problem.Contains("File › Set Mech3AX…", StringComparison.Ordinal),
+        "A broken set folder was not reported in plain words with the menu name.");
 }
 
 void SceneLimits()

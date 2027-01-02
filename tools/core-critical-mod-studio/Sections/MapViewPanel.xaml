@@ -1,0 +1,52 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.MapViewPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:viewer="clr-namespace:CoreCriticalModStudio.Viewer">
+    <DockPanel>
+        <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <ComboBox x:Name="ModeSelector" Width="110" Margin="0,0,8,4" SelectedIndex="0"
+                      SelectionChanged="ModeSelected" AutomationProperties.Name="Map view"
+                      ToolTip="Top (T), 3D (O) or Isometric (I). Isometric: turn it with the right mouse button; the tilt stays the same."
+                      Style="{StaticResource StudioComboBox}">
+                <ComboBoxItem Content="Top" />
+                <ComboBoxItem Content="3D" />
+                <ComboBoxItem Content="Isometric"
+                              ToolTip="Isometric (I): turn it with the right mouse button; the tilt stays the same." />
+            </ComboBox>
+            <Button x:Name="FitButton" Content="Show whole map" Click="FitWholeMap" Padding="10,4"
+                    Margin="0,0,8,4" AutomationProperties.Name="Show whole map"
+                    Style="{StaticResource StudioButton}" />
+            <CheckBox x:Name="PictureSwitch" Content="Show the game's mission map"
+                      Click="PictureSwitched" VerticalAlignment="Center" Margin="0,0,12,4"
+                      Foreground="{StaticResource BrushInk}"
+                      ToolTip="Lays the map that the player sees in the game over the ground. It covers only the original mission's area. (M)"
+                      AutomationProperties.Name="Show the game's mission map" />
+            <TextBlock x:Name="PointerText" VerticalAlignment="Center" Margin="0,0,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="Pointer position" />
+        </WrapPanel>
+        <Border x:Name="MessagePanel" DockPanel.Dock="Top" Padding="10,8" Margin="0,0,0,6"
+                BorderThickness="1" BorderBrush="{StaticResource BrushRule}" Visibility="Collapsed">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal"
+                            VerticalAlignment="Center">
+                    <Button x:Name="SetMech3AxButton" Content="Set Mech3AX…" Click="SetMech3AxClicked"
+                            Padding="10,4" Margin="8,0,0,0" AutomationProperties.Name="Set Mech3AX"
+                            Style="{StaticResource StudioButton}" />
+                    <Button x:Name="RetryButton" Content="Try again" Click="RetryClicked"
+                            Padding="10,4" Margin="8,0,0,0"
+                            AutomationProperties.Name="Load the ground again"
+                            Style="{StaticResource StudioButton}" />
+                    <Button x:Name="CancelButton" Content="Cancel" Click="CancelClicked"
+                            Padding="10,4" Margin="8,0,0,0"
+                            AutomationProperties.Name="Cancel loading the ground"
+                            Style="{StaticResource StudioButton}" />
+                </StackPanel>
+                <TextBlock x:Name="Message" TextWrapping="Wrap" VerticalAlignment="Center"
+                           AutomationProperties.Name="Map view message"
+                           AutomationProperties.LiveSetting="Polite" />
+            </DockPanel>
+        </Border>
+        <viewer:MapViewport x:Name="View" AutomationProperties.Name="Map" MinHeight="120" />
+    </DockPanel>
+</UserControl>

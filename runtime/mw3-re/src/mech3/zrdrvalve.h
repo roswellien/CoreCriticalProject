@@ -61,6 +61,8 @@ class ValveHooks : public zgame::Unported {
   virtual void mission_abort() { unported("0x0048f730", {0x6098d0}); }     // -> 0x0048f9e0 on the missions
   virtual void mission_complete() { unported("0x0048f710", {0x6098d0}); }  // empty: a report only
   virtual float game_time() { return 0; }  // [0x0060991c], silent
+  // Ours (#1020): use the same HUD line as objective completion, with literal text.
+  virtual void message(const char* text);
 };
 ValveHooks& valve_hooks();
 void set_valve_hooks(ValveHooks* h);
@@ -114,6 +116,10 @@ struct ValveDef {
   NameList names;          // +0xb8  "namelist" (name ...)
   uint8_t flags = 0;       // +0xc4  bit 0 any_nonzero, 1 any_zero, 2 all_nonzero, 3 all_zero
 
+  // Ours (#1020): owned separately from the original record's fields.
+  std::optional<std::string> message;
+  int32_t message_value = 0;
+
   ValveDef* parse(zrdr::Node* value, const char* name);  // 0x004e2330
 };
 
@@ -139,6 +145,7 @@ struct ValveAction : Reaction {
     Sound = 0x5cd458, SoundOnce = 0x5cd468, Anim = 0x5cd478, AnimOnce = 0x5cd488, Scan = 0x5cd498,
     Mission = 0x5cd4a8, Destroy = 0x5cd4b8, Shutdown = 0x5cd4c8, SetTeam = 0x5cd4d8, Attack = 0x5cd4e8,
     Teleport = 0x5cd4f8, Update = 0x5cd508, Timer = 0x5cd518, DelayUpdate = 0x5cd528,
+    Message = 0,  // Ours (#1020): no original vtable address.
   };
   explicit ValveAction(Kind k) : kind(k) {}
   Kind kind;
@@ -155,6 +162,15 @@ struct AnimAction : ValveAction {   // 0x004e30f0 / 0x004e3150
   void fire(Valve& v) override;     // 0x004e3120 / 0x004e3180
   Handle anim = 0;                  // +0x04
   int32_t value;                    // +0x08
+};
+
+// Ours (#1020): retain the text after the reader releases its shared parse target.
+struct MessageAction : ValveAction {
+  MessageAction(const std::string& text, int32_t value);
+  void fire(Valve& valve) override;
+  std::string text;
+  int32_t value;
+  bool shown = false;
 };
 // 0x004e31c0 (0x18 bytes): one of the brain's switches set (scan_aim +0x98,
 // scan_hit +0x9c, scan_time +0xa0, canleave +0x3c, 0x004d9c20..0x004d9ca0).

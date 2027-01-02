@@ -16,8 +16,10 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 
 For a separate source-preview installation, follow
 [Mod Tools setup](../../../docs/setup-mod-tools.md). `launchers\Setup Mod Tools.cmd` at the
-package root selects your own game and Mech3AX folders and creates an isolated
-Python environment. Preview geometry and exported game-derived archives remain
+package root selects your own game folder and creates an isolated
+Python environment; Mech3AX v0.7.0-rc3 ships in the package under
+`third-party/mech3ax`, so no converter download is needed. Preview geometry and
+exported game-derived archives remain
 local; see the setup guide for Studio's additional prerequisites.
 
 Launch the editor using the launcher shortcut:
@@ -413,6 +415,47 @@ the Hatamoto model renders correctly or that the native game reaches Instant Act
 pack active. For the attended check, import a fitted candidate, map both LODs, convert,
 export and install. Record the result in Instant Action.
 
+### The work folder
+
+Mod Studio asks for a work folder the first time it starts. It makes `Mechs`, `Maps`, `Campaigns` and
+`Content` in it, and changes nothing that is already there. After that, every new project only needs a
+name, and Studio makes its folder in the matching one. **Choose another folder…** puts one project
+somewhere else. **Skip** keeps the old way, where you choose a folder for each project. **File >
+Settings…** changes the work folder later; your existing projects stay where they are.
+
+The folder must be on a local NTFS drive, outside the launcher, its packs and the game. Studio warns
+about OneDrive and about less than 5 GB of free space, but lets you use the folder.
+
+### Campaigns
+
+**File > New project > Campaign…** makes a campaign project: `campaign.json`, plus a `studio.json`
+with `type: campaign`. A campaign is an ordered list of missions, and each mission is one that an
+**installed** map pack provides. Adding a mission straight from a map project is not available yet;
+export and install the map first.
+
+- **Map changes:** a mission records its map pack's version and a fingerprint of the installed
+  `pack.json`. When the installed map differs, **Check** names the mission, and **Accept map
+  update** moves it to the installed copy. A missing map, mission or world build script is also named.
+- **Export** writes a checked `.mw3pack` into `build/campaign-<UTC timestamp>/`. The pack holds only
+  the campaign. It lists its map packs in `dependencies` and as `needs=` rows, so the game loads them
+  first, and players must install them too.
+- **The campaign ID** is the pack ID and the campaign file's name. Saved pilots are kept under it, so
+  changing it starts new saves.
+- **Saved, not used in game yet:** mission titles, briefing text, next missions, branch conditions,
+  salvage and the pilot roster stay in the project and are not put in the pack.
+- **Author and description** always go in `pack.json`. They go in the campaign file only when the
+  runtime reports that it accepts them; otherwise Export says they were left out.
+- **Install and play** installs through the launcher's pack installer, then starts the game at the
+  campaign's pilot screen (`--entry <id>~<id> --entry-play`). Studio does not confirm that the game
+  got there.
+
+A mission is refused when two installed packs declare its world, because the game would use only one
+of them. Loose mods in the player's own `mods` folder are not checked.
+
+The commands behind these buttons are `campaign-maps`, `campaign-validate`, `campaign-build` and
+`campaign-check` in [`studio_bridge.py`](studio_bridge.py). Automated checks use small placeholder
+maps, so they prove the pack's contents and rules, not that a mission plays.
+
 ### Installer upgrades and recovery
 
 Normal launcher builds include Mod Studio, shared Planner Python and the Mod Tools
@@ -445,6 +488,49 @@ In source mode, Mod Studio walks up from its executable directory to locate
 local Blender 4.2–5.x executable with **Set Blender…**: the path is stored per computer in
 `%LOCALAPPDATA%\MW3Remaster\ModStudio\settings.json`, never in the project's `studio.json`
 (a shared project could otherwise name any executable for import to run).
+
+### Make a map
+
+The **Map** section edits map projects, the same `project.json` that the browser map editor and
+[`pack_builder.py`](pack_builder.py) use. Saving keeps every field that the Studio doesn't show.
+
+1. **File > Set Mech3AX…** chooses a different Mech3AX folder, once per computer. The
+   copy shipped with the Mod Tools (`third-party/mech3ax`) is used by default, so
+   nothing needs to be set. The launcher must already know where your original game is.
+2. **File > New project > Map…** starts a map on one of the game's base operations. **Map demo…**
+   opens a copy of a small example. **Import map…** reads a file that the browser editor saved.
+3. The first time you use a base, its ground is read from your game. That takes a few minutes. The
+   result is kept on your computer, under the launcher's data folder, and is never part of a project.
+4. Choose an object under **Place** and click the ground. Drag objects to move them, or type exact
+   values under **Object**. The list marks each object that the game doesn't use yet, and why.
+5. **Export > Check** lists what stops an export. **Export without these** leaves those objects out
+   of the pack only; the project keeps them.
+6. **Install and play** installs the pack and starts the game on your map. Studio then follows the
+   game's log, and says that the map is running only when the log shows that it has loaded.
+
+Three more tabs change the map itself:
+
+- **Ground** raises, lowers, smooths, flattens and roughens the ground with a brush. Objects that
+  stand on the ground move with it. After each stroke Studio checks the ground as the export would.
+  Points that can't be exported are marked, and **Put these points back** removes them.
+- **Light** sets the sun, sky, haze, fog and weather. A map without its own light keeps that of its
+  base map. The map view shows the sun, its colour and the sky, but not fog, haze or rain.
+- **Mission** lists the goals, the briefing text and the triggers. A goal's target is every enemy,
+  a trigger or one object: select the object on the map and choose **Use selected**.
+
+| Key | What it does |
+|---|---|
+| T, O, I | Top, 3D and isometric view |
+| Tab | Switches between top and 3D while the map has the focus |
+| F | Shows the selected objects |
+| M | Shows or hides the mission map picture |
+| [, ] | Makes the ground brush smaller or larger |
+| Ctrl+D, Delete | Copies or deletes the selected objects |
+| Esc | Stops placing or a brush stroke, or clears the selection |
+| Ctrl+Z, Ctrl+Y | Undo and redo |
+
+What the game uses is listed in one file,
+[`editor/core/map_support.json`](editor/core/map_support.json). Studio's labels come from it.
 
 ## Ground rules for every mod tool
 

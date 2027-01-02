@@ -195,6 +195,21 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p test_welded_terrain.py -v)
     set_tests_properties(welded_terrain_export PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME map_pack_world
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p "test_map_pack_*.py" -v)
+    set_tests_properties(map_pack_world PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME pack_builder
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_pack_builder.py -v)
+    set_tests_properties(pack_builder PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    # Without test_config_paths, which needs an installed game.
+    add_test(NAME studio_packager
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -t games/mw3/mod-tools/tests -p test_packager.py
+            -k test_package_studio -k test_extracted -k test_programs -v)
+    set_tests_properties(studio_packager PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/games/mw3/mod-tools")
     add_test(NAME terrain_detail_carving
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p test_terrain_detail.py -v)

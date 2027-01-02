@@ -20,6 +20,8 @@ TOOLS_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = TOOLS_ROOT.parents[2]
 
 sys.path.insert(0, str(TOOLS_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "tools/release"))
+import mech3ax_package
 from editor.config import tool_directory
 from editor.core.mech_emission import EMISSION_MODULES
 
@@ -32,6 +34,18 @@ def clean_copytree(src: Path, dst: Path, ignore_patterns=None):
     if ignore_patterns is None:
         ignore_patterns = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".git*")
     shutil.copytree(src, dst, ignore=ignore_patterns, dirs_exist_ok=True)
+
+
+def check_mech3ax(tool_folder: Path, pins_path: Path) -> None:
+    """Refuse a folder that holds the programs without everything their licence asks for."""
+    try:
+        mech3ax_package.verify(tool_folder, pins_path=pins_path)
+    except mech3ax_package.PinError as error:
+        raise ValueError(
+            f"Mech3AX can't be packaged from {tool_folder}: {error} The two programs may only be "
+            "passed on together with their licence, notices and source, as "
+            "tools/release/mech3ax_package.py stages them."
+        ) from error
 
 
 def download_python_embed(target_dir: Path) -> bool:
@@ -144,7 +158,8 @@ FEATURES INCLUDED:
 - 24-Hour Atmosphere, Lighting & Dynamic Weather Studio (MW34ENV1)
 - MechLab In-Game Drop Loadout & Hardpoint Compiler (reader.zbd)
 - Multi-Mission Branching Campaign Builder & Standalone Launcher
-- Built-in Mech3AX binary packers (unzbd.exe, rezbd.exe)
+- Built-in Mech3AX binary packers (unzbd.exe, rezbd.exe; their own licence,
+  notices and source are in the bin folder)
 
 DISTRIBUTING YOUR MODS:
 - Click "Export for Distribution" in the Studio to generate a .zip
@@ -160,8 +175,15 @@ SYSTEM REQUIREMENTS:
     dest_file.write_text(readme_content, encoding="utf-8")
 
 
-def package_studio(mode: str = "standalone", version: str = "1.0.0", output_dir: Path = None) -> Path:
+def package_studio(mode: str = "standalone", version: str = "1.0.0", output_dir: Path = None,
+                   mech3ax_pins: Path = mech3ax_package.PINS) -> Path:
     """Build the portable distribution package."""
+    # Checked before an earlier package is deleted.
+    tool_src = tool_directory()
+    has_mech3ax = any((tool_src / name).is_file() for name in ("unzbd.exe", "rezbd.exe"))
+    if has_mech3ax:
+        check_mech3ax(tool_src, mech3ax_pins)
+
     if output_dir is None:
         output_dir = PROJECT_ROOT / "dist"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -190,14 +212,13 @@ def package_studio(mode: str = "standalone", version: str = "1.0.0", output_dir:
         clean_copytree(mods_src, staging_dir / "mods/map-packs")
         print(f"[Packaging] Bundled default map packs from {mods_src}")
 
-    # 3. Copy binaries (unzbd.exe, rezbd.exe)
+    # 3. Copy Mech3AX with its licence, notices and source
     bin_dir = staging_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    tool_src = tool_directory()
-    if (tool_src / "unzbd.exe").is_file():
-        shutil.copy2(tool_src / "unzbd.exe", bin_dir / "unzbd.exe")
-        shutil.copy2(tool_src / "rezbd.exe", bin_dir / "rezbd.exe")
-        print(f"[Packaging] Copied unzbd.exe and rezbd.exe from {tool_src} into bin/")
+    if has_mech3ax:
+        for tool_file in sorted(tool_src.iterdir()):
+            shutil.copy2(tool_file, bin_dir / tool_file.name)
+        print(f"[Packaging] Copied Mech3AX with its licence and source from {tool_src} into bin/")
     else:
         print("[Packaging] Warning: unzbd.exe / rezbd.exe not found; check path.")
 
@@ -235,7 +256,10 @@ def main():
     args = parser.parse_args()
 
     out_p = Path(args.output_dir) if args.output_dir else None
-    package_studio(mode=args.mode, version=args.version, output_dir=out_p)
+    try:
+        package_studio(mode=args.mode, version=args.version, output_dir=out_p)
+    except ValueError as error:
+        sys.exit(f"[Packaging] {error}")
 
 
 if __name__ == "__main__":

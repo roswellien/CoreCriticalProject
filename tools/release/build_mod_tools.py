@@ -2,7 +2,9 @@
 
 No recursive packaging: new game files, exports, geometry and caches cannot
 enter this archive just because they appeared beside the editor's source.
-This creates a review candidate only; it does not publish a GitHub release.
+The Mech3AX programs enter only from the archive given on the command line,
+through the checked pins in mech3ax.json. This creates a review candidate
+only; it does not publish a GitHub release.
 """
 
 from __future__ import annotations
@@ -11,11 +13,18 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path(__file__).with_name("mod-tools-files.json")
 ARCHIVE_NAME = "mw3-mod-tools-source-preview-2026-10-21.zip"
+
+# The Mech3AX programs ship in the ZIP from the local archive, never from Git.
+_RELEASE_DIR = Path(__file__).resolve().parent
+if str(_RELEASE_DIR) not in sys.path:
+    sys.path.insert(0, str(_RELEASE_DIR))
+import mech3ax_package  # noqa: E402
 
 
 def package_entries(root: Path, manifest: Path = MANIFEST) -> dict[str, bytes]:
@@ -37,14 +46,28 @@ def package_entries(root: Path, manifest: Path = MANIFEST) -> dict[str, bytes]:
     return entries
 
 
-def build(output_dir: Path, *, root: Path = ROOT, manifest: Path = MANIFEST) -> Path:
+def build(output_dir: Path, *, root: Path = ROOT, manifest: Path = MANIFEST,
+          mech3ax_archive: Path | None = None, mech3ax_source: Path | None = None,
+          mech3ax_notices: Path | None = None, mech3ax_pins: Path | None = None) -> Path:
     """Write a fresh source ZIP, content inventory and SHA-256 checksum file.
 
     Explicit inputs and third-party pins are checked before creating the ZIP.
+    The Mech3AX programs come from the given archive and are pinned in
+    mech3ax.json (tests pass their own pins); they land under third-party/mech3ax/ like in an install.
     Sorted entries, fixed timestamps and file-mode metadata make repeated builds
     reproducible with the same inputs/tooling. Outputs remain review candidates;
     this function neither uploads them nor asserts editor/gameplay readiness.
     """
+    missing = [
+        flag for flag, value in (
+            ("--mech3ax-archive", mech3ax_archive),
+            ("--mech3ax-source", mech3ax_source),
+            ("--mech3ax-notices", mech3ax_notices),
+        )
+        if value is None
+    ]
+    if missing:
+        raise ValueError("Required Mech3AX inputs are missing: " + ", ".join(missing))
     entries = package_entries(root, manifest)
     # Verify third-party source identities, not just the presence of a notice.
     browser_dir = "games/mw3/mod-tools/editor/web/static/js/"
@@ -52,6 +75,14 @@ def build(output_dir: Path, *, root: Path = ROOT, manifest: Path = MANIFEST) -> 
     for item in provenance["files"]:
         if hashlib.sha256(entries[browser_dir + item["file"]]).hexdigest() != item["sha256"]:
             raise ValueError(f"Third-party file changed: {item['file']}")
+    pins_path = Path(mech3ax_pins) if mech3ax_pins is not None else mech3ax_package.PINS
+    for relative, data in mech3ax_package.collect(
+        Path(mech3ax_archive), Path(mech3ax_source), Path(mech3ax_notices),
+        pins_path=pins_path,
+    ).items():
+        if relative in entries:
+            raise ValueError(f"Duplicate package input: {relative}")
+        entries[relative] = data
     inventory = {
         "schema_version": 1,
         "package": "Mod Tools source preview; no game runtime or game content",
@@ -87,9 +118,28 @@ def main() -> int:
         required=True,
         help="Fresh local candidate folder, normally under reports/",
     )
+    parser.add_argument(
+        "--mech3ax-archive",
+        type=Path,
+        required=True,
+        help="The original mech3ax-v0.7.0-rc3-windows.zip archive, by path",
+    )
+    parser.add_argument(
+        "--mech3ax-source",
+        type=Path,
+        required=True,
+        help="The Mech3AX source ZIP for the pinned commit",
+    )
+    parser.add_argument(
+        "--mech3ax-notices",
+        type=Path,
+        required=True,
+        help="The list of Rust libraries built into the Mech3AX programs",
+    )
     args = parser.parse_args()
     try:
-        print(build(args.output_dir))
+        print(build(args.output_dir, mech3ax_archive=args.mech3ax_archive,
+                    mech3ax_source=args.mech3ax_source, mech3ax_notices=args.mech3ax_notices))
         return 0
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Package build failed: {error}\n")

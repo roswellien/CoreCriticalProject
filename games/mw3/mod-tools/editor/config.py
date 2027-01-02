@@ -17,6 +17,9 @@ DEFAULT_TOOL_DIR = PROJECT_ROOT / (
     "local/tools/mech3ax-v0.7.0-rc3-windows/" "mech3ax-v0.7.0-rc3-x86_64-pc-windows-msvc"
 )
 
+# The copy that comes with the Mod Tools. tools/release/mech3ax.json lists its files.
+SHIPPED_TOOL_DIR = PROJECT_ROOT / "third-party" / "mech3ax"
+
 
 def settings_path() -> Path:
     """An override permits isolated setup/tests without changing live settings."""
@@ -118,13 +121,16 @@ def set_game_directory(path: Path) -> bool:
 
 
 def tool_directory() -> Path:
-    """Return the externally supplied Mech3AX executable directory."""
+    """Return the chosen Mech3AX folder, or the copy that comes with the tools."""
     configured = load_settings().get("mech3ax_dir")
     if configured:
         return Path(configured).resolve()
 
-    # Check for bundled bin directory (e.g. in packaged standalone distribution)
-    package_bin = (Path(__file__).resolve().parents[2] / "bin").resolve()
+    if (SHIPPED_TOOL_DIR / "unzbd.exe").is_file():
+        return SHIPPED_TOOL_DIR.resolve()
+
+    # package_studio.py puts the programs in bin/, beside the editor/ folder of this file.
+    package_bin = (Path(__file__).resolve().parents[1] / "bin").resolve()
     if (package_bin / "unzbd.exe").is_file():
         return package_bin
 

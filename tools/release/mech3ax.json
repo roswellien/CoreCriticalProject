@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "package": "Mech3AX",
+  "version": "v0.7.0-rc3",
+  "platform": "x86_64-pc-windows-msvc",
+  "licence": "EUPL-1.2",
+  "source_commit": "cbb838fd8b628417abe61dee6132c350a2375f33",
+  "archive_folder": "mech3ax-v0.7.0-rc3-x86_64-pc-windows-msvc",
+  "notice_sha256": "14f8a7f62d0549d4ba0a3347aeabf3fce9cfe4791eceaa1367614fd92233282a",
+  "source_zip": {
+    "name": "mech3ax-v0.7.0-rc3-source.zip",
+    "sha256": "cc3e72744fb3b12ad3440ea89b7ebe9dd3d92f638fcb3d9c2198d312cd1b3829"
+  },
+  "library_notices": {
+    "name": "mech3ax-v0.7.0-rc3-library-notices.html",
+    "sha256": "09afeec8cb13a7fda62e7679305e5e87fa463a96ee0d0fbdae91648a373c1366"
+  },
+  "files": [
+    {
+      "archive_name": "unzbd.exe",
+      "name": "unzbd.exe",
+      "sha256": "51cb49e53323b8d5a2f12fce3929c6aad134d72287f2545db9847626f1a20f0a"
+    },
+    {
+      "archive_name": "rezbd.exe",
+      "name": "rezbd.exe",
+      "sha256": "ea4d569ace35aaee699bd45f78e73c9c9b988d53a167400f167389c7318f99d1"
+    },
+    {
+      "archive_name": "LICENSE",
+      "name": "LICENSE",
+      "sha256": "0227f5ce4eb0740513c352986694540bf71751e54409c4c3c189dc00e4b50c52"
+    },
+    {
+      "archive_name": "README.md",
+      "name": "README.md",
+      "sha256": "9d7c410efb4ac17eece01eeab8f657fd8852ce1852e2de06b1c2d488c8767a35"
+    }
+  ]
+}

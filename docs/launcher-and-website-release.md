@@ -107,8 +107,15 @@ For an MW3-RE runtime-only update with no new launcher or installer:
      -SigningKey '<external update-signing PEM>' -KeyId '<trusted-key-id>' `
      -WindowsSignTool '<path to signtool.exe>' `
      -SigningDlib '<external Azure signing Dlib>' `
-     -SigningMetadata '<external Azure signing metadata>'
+     -SigningMetadata '<external Azure signing metadata>' `
+     -Mech3AxArchive '<path to mech3ax-v0.7.0-rc3-windows.zip>' `
+     -Mech3AxSource '<path to mech3ax-cbb838fd8b628417abe61dee6132c350a2375f33.zip>' `
+     -Mech3AxNotices 'tools/release/mech3ax-library-notices.html'
    ```
+
+   The three Mech3AX files are needed whenever the Mod Studio is included, which is the
+   default. `tools/release/mech3ax.json` holds their checksums. The build stops if one is
+   missing or different.
 
    The orchestrator pre-signs `NativePreview` once with
    `sign_native_preview.ps1` (which signs unsigned PE binaries via
