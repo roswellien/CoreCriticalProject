@@ -90,12 +90,52 @@ std::vector<BeforeDraw> g_before_draw;
 // the list in that order, so the i-th live object3d's record is found here
 // without a map lookup while the list has not changed (5,600 nodes in c2m1).
 // Emptied when a record goes (forget), as a freed node's address may come back.
-std::vector<std::pair<const Node*, Record*>> g_order;
+struct OrderedNode {
+  const Node* node;
+  Record* record;
+  const void* data;  // the node's data at that record(); only to load it early
+};
+std::vector<OrderedNode> g_order;
+
+// Nodes, their data and their records lie all over memory, so record, apply and restore would
+// spend most of their time waiting for each node to arrive. Instead they ask for the one this
+// many places ahead. Of 6, 12 and 24, 12 and 24 were the fastest (measured with 5,600 nodes).
+constexpr std::size_t kNodesAhead = 12;
+
+// Asks the processor to have this memory at hand soon. Only a hint: it reads nothing, and an
+// address that has since been freed does no harm.
+void load_early(const void* start, std::size_t bytes) {
+  // Memory arrives in whole lines. The start need not be on the edge of one, so go by lines.
+  constexpr std::uintptr_t kCacheLine = 64;
+  const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(start);
+  const std::uintptr_t end = first + bytes;
+  for (std::uintptr_t line = first - first % kCacheLine; line < end; line += kCacheLine) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(reinterpret_cast<const void*>(line));
+#endif
+  }
+}
+
+void load_node_early(const OrderedNode& later) {
+  constexpr std::size_t kNodeFields = 0x40;     // class, flags and sphere flag
+  constexpr std::size_t kTransformsEnd = 0x90;  // of the object3d data: flags, local, world
+  load_early(later.node, kNodeFields);
+  load_early(&later.node->data, sizeof later.node->data);
+  load_early(later.data, kTransformsEnd);
+}
+
+// For record and apply, which are about to handle the i-th live object3d.
+void load_ahead_with_record(std::size_t i) {
+  if (i + kNodesAhead >= g_order.size()) return;
+  const OrderedNode& later = g_order[i + kNodesAhead];
+  load_node_early(later);
+  load_early(later.record, sizeof *later.record);
+}
 
 // The record of the i-th live object3d on list 6 (record's order), else from
 // the map; null for a node with none.
 Record* find_record(const Node* node, std::size_t i) {
-  if (i < g_order.size() && g_order[i].first == node) return g_order[i].second;
+  if (i < g_order.size() && g_order[i].node == node) return g_order[i].record;
   auto found = g_records.find(node);
   return found == g_records.end() ? nullptr : &found->second;
 }
@@ -396,7 +436,17 @@ void start_subtree_at_current(const Node* node) {
   }
 }
 
-bool same_matrix(const float a[12], const float b[12]) { return std::memcmp(a, b, kMatrixBytes) == 0; }
+// The same bytes, as memcmp would say. Written out because the compiler makes a library call of
+// that memcmp, and this runs several times for every node in every drawn frame.
+bool same_matrix(const float a[12], const float b[12]) {
+  constexpr int kWords = kMatrixBytes / sizeof(uint64_t);
+  uint64_t words_a[kWords], words_b[kWords];
+  std::memcpy(words_a, a, kMatrixBytes);
+  std::memcpy(words_b, b, kMatrixBytes);
+  uint64_t differing_bits = 0;
+  for (int i = 0; i < kWords; ++i) differing_bits |= words_a[i] ^ words_b[i];
+  return differing_bits == 0;
+}
 
 float distance(const float a[12], const float b[12]) {
   const float dx = a[9] - b[9], dy = a[10] - b[10], dz = a[11] - b[11];
@@ -491,7 +541,7 @@ void record() {
   // longer on it is dropped: a whole scene can go without node_slot_free (a
   // mission's pools reset), and its node addresses may be handed out again.
   ++g_pass;
-  std::vector<std::pair<const Node*, Record*>> order;
+  std::vector<OrderedNode> order;
   order.reserve(g_order.size());
   std::vector<const Node*> shown_again_nodes;
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
@@ -501,9 +551,10 @@ void record() {
       continue;
     }
     if (!is_live_object3d(node)) continue;
+    load_ahead_with_record(order.size());
     Record* known = find_record(node, order.size());
     Record& r = known ? *known : g_records[node];
-    order.emplace_back(node, &r);
+    order.push_back({node, &r, node->data});
     r.pass = g_pass;
     const Transforms now = read_transforms(node);
     // A hidden node keeps the transform it was hidden with, and the game may
@@ -653,6 +704,7 @@ void apply(float alpha) {
     }
     if (!is_live_object3d(node)) continue;
     const Transforms now = read_transforms(node);
+    load_ahead_with_record(g_before_draw.size());
     Record* known = find_record(node, g_before_draw.size());
     BeforeDraw& b = g_before_draw.emplace_back();
     b.node = node;
@@ -693,7 +745,10 @@ void apply(float alpha) {
 }
 
 void restore() {
-  for (const BeforeDraw& b : g_before_draw) {
+  for (std::size_t i = 0; i < g_before_draw.size(); ++i) {
+    // g_before_draw has one entry for each of g_order's, while the list has not changed.
+    if (i + kNodesAhead < g_order.size()) load_node_early(g_order[i + kNodesAhead]);
+    const BeforeDraw& b = g_before_draw[i];
     Node* node = b.node;
     if (!is_live_object3d(node)) continue;
     if (b.blended) {

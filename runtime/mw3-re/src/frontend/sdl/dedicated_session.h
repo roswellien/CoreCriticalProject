@@ -154,6 +154,9 @@ class DedicatedSession {
   znet::DedicatedRoundLoad round_load_for(void* peer) const;
   // Frees the places whose pilots have been away for too long.
   void free_expired_places(uint32_t now_ms);
+  // Frees the place of a pilot who is away, which can then not return to it. False if no
+  // place is held for this pilot.
+  bool free_held_place(uint32_t pilot_id);
   // The round is over: its places and return keys are worth nothing any more.
   void end_round(uint64_t generation);
   // The next change to the running round's places, false when none.

@@ -3320,6 +3320,10 @@ private:
       if (effects_settings.enabled && fx.params[0] > 0) {
         init_tiled();
         mw34::tiled::ViewBudget budget{tiledRange, tiledListAlignment};
+        float wrap_rounding = 0;
+        for (const auto &draw : s.draws)
+          wrap_rounding = std::max(
+              wrap_rounding, mw34::tiled::wrap_rounding(draw.producer_view.wrap_offset));
         for (size_t at = 0; at < s.draws.size(); ++at) {
           const auto &d = s.draws[at];
           if (s.hud || s.frontend_canvas || d.sky || !sun_lit(d))
@@ -3373,6 +3377,7 @@ private:
                   },
                   report_affine_fallback))
             continue;
+          camera = mw34::tiled::without_wrap(camera, d.producer_view.wrap_offset);
           const auto &projection = d.model ? d.model->projection : d.sun_tl->projection;
           // Malformed per-draw projection: draw without local effect lights, bounded
           // warning, never end the game. ~0u is the index every unlit draw uses.
@@ -3381,9 +3386,10 @@ private:
                   v, tiledDrawViews[at], ~0u, tiledProjectionFallbackReported,
                   camera, projection, width, height, rw, rh))
             continue;
+          v.depth[2] = wrap_rounding;
           auto found =
               std::find_if(tiledFrameViews.begin(), tiledFrameViews.end(), [&](const auto &prior) {
-                return std::memcmp(&prior, &v, sizeof(v)) == 0;
+                return mw34::tiled::same_view(prior, v);
               });
           if (found != tiledFrameViews.end()) {
             tiledDrawViews[at] = unsigned(found - tiledFrameViews.begin());
@@ -3475,9 +3481,18 @@ private:
           }
           height_uniform(s, draw, draw_heights[at], u);
           if (skyEyeValid) {
-            const auto &e =
-                draw.sun_tl && !draw.sky ? draw.sun_tl->camera_world : skyEye;
-            u.sky_eye = {e[3], e[7], e[11], 1};
+            const bool has_own_eye = draw.sun_tl && !draw.sky;
+            if (has_own_eye) {
+              const auto &eye = draw.sun_tl->camera_world;
+              u.sky_eye = {eye[3], eye[7], eye[11], 1};
+            } else {
+              u.sky_eye = {skyEye[3], skyEye[7], skyEye[11], 1};
+              // A repeated map block is seen from the moved camera, as its TL draws are. Sky
+              // draws are not: they take their camera from a neighbouring draw.
+              if (draw.model)
+                for (unsigned axis = 0; axis < 3; ++axis)
+                  u.sky_eye[axis] += draw.producer_view.wrap_offset[axis];
+            }
           }
           if (draw.sky)
             u.extra[3] = 1.f + float(draw.sky);
@@ -3517,6 +3532,8 @@ private:
               normal_map && normal_map->pack == mw34::texture_staging::Pack16::r8g8_normal ? 1.f
                                                                                           : 0.f;
           s.emissions.apply(draw.emission_index, u);
+          const auto &wrap = draw.producer_view.wrap_offset;
+          u.wrap_offset = {wrap[0], wrap[1], wrap[2], 0};
           if (tiledDrawViews[at] == allEffectLights) {
             u.tiled_lights = {0, 0, 0, 2};
             ++tiled_all_light_draws_last;
@@ -5468,16 +5485,21 @@ private:
       for (const auto &o : s.order)
         if (!o.clear && !view[o.index])
           view[o.index] = first_view;
+      // The scene's own eye, without the move a repeated map block was drawn with.
+      const auto use_eye_of = [&](const Draw &draw, const std::array<float, 12> &camera_world) {
+        skyEye = camera_world;
+        for (unsigned axis = 0; axis < 3; ++axis)
+          skyEye[axis * 4 + 3] -= draw.producer_view.wrap_offset[axis];
+        skyEyeValid = true;
+      };
       for (const auto &d : s.draws) {
         if (d.sun_tl) {
-          skyEye = d.sun_tl->camera_world;
-          skyEyeValid = true;
+          use_eye_of(d, d.sun_tl->camera_world);
           break;
         }
         if (d.model && (d.model->world || d.model->sun_eligible)) {
           if (const auto eye = model_camera_world(*d.model)) {
-            skyEye = *eye;
-            skyEyeValid = true;
+            use_eye_of(d, *eye);
             break;
           }
         }

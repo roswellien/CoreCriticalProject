@@ -355,7 +355,7 @@ void collect_shadows(int32_t count, const float n[3]) {
   }
   float ground[kClipVerts][2];
   for (int32_t c = casters.count - 1; c >= 0; --c) {
-    const ShadowCaster& s = *casters.list[c];
+    ShadowCaster& s = *casters.list[c];
     if (lowest > s.box_max[1]) continue;  // the whole polygon above the caster's top
     const float f0 = n[0] * s.slope_cam[0], f1 = n[1] * s.slope_cam[1], f2 = n[2] * s.slope_cam[2];
     const float f01 = f0 + f1;
@@ -403,6 +403,7 @@ void collect_shadows(int32_t count, const float n[3]) {
       const float v = ground[i][1] - z0;
       uv[i].v = v * s.scale[1];
     }
+    shadow_use_image(&s);
     out.texture[out.count] = s.texture;
     if (++out.count >= kShadowSets) return;
   }
