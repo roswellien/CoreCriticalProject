@@ -129,6 +129,16 @@ struct CoreCriticalAssets {
   // Ours (#1283): brightens the 3D world for players who struggle with dark
   // scenes: "off", "low", "medium" or "high" (--cc-night-visibility).
   std::string night_visibility = "off";
+  // Ours (#869): draws the world smaller and rebuilds it at full size from several
+  // frames (--cc-upscaler off|fsr). It replaces the anti-aliasing of --cc-aa, which
+  // still says what to use when the upscaler cannot run on this computer.
+  std::string upscaler = "off";
+  // native, quality, balanced or performance (--cc-upscale-mode).
+  std::string upscale_mode = "quality";
+  // 0 off to 1 strongest; unset lets the upscaler choose (--cc-upscale-sharpness).
+  std::optional<float> upscale_sharpness;
+  // Take FSR 3.1 even where FSR 4 would run (--cc-fsr-version 3).
+  bool fsr3_only = false;
   // Ours (#1287): lights every outdoor campaign and Training mission as daytime
   // and raises interiors to near daylight (--cc-daytime-lighting 1). Needs
   // dynamic lighting; visual only.
@@ -166,6 +176,7 @@ struct CoreCriticalAssets {
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit &&
            !performance_monitor_explicit && night_visibility == "off" && !daytime_lighting &&
+           upscaler == "off" &&
            enhanced_explosions_catalog.empty() && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&

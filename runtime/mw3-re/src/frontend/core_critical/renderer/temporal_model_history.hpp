@@ -6,9 +6,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <span>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mw34::temporal {
@@ -19,6 +20,9 @@ namespace mw34::temporal {
 // and prepared skin identity. Never keyed by draw order or raw pointer alone.
 struct ModelObjectKey {
   std::uint32_t view_role{};   // 0 = MainWorld, 1 = WorldZoom
+  // The recorded pose is model-to-camera, not model-to-world. The cockpit sits so close to the eye
+  // that world coordinates would round its motion by a visible part of a pixel.
+  bool camera_space{};
   std::uint32_t kind{};        // 1 = native GPU, 2 = prepared GPU, 3 = prepared cockpit
   std::uintptr_t node{};
   std::uint64_t node_life{};
@@ -36,33 +40,36 @@ struct ModelObjectKey {
   }
 
   bool operator==(const ModelObjectKey &other) const noexcept {
-    return view_role == other.view_role && kind == other.kind && node == other.node &&
+    return view_role == other.view_role && camera_space == other.camera_space &&
+           kind == other.kind && node == other.node &&
            node_life == other.node_life && node_serial == other.node_serial &&
            source_revision == other.source_revision && load_epoch == other.load_epoch &&
            geometry_key == other.geometry_key && geometry_hash == other.geometry_hash &&
            model_ptr == other.model_ptr && sub_index == other.sub_index &&
            skin_key == other.skin_key;
   }
+};
 
-  bool operator<(const ModelObjectKey &other) const noexcept {
-    if (view_role != other.view_role) return view_role < other.view_role;
-    if (kind != other.kind) return kind < other.kind;
-    if (node != other.node) return node < other.node;
-    if (node_life != other.node_life) return node_life < other.node_life;
-    if (node_serial != other.node_serial) return node_serial < other.node_serial;
-    if (source_revision != other.source_revision) return source_revision < other.source_revision;
-    if (load_epoch != other.load_epoch) return load_epoch < other.load_epoch;
-    if (geometry_key != other.geometry_key) return geometry_key < other.geometry_key;
-    if (geometry_hash != other.geometry_hash) return geometry_hash < other.geometry_hash;
-    if (model_ptr != other.model_ptr) return model_ptr < other.model_ptr;
-    if (sub_index != other.sub_index) return sub_index < other.sub_index;
-    return skin_key < other.skin_key;
+// Mixes only the fields that tell one frame's objects apart. Keys that differ in another field
+// share a bucket, and operator== still keeps them separate.
+struct ModelObjectKeyHash {
+  std::size_t operator()(const ModelObjectKey &key) const noexcept {
+    const std::uint64_t fields[]{key.node,      key.node_life, key.geometry_key,
+                                 key.model_ptr, key.skin_key,  key.node_serial,
+                                 (std::uint64_t(key.sub_index) << 8) | (key.kind << 2) |
+                                     (key.view_role << 1) | std::uint64_t(key.camera_space)};
+    std::uint64_t hash = 0;
+    for (const std::uint64_t field : fields) {
+      hash = (hash ^ field) * 0x9E3779B97F4A7C15ULL; // 2^64 / golden ratio
+      hash ^= hash >> 32;
+    }
+    return std::size_t(hash);
   }
 };
 
 struct ModelPoseSnapshot {
   std::uint64_t frame{};
-  std::array<float, 12> world{}; // 3x4 dot-product rows (matching ModelInstance::sun_world)
+  std::array<float, 12> world{}; // 3x4 rows: ModelInstance::sun_world, or camera if camera_space
   std::vector<mw34::skinning::Bone> bones;
   bool ambiguous{};
 };
@@ -104,6 +111,13 @@ enum class ModelLookupStatus : std::uint8_t {
   bone_count_mismatch,
 };
 
+// The number an object has on the GPU during one frame. `frame_numbering` names the frame's
+// numbering, so that a number left over from an earlier frame is recognised as stale.
+struct ModelObjectNumber {
+  std::uint64_t frame_numbering{};
+  std::uint32_t id{};
+};
+
 // Per-drawn-frame history of moving GPU model poses (model-to-world + optional
 // skinning bone palette), owned by the Vulkan backend and committed atomically
 // with camera history completion.
@@ -129,10 +143,10 @@ public:
       return report(ModelLookupStatus::nonfinite_pose);
     }
 
-    auto &storage = ensure_storage();
-    auto [it, inserted] = storage.pending.emplace(key, ModelPoseSnapshot{});
-    auto &pending_entry = it->second;
-    if (inserted) {
+    auto &entry = ensure_storage()[key];
+    auto &pending_entry = entry.pending;
+    if (!entry.has_pending) {
+      entry.has_pending = true;
       pending_entry.world = curr_world;
       pending_entry.bones.assign(curr_bones.begin(), curr_bones.end());
       pending_entry.ambiguous = false;
@@ -146,10 +160,9 @@ public:
     if (expected_prev_frame == 0u)
       return report(ModelLookupStatus::no_prev_frame);
 
-    const auto prev_it = storage.completed.find(key);
-    if (prev_it == storage.completed.end())
+    if (!entry.has_completed)
       return report(ModelLookupStatus::missing_key);
-    const auto &prev = prev_it->second;
+    const auto &prev = entry.completed;
     if (prev.ambiguous)
       return report(ModelLookupStatus::ambiguous_prev);
     if (prev.frame != expected_prev_frame)
@@ -162,7 +175,18 @@ public:
   }
 
   void reject_pending(const ModelObjectKey &key) {
-    ensure_storage().pending[key].ambiguous = true;
+    auto &entry = ensure_storage()[key];
+    entry.has_pending = true;
+    entry.pending.ambiguous = true;
+  }
+
+  // Where the renderer keeps this frame's GPU number of an object it has observed, or null.
+  // Valid until the next commit() or clear().
+  ModelObjectNumber *object_number(const ModelObjectKey &key) noexcept {
+    if (!storage_)
+      return nullptr;
+    const auto it = storage_->find(key);
+    return it == storage_->end() ? nullptr : &it->second.number;
   }
 
   const ModelObjectKey *unique_previous_key_for_diagnostics(
@@ -171,8 +195,9 @@ public:
     if (!storage_)
       return nullptr;
     const ModelObjectKey *match = nullptr;
-    for (const auto &[candidate, pose] : storage_->completed) {
-      if (candidate.view_role != key.view_role ||
+    for (const auto &[candidate, entry] : *storage_) {
+      if (!entry.has_completed || candidate.view_role != key.view_role ||
+          candidate.camera_space != key.camera_space ||
           candidate.kind != key.kind ||
           candidate.geometry_key != key.geometry_key ||
           candidate.model_ptr != key.model_ptr ||
@@ -192,8 +217,8 @@ public:
   bool pending_unambiguous(const ModelObjectKey &key) const noexcept {
     if (!storage_)
       return false;
-    const auto it = storage_->pending.find(key);
-    return it != storage_->pending.end() && !it->second.ambiguous;
+    const auto it = storage_->find(key);
+    return it != storage_->end() && it->second.has_pending && !it->second.pending.ambiguous;
   }
 
   // Commits pending poses from `completed_frame` for each view role where
@@ -203,22 +228,26 @@ public:
               const std::array<bool, 2> &view_has_current) noexcept {
     if (!storage_)
       return;
-    // Reuse pending map nodes: completion follows camera-history commit and
-    // must not introduce an allocation failure after its transactional scope.
+    // Swap poses inside the existing entries: completion follows camera-history commit and
+    // must not introduce an allocation failure after its transactional scope. An object seen
+    // every frame also keeps its entry and, once both are large enough, its bone storage.
     auto &storage = *storage_;
-    for (auto it = storage.pending.begin(); it != storage.pending.end();) {
+    for (auto it = storage.begin(); it != storage.end();) {
       const auto &key = it->first;
       auto &entry = it->second;
-      if (completed_frame == 0u || entry.ambiguous || key.view_role >= 2u ||
-          !view_has_current[key.view_role]) {
-        it = storage.pending.erase(it);
-      } else {
-        entry.frame = completed_frame;
-        ++it;
+      const bool keeps_pose = completed_frame != 0u && entry.has_pending &&
+                              !entry.pending.ambiguous && key.view_role < 2u &&
+                              view_has_current[key.view_role];
+      if (!keeps_pose) {
+        it = storage.erase(it);
+        continue;
       }
+      std::swap(entry.completed, entry.pending);
+      entry.completed.frame = completed_frame;
+      entry.has_completed = true;
+      entry.has_pending = false;
+      ++it;
     }
-    storage.completed.swap(storage.pending);
-    storage.pending.clear();
   }
 
   void clear() noexcept {
@@ -226,20 +255,32 @@ public:
   }
 
   std::size_t completed_count() const noexcept {
-    return storage_ ? storage_->completed.size() : 0;
+    return count_entries(&Entry::has_completed);
   }
   std::size_t pending_count() const noexcept {
-    return storage_ ? storage_->pending.size() : 0;
+    return count_entries(&Entry::has_pending);
   }
 
 private:
-  struct Storage {
-    std::map<ModelObjectKey, ModelPoseSnapshot> completed;
-    std::map<ModelObjectKey, ModelPoseSnapshot> pending;
+  struct Entry {
+    ModelPoseSnapshot completed, pending;
+    bool has_completed{}, has_pending{};
+    ModelObjectNumber number;
   };
-  // MSVC's empty std::map allocates a sentinel. Keep even empty histories
+  // Both frames' poses share one entry, so recording a pose also finds the previous one.
+  // References to entries stay valid while others are added.
+  using Storage = std::unordered_map<ModelObjectKey, Entry, ModelObjectKeyHash>;
+  // MSVC's empty container allocates a sentinel. Keep even empty histories
   // allocation-free until an enabled temporal draw supplies a usable pose.
   std::unique_ptr<Storage> storage_;
+
+  std::size_t count_entries(bool Entry::*flag) const noexcept {
+    std::size_t count = 0;
+    if (storage_)
+      for (const auto &item : *storage_)
+        count += item.second.*flag;
+    return count;
+  }
 
   Storage &ensure_storage() {
     if (!storage_)

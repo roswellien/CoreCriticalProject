@@ -421,7 +421,6 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       draw.prepared_model = true;
       apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                              group_load_epoch_, textures_.at(texture).version);
-      draw.sampler |= 0x10000U;
       draw.push.mode[3] = 0; // Preserve prepared smooth-normal orientation.
       // Prepared textures are RGB565 and alpha belongs to the source material,
       // so take alpha from the staged diffuse, which already includes node opacity.
@@ -524,6 +523,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         context.far_z};
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     // Same key as prepare_draw: a fading node blends and skips depth writes.
     draw.key = {blended, 5, 6, 1, 7, !blended, 1, 0};
     // Prepared model draws do not use mode.w for alpha testing.
@@ -546,9 +546,8 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         !draw.height_binding || (source.donor_bones.empty() && !instance->skin);
     if (bridge_config_.temporal_inputs && !blended && reject_reason_allowed &&
         height_temporal_allowed && !source.temporal_animated_screen && !geometry_debug_ &&
-        !context.morphing && !context.overlay && !context.second_pass && producer_view_.present &&
-        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
-         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
+        !context.morphing && !context.overlay && !context.second_pass && has_temporal_view() &&
+        main_camera_motion_allowed(context)) {
       const auto &tid = source.identity.cockpit
                             ? source.identity
                             : (source.temporal_identity.generation ? source.temporal_identity
@@ -560,6 +559,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         mw34::temporal::ModelObjectKey key{};
         key.view_role =
             producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+        key.camera_space = main_camera_pass_;
         key.kind = tid.cockpit ? 3u : 2u;
         key.node = tid.instance ? tid.instance : reinterpret_cast<std::uintptr_t>(context.node);
         key.node_life = life;
@@ -648,9 +648,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
             context.temporal.reject_reason == TemporalReject::Sky
                 ? TemporalReject::Sky
                 : TemporalReject::Overlay);
-      } else if (!producer_view_.present ||
-                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
-                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom) ||
+      } else if (!has_temporal_view() || !main_camera_motion_allowed(context) ||
                  context.temporal.reject_reason == TemporalReject::WrongView) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
       } else if (!reject_reason_allowed) {

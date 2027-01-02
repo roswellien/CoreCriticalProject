@@ -1196,10 +1196,38 @@ void check_gpu_prepared(SDL_Window *window, sdlfe::RendererBackend backend) {
     check_gpu_donor_toes(window, backend);
 }
 
+void check_native_alpha_packet_bytes() {
+    const auto alpha_scene = [&](std::size_t draws, std::size_t distinct) {
+      mw34::vkscene::Scene scene;
+      scene.draws.resize(draws);
+      std::vector<std::shared_ptr<mw34::vkscene::NativeAlphaOutput>> outputs;
+      for (std::size_t i = 0; i < distinct; ++i) {
+        auto output = std::make_shared<mw34::vkscene::NativeAlphaOutput>();
+        output->input.reserve(256);
+        output->input.resize(8);
+        outputs.push_back(std::move(output));
+      }
+      for (std::size_t i = 0; i < draws && distinct; ++i)
+        scene.draws[i].native_alpha = outputs[i % distinct];
+      return cc_mw3_re::testing::packet_byte_breakdown(scene);
+    };
+    const auto no_alpha = alpha_scene(50, 0);
+    const auto one_alpha = alpha_scene(1, 1);
+    const auto shared_alpha = alpha_scene(50, 1);
+    const auto distinct_alpha = alpha_scene(50, 3);
+    require(one_alpha.native_alpha >= 256 * sizeof(std::uint32_t) &&
+                shared_alpha.native_alpha == one_alpha.native_alpha &&
+                distinct_alpha.native_alpha == 3 * one_alpha.native_alpha,
+            "Native alpha input capacity was omitted or charged per draw");
+    require(shared_alpha.total == no_alpha.total + shared_alpha.native_alpha,
+            "The checked packet total omitted native alpha capacity");
+}
+
 // The staging-pressure checks live in their own function so the --materials variants run them
 // (check_local_light_gpu only runs in the default variant). Defined after the producer-view
 // checks because it observes the worker packets.
 void check_local_light_staging(SDL_Window *window, sdlfe::RendererBackend backend) {
+  check_native_alpha_packet_bytes();
   // Per-packet byte accounting: a shared geometry / lit-normal allocation is charged once, however
   // many draws use it, and K distinct allocations are charged K times; the total is the checked sum
   // of the named terms. Counting per draw (the previous behaviour) fails the one-copy check.
@@ -1253,6 +1281,7 @@ void check_local_light_staging(SDL_Window *window, sdlfe::RendererBackend backen
             "A shared raw-fog stream was not charged exactly once");
     require(shared_fog.total == no_fog.total + shared_fog.raw_fog,
             "The packet total left out the raw-fog bytes");
+
   }
   // Local-light packet staging only runs while effect lights are enabled with a catalog and a
   // valid world projection, so set up the same minimal environment as check_local_light_gpu.

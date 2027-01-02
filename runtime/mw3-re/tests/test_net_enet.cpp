@@ -2659,6 +2659,33 @@ struct ReturningClient {
   }
 };
 
+// The operator removes a pilot. Its game must not start its way back by itself, and the
+// key for that is worth nothing. This also works while the connection is lost.
+TEST(net_enet_dedicated_operator_sends_a_pilot_away) {
+  ReturningClient round;
+  EnetTransport& client = *round.client->t;
+  EnetTransport& server = *round.server.t;
+  EXPECT(!server.send_pilot_away(0) && !server.send_pilot_away(round.client_id + 100));
+  EXPECT(server.send_pilot_away(round.client_id));
+  EXPECT(!server.send_pilot_away(round.client_id));
+  EXPECT(pump({&round.server, round.client.get()}, [&] {
+    return round.client->has_event(znet::kSysSessionLost, 0);
+  }));
+  EXPECT(client.round_status().phase == RoundPhase::kNone);
+  EXPECT(!client.start_return(round.ticket));
+
+  ReturningClient lost_round;
+  lost_round.lose_connection();
+  std::vector<znet::Transport::Member> members;
+  EXPECT(pump({&lost_round.server}, [&] {
+    members.clear();
+    lost_round.server.t->players(&members);
+    return members.empty();
+  }));
+  EXPECT(lost_round.server.t->send_pilot_away(lost_round.client_id));
+  EXPECT(!lost_round.server.t->send_pilot_away(lost_round.client_id));
+}
+
 TEST(net_enet_dedicated_client_returns_to_its_round_without_waiting) {
   using std::chrono::milliseconds;
   ReturningClient round;

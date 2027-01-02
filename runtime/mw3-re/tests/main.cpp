@@ -86,6 +86,24 @@ void on_crash(int sig) {
 }  // namespace
 #endif
 
+namespace {
+// Game code may end the process while a test runs: zcls::gamez_abort exits with code 0, as the original game does.
+// Without this check that looks like a pass, although the later tests never ran.
+const char* running_test = nullptr;  // null between tests
+bool summary_printed = false;
+
+void fail_if_exit_came_early() {
+  if (summary_printed) return;
+  if (running_test)
+    std::printf("  FAILED %s ended the test program before the final summary\n", running_test);
+  else
+    std::printf("  FAILED the test program ended outside a test, before the final summary\n");
+  std::fflush(stdout);
+  // The exit code can no longer be changed by returning, and std::exit may not be called again during an exit.
+  std::_Exit(1);
+}
+}  // namespace
+
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define MW3_ASAN 1
@@ -93,6 +111,8 @@ void on_crash(int sig) {
 #endif
 
 int main() {
+  // Registered first, so it runs after the exit steps the tests register (such as removing the scratch folder).
+  std::atexit(fail_if_exit_came_early);
 #if defined(MW3_SDL_TESTS)
   // BT-26: SDL's real joystick backends off before any SDL start, so the tests see their virtual pads only, never a
   // player's pad plugged in (one picked as "the best ranked" was read, and its gyro switched on, once).
@@ -192,8 +212,10 @@ int main() {
     ++ran;
     if (std::getenv("MW3_TEST_TRACE")) std::fprintf(stderr, "start %s\n", t.name);
     const int before = check::failures;
+    running_test = t.name;
     t.fn();
     mech3::forget_launched_mech();  // ours: a server's world does not load while a pilot has one
+    running_test = nullptr;
     if (const std::vector<std::string> what = rekit_test::changed(real); !what.empty()) {
       for (const std::string& w : what) std::printf("  FAILED %s touched a real folder: %s\n", t.name, w.c_str());
       ++check::failures;
@@ -222,5 +244,6 @@ int main() {
   }
   if (left) std::printf("left out on pm: %zu (tests/pm_left_out.h)\n", left);
   std::printf("%zu tests, %d failed checks\n", ran, check::failures);
+  summary_printed = true;
   return check::failures == 0 ? 0 : 1;
 }

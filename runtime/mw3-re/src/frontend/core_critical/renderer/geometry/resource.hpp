@@ -72,11 +72,26 @@ std::shared_ptr<const Resource> register_resource(const float *positions,
                                                   const float *normals, std::uint32_t normal_count,
                                                   const std::vector<Polygon> &polygons);
 
+// One native queue piece. Index ranges refer to immutable registered geometry;
+// vertices charges the native queue budget, including corners added by clipping.
+struct TransparentPiece {
+    std::uint32_t polygon{}, first{}, count{}, vertices{};
+    std::int32_t key{};
+    // Position-only measurement saw a native cut. Even equal source colours
+    // can cross a byte boundary in its separately rounded perspective weights.
+    bool native_colour_clip{};
+};
+
 struct Material {
     // Adapter-local renderer handle, resolved to an owned binding at submission.
     std::int32_t texture{-1};
     std::uint32_t color{0xffffffff};
     std::uint8_t address_u{1}, address_v{1};
+    bool transparent{};
+    // Transparent packets require uniform, already native-packed attributes.
+    // They are not opaque material RGB or unquantized modern fog factors.
+    std::uint32_t specular{0xff000000};
+    bool native_fog{};
 };
 
 struct Fog {
@@ -108,6 +123,12 @@ inline float fog_amount(const Fog &fog, float distance, float height) {
 
 struct Statistics {
     std::uint64_t submitted_models{}, skipped_vertices{}, skipped_polygons{}, unsupported_models{};
+    // Native sorted type-4 queue pieces emitted into a Scene, not source claims.
+    std::uint64_t transparent_gpu_pieces{};
+    std::uint64_t transparent_texture_snapshots{};
+    std::uint64_t direct_model_draws{}, staged_model_draws{};
+    std::uint64_t alpha_fence_waits{}, alpha_host_readbacks{}, alpha_models{}, alpha_batches{},
+        alpha_scenes{};
     std::uint64_t cpu_draw_calls{};
     std::uint64_t cockpit_batches{}; // Ours (#971): HD cockpit draws, decals included.
     // Ours (#598): GPU-expanded screen-2D submissions (counted in partial/gpu, never CPU census).

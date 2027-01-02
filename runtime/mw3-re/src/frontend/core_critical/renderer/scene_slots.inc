@@ -11,11 +11,28 @@
 // shared, because scenes run there one after another: the tiled light lists alone are
 // 171 MiB in C3M6. settle() waits for every set, so a path that is not converted keeps
 // the full wait it always had.
+
+// What the temporal inputs write for one scene or one motion dispatch.
+struct TemporalSlotData {
+  VkDescriptorPool object_pool{};
+  unsigned object_pool_capacity{};
+  Buffer object_ubo, prev_skin;
+  // The replay's own commands: a command pool may not be used by two threads at once.
+  VkCommandPool replay_pool{};
+  VkCommandBuffer replay_commands{};
+  VkDescriptorPool motion_pool{};
+  VkDescriptorSet motion_set{};
+  Buffer motion_ubo, object_validity;
+  // Which allocation of the temporal images motion_set names; 0 when it must be written.
+  std::uint64_t motion_targets{};
+};
 struct SceneSlot {
   VkCommandPool command_pool{};
   VkCommandBuffer command_buffer{};
   VkFence submitted_fence{};
   bool pending{};
+  std::vector<std::shared_ptr<const NativeAlphaOutput>> native_alpha;
+  std::shared_ptr<NativeAlphaArena> native_alpha_arena;
   VkDescriptorPool descriptors{};
   unsigned descriptor_capacity{};
   Buffer vertices, screen_2d, normals, fog, texture_upload, sun, skin, effects, height, fixture_vertices;
@@ -26,12 +43,24 @@ struct SceneSlot {
   Buffer flare_sources, flare_sprites;
   VkDescriptorPool flare_descriptors{};
   VkDescriptorSet flare_set{};
+  TemporalSlotData temporal;
+  std::uint64_t serial{};
 };
 // A frame submits its sky backdrop, world, FXAA, lens flare and HUD separately, and an open
 // zoom window adds two depth copies, a picture copy and its own scene. Ten sets let the
 // next frame start while those nine are still queued.
 static constexpr std::size_t kSpareSceneSlots = 9;
-std::array<SceneSlot, kSpareSceneSlots> spare_slots_{};
+// Temporal upscaling adds the depth copy, the motion, the colour copy, the upscale and the
+// change of target. More sets than the default frame needs would only cost it memory.
+static constexpr std::size_t kTemporalSpareSceneSlots = 15;
+// Not inside the renderer: the checks keep several renderers on the stack.
+std::vector<SceneSlot> spare_slots_ = std::vector<SceneSlot>(kTemporalSpareSceneSlots);
+std::size_t spare_slots_in_use() const {
+  return bridge_config.temporal_inputs ? kTemporalSpareSceneSlots : kSpareSceneSlots;
+}
+TemporalSlotData temporal_slot_{};
+// Counts the sets taken, so that a later step can wait for one earlier submission.
+std::uint64_t scene_serial_{}, last_scene_serial_{};
 std::size_t oldest_spare_{};
 bool overlap_scene_{};
 // Room every set's texture upload buffer keeps for the HUD, so drawing the HUD needs no
@@ -45,6 +74,7 @@ bool overlap_requested_ = [] {
 }();
 
 public:
+static constexpr std::size_t scene_slot_count() { return kSpareSceneSlots + 1; }
 bool scene_overlap() const { return overlap_requested_; }
 // Chosen by the renderer's owner before the first scene. Off, every scene waits for
 // the one before it, as it always did.
@@ -61,6 +91,8 @@ void swap_scene_slot(SceneSlot &slot) {
   std::swap(cmd, slot.command_buffer);
   std::swap(fence, slot.submitted_fence);
   std::swap(scene_pending, slot.pending);
+  std::swap(native_alpha_inflight_, slot.native_alpha);
+  std::swap(native_alpha_arena_, slot.native_alpha_arena);
   std::swap(descriptorPool, slot.descriptors);
   std::swap(descriptorCapacity, slot.descriptor_capacity);
   std::swap(vertexBuffer, slot.vertices);
@@ -81,19 +113,32 @@ void swap_scene_slot(SceneSlot &slot) {
   std::swap(flare_sprites_, slot.flare_sprites);
   std::swap(flare_pool_, slot.flare_descriptors);
   std::swap(flare_set_, slot.flare_set);
+  std::swap(temporal_slot_, slot.temporal);
+  std::swap(scene_serial_, slot.serial);
 }
 
 void wait_spare_slot(SceneSlot &slot) {
-  if (!slot.pending)
+  if (!slot.pending) {
+    slot.native_alpha.clear();
     return;
+  }
   sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
+  if (native_alpha_recording_)
+      ++native_alpha_fence_waits_;
   check(f.vkWaitForFences(device, 1, &slot.submitted_fence, VK_TRUE, 10000000000ULL),
         "wait earlier scene");
   slot.pending = false;
+  slot.native_alpha.clear();
 }
 void wait_spare_slots() {
   for (auto &slot : spare_slots_)
     wait_spare_slot(slot);
+}
+// Waits for the submission made from the set with this serial, and for earlier ones.
+void wait_scene_serial(std::uint64_t serial) {
+  for (auto &slot : spare_slots_)
+    if (slot.serial <= serial)
+      wait_spare_slot(slot);
 }
 // Every destroy of something a scene may use calls this first. Destroying is
 // noexcept: a lost device is reported by the next submission instead.
@@ -110,8 +155,7 @@ void wait_spare_slots_before_destroy() noexcept {
 
 bool can_overlap_scenes() const {
   // These paths share images or readings that expect the previous scene finished.
-  return overlap_requested_ && device && !bridge_config.temporal_inputs && !worldColor.image &&
-         !target_frontend && !profile_queries && !cc_mw3_re::frame_trace::is_enabled() &&
+  return overlap_requested_ && device && !target_frontend && !profile_queries && !cc::geometry::alpha::profile::enabled() && !cc_mw3_re::frame_trace::is_enabled() &&
          !preload_batch_inflight_;
 }
 bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) const {
@@ -122,6 +166,14 @@ bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) co
   // The cockpit glass's drops do not prevent it: only the GPU writes them, scene after
   // scene, and prepare_canopy waits before it replaces what holds them.
   return true;
+}
+
+// For a submission of its own between scenes: makes the active set free to record.
+void take_scene_slot() {
+  if (!can_overlap_scenes())
+    settle();
+  else if (scene_pending)
+    advance_scene_slot();
 }
 
 // One large upload, such as a mission's first frame, must not leave every set holding a
@@ -145,7 +197,8 @@ bool keep_hud_upload(Buffer &upload) noexcept {
   }
 }
 void trim_spare_uploads() noexcept {
-  for (auto &slot : spare_slots_) {
+  for (std::size_t at = 0; at < spare_slots_in_use(); ++at) {
+    auto &slot = spare_slots_[at];
     trim_upload_buffer(slot.texture_upload);
     keep_hud_upload(slot.texture_upload);
     trim_upload_buffer(slot.height);
@@ -156,20 +209,23 @@ bool reserve_hud_upload_in_spare_slots(VkDeviceSize bytes) noexcept {
   if (!overlap_requested_)
     return true;
   reserved_hud_upload_ = bytes;
-  return std::all_of(spare_slots_.begin(), spare_slots_.end(), [this](SceneSlot &slot) {
+  const auto end = spare_slots_.begin() + std::ptrdiff_t(spare_slots_in_use());
+  return std::all_of(spare_slots_.begin(), end, [this](SceneSlot &slot) {
     return keep_hud_upload(slot.texture_upload);
   });
 }
 
 // Moves on to the set that was submitted longest ago.
 void advance_scene_slot() {
+  oldest_spare_ %= spare_slots_in_use(); // The temporal inputs may have been switched off.
   auto &oldest = spare_slots_[oldest_spare_];
   wait_spare_slot(oldest);
   const bool previous_scene_still_drawing =
       scene_pending && f.vkGetFenceStatus(device, fence) == VK_NOT_READY;
   overlapped_scenes_ += previous_scene_still_drawing;
   swap_scene_slot(oldest);
-  oldest_spare_ = (oldest_spare_ + 1) % spare_slots_.size();
+  scene_serial_ = ++last_scene_serial_;
+  oldest_spare_ = (oldest_spare_ + 1) % spare_slots_in_use();
   trim_upload_buffer(texUpload);
   keep_hud_upload(texUpload);
   trim_upload_buffer(height_upload);
@@ -204,6 +260,18 @@ void record_wait_for_earlier_scenes() {
                          nullptr);
 }
 
+// No submitted work uses this data any more.
+void destroy_temporal_slot_data(TemporalSlotData &data) noexcept {
+  for (Buffer *buffer : {&data.object_ubo, &data.prev_skin, &data.motion_ubo, &data.object_validity})
+    destroy_buffer(*buffer);
+  for (VkDescriptorPool pool : {data.object_pool, data.motion_pool})
+    if (pool)
+      f.vkDestroyDescriptorPool(device, pool, nullptr);
+  if (data.replay_pool)
+    f.vkDestroyCommandPool(device, data.replay_pool, nullptr);
+  data = {};
+}
+
 // The device is idle.
 void destroy_spare_slots() {
   // First for every set, so that releasing a buffer below has nothing to wait for.
@@ -218,6 +286,7 @@ void destroy_spare_slots() {
       spare_bytes += buffer->size;
       destroy_buffer(*buffer);
     }
+    destroy_temporal_slot_data(slot.temporal);
     for (VkDescriptorPool pool : {slot.descriptors, slot.tiled_pool, slot.flare_descriptors})
       if (pool)
         f.vkDestroyDescriptorPool(device, pool, nullptr);

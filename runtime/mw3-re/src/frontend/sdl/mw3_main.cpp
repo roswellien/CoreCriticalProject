@@ -56,6 +56,10 @@
 //   --cc-vulkan-wsi      experimental Vulkan swapchain on an SDL surface
 //   --cc-aa MODE         off, fxaa, ssaa2 or ssaa4 on the Core Critical backend
 //   --cc-af LEVEL        1, 2, 4, 8 or 16 on the Core Critical backend
+//   --cc-upscaler off|fsr  AMD FSR draws the world smaller and rebuilds it at full size
+//   --cc-upscale-mode M  native, quality, balanced or performance
+//   --cc-upscale-sharpness S  auto, or 0 (off) to 100 percent
+//   --cc-fsr-version V   auto, or 3 to keep to FSR 3.1
 //   --cc-world-scale N   development diagnostic: world resolution per dimension, 50..100 percent
 //   --pick PATH          the MODS screen's IMPORT picker answered with PATH, no dialog (ours)
 //   --save-pick PATH     the MODS screen's EXPORT save box answered with PATH, no dialog (ours)
@@ -536,6 +540,8 @@ void usage() {
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1] [--cc-world-rain 0|1] [--cc-canopy-drops 0|1]\n"
       "    [--cc-night-visibility off|low|medium|high] [--cc-daytime-lighting 0|1]\n"
+      "    [--cc-upscaler off|fsr] [--cc-upscale-mode native|quality|balanced|performance]\n"
+      "    [--cc-upscale-sharpness auto|0..100] [--cc-fsr-version auto|3]\n"
       "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
@@ -1009,6 +1015,43 @@ bool parse(int argc, char** argv, Args& a) {
         return false;
       }
       a.cc_assets.night_visibility = value;
+    } else if (s == "--cc-upscaler" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "off" && value != "fsr") {
+        std::fprintf(stderr, "--cc-upscaler supports off or fsr\n");
+        return false;
+      }
+      a.cc_assets.upscaler = value;
+    } else if (s == "--cc-upscale-mode" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "native" && value != "quality" && value != "balanced" &&
+          value != "performance") {
+        std::fprintf(stderr,
+                     "--cc-upscale-mode supports native, quality, balanced or performance\n");
+        return false;
+      }
+      a.cc_assets.upscale_mode = value;
+    } else if (s == "--cc-upscale-sharpness" && next(1)) {
+      const std::string_view value = argv[++i];
+      if (value == "auto") {
+        a.cc_assets.upscale_sharpness.reset();
+      } else {
+        unsigned percent = 0;
+        const char *const end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, percent);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || percent > 100) {
+          std::fprintf(stderr, "--cc-upscale-sharpness supports auto or an integer 0 to 100\n");
+          return false;
+        }
+        a.cc_assets.upscale_sharpness = float(percent) / 100.f;
+      }
+    } else if (s == "--cc-fsr-version" && next(1)) {
+      const std::string_view value = argv[++i];
+      if (value != "auto" && value != "3") {
+        std::fprintf(stderr, "--cc-fsr-version supports auto or 3\n");
+        return false;
+      }
+      a.cc_assets.fsr3_only = value == "3";
     } else if (s == "--cc-daytime-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -1928,7 +1971,7 @@ void choose_entry(Args& a) {
         mech3::EntryRun& run = mech3::entry_run();
         const bool ia = a.entry_ia || e->kind == mech3::CampaignEntry::kInstantAction;
         run.screen = test ? (a.entry_edit ? mech3::EntryRun::kEdit : mech3::EntryRun::kTest) : ia ? mech3::EntryRun::kInstantAction : mp ? mech3::EntryRun::kMultiplayer : mech3::EntryRun::kPlay;
-        run.id = e->id, run.mod = e->mod, run.campaign = e->campaign;
+        mech3::entry_run_plays(run, *e);
         run.world = a.entry_test_world, run.number = a.entry_test_number;
       }
     }
@@ -4328,6 +4371,7 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
       MenuPause menu_pause;
       rekit::sdl::GameMenu game_menu(menu_hooks(a, app, engine, window, input, sound.get(), pump, menu_pause),
                                      menu_theme());
+      sdlfe::FrontendMenuInputLifetime menu_input_lifetime(input.menu_up);
       menu_pause.menu = &game_menu;
       // Core Critical: the menu draws only through the SDL GPU renderer's layer (SdlRender3D::set_layer and
       // before_present). Core Critical's Vulkan renderer has no such layer yet, so there the menu would pause the

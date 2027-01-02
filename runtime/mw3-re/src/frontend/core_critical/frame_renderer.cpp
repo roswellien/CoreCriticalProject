@@ -127,15 +127,11 @@ std::atomic<std::size_t> &active_camera_history_renderers() {
 class CameraHistoryEnableScope {
 public:
   explicit CameraHistoryEnableScope(bool enable) {
-#ifndef MW3_PACKAGE_BUILD
     if (enable) {
       active_ = true;
       if (active_camera_history_renderers().fetch_add(1) == 0)
         zcls::interp::set_camera_history_enabled(true);
     }
-#else
-    (void)enable;
-#endif
   }
   ~CameraHistoryEnableScope() {
     if (active_ && active_camera_history_renderers().fetch_sub(1) == 1)
@@ -287,6 +283,48 @@ FixtureTraceRun& fixture_trace_run() {
   return state;
 }
 
+// FSR is the anti-aliasing: a second filter would blur its picture or double its work.
+sdlfe::CoreCriticalQuality quality_with_upscaler(sdlfe::CoreCriticalQuality quality,
+                                                 const sdlfe::CoreCriticalAssets &assets) {
+  if (assets.upscaler == "fsr")
+    quality.antialiasing = "off";
+  return quality;
+}
+
+// AMD's render sizes, in percent of each output dimension.
+unsigned upscale_mode_percent(const std::string &mode) {
+  if (mode == "native")
+    return 100;
+  if (mode == "quality")
+    return 67;
+  if (mode == "balanced")
+    return 59;
+  if (mode == "performance")
+    return 50;
+  throw std::runtime_error(
+      "--cc-upscale-mode supports native, quality, balanced or performance");
+}
+
+// The player's upscaler choice (--cc-upscaler). Runs after the development controls, which a
+// package build has cleared.
+void configure_upscaler(RendererBridgeConfig &config, const sdlfe::CoreCriticalAssets &assets) {
+  if (assets.upscaler == "off")
+    return;
+  if (assets.upscaler != "fsr")
+    throw std::runtime_error("--cc-upscaler supports off or fsr");
+  if (assets.benchmark_run)
+    throw std::runtime_error("Benchmark requires --cc-upscaler off");
+  if (assets.world_scale_percent != 100)
+    throw std::runtime_error("--cc-upscale-mode already chooses the size --cc-world-scale sets");
+  config.fsr = config.temporal_inputs = config.temporal_jitter = true;
+  config.world_scale_percent = upscale_mode_percent(assets.upscale_mode);
+  if (assets.upscale_sharpness)
+    config.fsr_sharpness = *assets.upscale_sharpness;
+  if (assets.fsr3_only)
+    config.fsr_generation = 3;
+  config.fsr_may_fall_back = true;
+}
+
 vk::Renderer::Quality parse_quality(const sdlfe::CoreCriticalQuality &quality) {
   vk::Renderer::Quality result{1, 1, 1, false};
   if (quality.antialiasing == "fxaa")
@@ -417,6 +455,27 @@ sdl_surface(SDL_Window *window,
 
 constexpr unsigned no_binding = std::numeric_limits<unsigned>::max();
 
+// Snapshot accounting survives any deferred packet retained past its producer.
+struct SortedTextureMemory {
+  std::atomic<std::size_t> live{}, peak{};
+};
+struct SortedTextureSnapshot : vk::TextureRef {
+  mw34::texture_staging::KeptPixels kept;
+  std::shared_ptr<SortedTextureMemory> memory;
+  std::size_t bytes{};
+  void account(const std::shared_ptr<SortedTextureMemory> &owner) {
+    memory = owner;
+    bytes = kept.bytes() + pixels.capacity() * sizeof(std::uint16_t);
+    const auto total = memory->live.fetch_add(bytes) + bytes;
+    auto peak = memory->peak.load();
+    while (peak < total && !memory->peak.compare_exchange_weak(peak, total)) {}
+  }
+  ~SortedTextureSnapshot() {
+    if (memory)
+      memory->live.fetch_sub(bytes);
+  }
+};
+
 // What the material catalogs answered for one texture (#1326). Every world surface asks
 // each frame, and the answer only changes with the facts listed first or with the catalogs
 // themselves, so it is kept with the texture until then (see remembered_surface and
@@ -458,11 +517,18 @@ struct Texture {
   bool has_content() const {
     return prepared_image || prepared_normal || world_normal >= 0 || !pixels.empty();
   }
+  // Retain one immutable version across frames; queued packets keep old versions.
+  std::shared_ptr<const SortedTextureSnapshot> sorted_model_pixels;
   std::string name;
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
   SurfaceAnswers surface_answers;
+  // Both caches describe the same published content or material catalog.
+  void forget_derived_bindings() {
+    surface_answers = {};
+    sorted_model_pixels.reset();
+  }
   // What the texture holds; set when the slot is allocated and sent with every
   // upload, so the renderer can count memory by it and pick a storage format (#518).
   vk::TextureSource source{vk::TextureSource::guest};
@@ -628,7 +694,8 @@ public:
                                  cc_mw3_re::platform::get_window_hwnd(window))),
         hwnd_(cc_mw3_re::platform::get_window_hwnd(window)),
         native_wsi_(backend == sdlfe::RendererBackend::core_critical_wsi),
-        quality_(parse_quality(quality)), lighting_(parse_lighting(assets)),
+        quality_(parse_quality(quality_with_upscaler(quality, assets))),
+        lighting_(parse_lighting(assets)),
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
         display_mode_(assets.display_mode),
         sun_explicit_(assets.sun_explicit),
@@ -639,7 +706,7 @@ public:
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
-        camera_history_scope_(bridge_config_.temporal_inputs && !benchmark_run_),
+        camera_history_scope_(std::in_place, bridge_config_.temporal_inputs && !benchmark_run_),
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
@@ -683,6 +750,12 @@ public:
     if (dev_zoom_stats_enabled_)
       MW3_LOG(I, "mw3: test switch MW3_TEST_ZOOM_STATS=1\n");
 #endif
+    if (assets.upscaler != "off") {
+      auto without_upscaler = assets;
+      without_upscaler.upscaler = "off";
+      without_upscaler_ = WithoutUpscaler{parse_quality(quality),
+                                          configure_bridge(backend, quality, without_upscaler)};
+    }
     initialize_renderer();
     if (assets.render_thread) {
       constexpr std::size_t kMaxJobs = 16; // Room for one typical gameplay frame avoids producer blocking partway through the frame
@@ -894,6 +967,7 @@ public:
         {"world_scale_percent", std::to_string(config.world_scale_percent)},
         {"geometry_debug_normals", std::to_string(config.geometry_debug_normals)},
         {"temporal_inputs", std::to_string(config.temporal_inputs)},
+        {"fsr", std::to_string(config.fsr)},
         {"environment_packs_explicit", std::to_string(config.environment_packs_explicit)},
         {"sky_debug", config.sky_debug},
         {"parallax", std::to_string(config.parallax_materials)},
@@ -1071,17 +1145,42 @@ public:
   bool wants_drawn_camera() const override {
     return can_capture_drawn_camera() && drawn_camera_frame_.active();
   }
+  void set_main_camera_pass(bool active) override {
+    main_camera_pass_ = active && bridge_config_.temporal_inputs;
+  }
+  // True when the draws being emitted have a camera whose history is recorded.
+  bool has_temporal_view() const {
+    return main_camera_pass_ ||
+           (producer_view_.present &&
+            (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+             producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom));
+  }
+  // Motion for a main-camera pass is computed with the main view's projection, so a model may only
+  // use it when it was projected the same way this frame.
+  bool main_camera_motion_allowed(const ::platform::ModelDrawContext &context) const {
+    return !main_camera_pass_ ||
+           (main_projection_ && context.near_z == main_projection_->near_z &&
+            context.fx_near == main_projection_->fx_near &&
+            context.fy_near == main_projection_->fy_near && context.cx == main_projection_->cx &&
+            context.cy == main_projection_->cy);
+  }
   void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
     if (!bridge_config_.temporal_inputs) return;
     drawn_camera_frame_.begin(controller, mode);
+    main_projection_.reset();
   }
   void capture_drawn_camera(const ::platform::DrawnCamera& camera) override {
-    if (wants_drawn_camera()) drawn_camera_frame_.observe(camera);
+    if (!wants_drawn_camera()) return;
+    drawn_camera_frame_.observe(camera);
+    if (camera.view.purpose == ::platform::ProducerPurpose::MainWorld)
+      main_projection_ = camera.view.projection;
   }
   void end_drawn_frame(bool drawn = true) override {
     if (!bridge_config_.temporal_inputs) return;
     VisualFloatScope preserve;
     temporal_frame_since_present_ = false;
+    if (drawn)
+      rethrow_drawn_frame_failure();
     // Finish packets before the completion job, including locally staged light
     // packets. Re-evaluate after flushing because flush/extent checks may
     // poison mission targets or producer state.
@@ -1108,43 +1207,65 @@ public:
       }
       return;
     }
-    // Prepare without advancing the producer clock so an exception before
-    // History::complete leaves the active scope abortable and both clocks
-    // aligned. Run synchronously on the worker when enabled so a diagnostic
-    // completion error is reported to this caller without killing the worker.
+    // Without the render thread, prepare without advancing the producer clock so an exception
+    // before History::complete leaves the active scope abortable and both clocks aligned.
     const auto packet = drawn_camera_frame_.prepare();
-    bool completed = false;
-    const auto complete = [this, &packet, &completed]() -> std::exception_ptr {
-      try {
-        VisualFloatScope preserve_worker_fp;
-        if (producer_observer_) {
-          testing::ProducerViewObservation observation{};
-          observation.stage = testing::ProducerViewStage::camera_history_complete;
-          observation.packet = packet.frame;
-          producer_observer_->producer(observation);
-        }
-        if (!renderer_->has_usable_targets()) {
-          renderer_->discard_drawn_camera_frame();
-          completed = false;
-          return {};
-        }
-        renderer_->complete_drawn_camera_frame(packet);
-        completed = true;
-        return {};
-      } catch (...) {
-        return std::current_exception();
-      }
-    };
-    const auto failure = worker_ ? worker_->call(complete) : complete();
-    if (failure)
-      std::rethrow_exception(failure);
-    if (!completed) {
+    if (worker_) {
+      // Waiting here would make the game wait for the whole frame's drawing, every frame. Both
+      // clocks count this frame as drawn even when its completion fails.
+      worker_->post([this, packet] { complete_drawn_frame_on_worker(packet); });
+      drawn_camera_frame_.commit();
+      temporal_frame_since_present_ = true;
+      return;
+    }
+    if (!complete_drawn_frame(packet)) {
       (void)drawn_camera_frame_.abort();
       drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
       return;
     }
     drawn_camera_frame_.commit();
     temporal_frame_since_present_ = true;
+  }
+  // Returns false when the targets went away, so the frame was discarded instead.
+  bool complete_drawn_frame(const mw34::temporal::DrawnFrame::Packet &packet) {
+    if (producer_observer_) {
+      testing::ProducerViewObservation observation{};
+      observation.stage = testing::ProducerViewStage::camera_history_complete;
+      observation.packet = packet.frame;
+      producer_observer_->producer(observation);
+    }
+    if (!renderer_->has_usable_targets()) {
+      renderer_->discard_drawn_camera_frame();
+      return false;
+    }
+    renderer_->complete_drawn_camera_frame(packet);
+    return true;
+  }
+  // An exception leaving a job would stop the render thread for good, so a failure is kept for the
+  // next end_drawn_frame() instead. The producer has already counted this frame, so the history
+  // must count it too; otherwise every later frame would look out of order.
+  void complete_drawn_frame_on_worker(const mw34::temporal::DrawnFrame::Packet &packet) {
+    VisualFloatScope preserve_worker_fp;
+    bool completed = false;
+    try {
+      completed = complete_drawn_frame(packet);
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(drawn_frame_failure_mutex_);
+      drawn_frame_failure_ = std::current_exception();
+    }
+    if (!completed) {
+      renderer_->camera_history = mw34::temporal::History{packet.frame};
+      renderer_->discard_drawn_camera_frame();
+    }
+  }
+  void rethrow_drawn_frame_failure() {
+    std::exception_ptr failure;
+    {
+      std::lock_guard<std::mutex> lock(drawn_frame_failure_mutex_);
+      failure = std::exchange(drawn_frame_failure_, nullptr);
+    }
+    if (failure)
+      std::rethrow_exception(failure);
   }
   void reset_drawn_camera_history() override {
     if (!bridge_config_.temporal_inputs) return;
@@ -1213,7 +1334,8 @@ public:
       worker_->drain();
     std::lock_guard<std::mutex> lock(recycle_mutex_);
     return {true, scene_.textures.size(), scene_.order.size(),
-            scene_.draws.size(), recycled_scenes_.size(), scene_storage_adoptions_};
+            scene_.draws.size(), recycled_scenes_.size(), scene_storage_adoptions_,
+            scene_.draws.capacity(), scene_.order.capacity()};
   }
   QualityStatistics quality_statistics() const override {
     if (worker_)
@@ -1259,7 +1381,8 @@ public:
   }
   static testing::PacketByteBreakdown packet_byte_breakdown_for_test(const vk::Scene &scene) {
     const auto terms = packet_byte_terms(scene);
-    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms)};
+    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms),
+            terms.native_alpha};
   }
   testing::StagingTestState staging_state_for_test() {
     return {staging_peak_bytes_,        staging_early_completions_, staging_early_log_lines_,
@@ -1353,6 +1476,7 @@ public:
         int(norm_img.width), int(norm_img.height),
         reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), vk::TextureSource::normal);
     // The copy just made is given up once it has been sent (upload_pixels).
+    textures_.at(std::size_t(handle)).forget_derived_bindings();
     textures_.at(std::size_t(handle)).world_normal = normal_index;
     surface_normal_textures_.emplace(normal_index, handle);
     return handle;
@@ -2439,6 +2563,21 @@ public:
     for (std::size_t index = 0; index < batch_count; ++index)
       emit_prepared(draw, context, cpu_diagnostic);
   }
+  testing::NativeAlphaTestState native_alpha_state_for_test() {
+    drain();
+    return {renderer_->native_alpha_pipeline_creations_for_test(),
+            renderer_->native_hypot_contract_checks_for_test(), renderer_->native_alpha_ready(),
+            renderer_->native_alpha_scene_pipelines_for_test()};
+  }
+  void warm_scene_pipelines_for_test() { warm_scene_pipelines(); }
+  void set_native_alpha_storage_limit_for_test(std::size_t bytes) {
+    drain();
+    renderer_->set_native_alpha_storage_limit_for_test(bytes);
+  }
+  void set_native_hypot_contract_for_test(std::optional<bool> qualified) {
+    drain();
+    renderer_->set_native_hypot_contract_for_test(qualified);
+  }
   void set_screen_2d_capacity_for_test(std::size_t max_records) {
     screen_2d_capacity_ = max_records;
   }
@@ -2645,6 +2784,18 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      MW3_LOG(I, "[GPU_TRANSPARENT] pieces=%llu\n",
+              (unsigned long long)geometry_statistics_.transparent_gpu_pieces);
+      const auto memory = renderer_->native_alpha_arena_memory();
+      MW3_LOG(I, "[GPU_ALPHA_MEMORY] snapshot_bytes=%zu snapshot_peak_bytes=%zu "
+                 "arena_live_bytes=%llu arena_peak_bytes=%llu arena_slot_bytes=%llu slots=%zu\n",
+              sorted_texture_memory_->live.load(), sorted_texture_memory_->peak.load(),
+              (unsigned long long)memory[0], (unsigned long long)memory[1],
+              (unsigned long long)memory[2], renderer_->scene_slot_count());
+      const auto alpha = renderer_->native_alpha_counters();
+      MW3_LOG(I, "[GPU_ALPHA] fence_waits=%llu host_readbacks=%llu models=%llu batches=%llu\n",
+              (unsigned long long)alpha[0], (unsigned long long)alpha[1],
+              (unsigned long long)alpha[2], (unsigned long long)alpha[3]);
       ::sdlfe::log::line(
           ::sdlfe::log::Level::info,
           "Geometry screen-2D GPU: batches=%llu primitives=%llu "
@@ -3010,6 +3161,10 @@ public:
     // upload with none and stay RGBA8. Anything that sets a key promises that
     // the texels are exactly its format widened, since the card keeps only
     // that format's bits.
+    entry.prepared_image = nullptr;
+    entry.prepared_normal = nullptr;
+    entry.world_normal = -1;
+    entry.world_normal_reloaded = false;
     entry.pack16 = content_pack16(entry, source_key);
     entry.pixels.store(reinterpret_cast<const std::uint32_t *>(rgba),
                        std::size_t(width) * height, entry.pack16);
@@ -3164,12 +3319,19 @@ public:
     }
     if (!gameplay_frame_ || producer_failed_)
       return;
+    // Without the render thread, AMD's code runs here on the game's own thread.
+    VisualFloatScope float_scope;
     // Spectator frames may skip camera_draw_flares entirely.
     if (bridge_config_.lens_flare)
       draw_pending_lens_flares();
     flush();
     complete_local_light_packets();
-    submit_renderer_step([this] { renderer_->end_gameplay_world(); });
+    // FSR needs this frame's cameras before the HUD, ahead of end_drawn_frame().
+    std::optional<mw34::temporal::DrawnFrame::Packet> cameras;
+    if (bridge_config_.fsr && drawn_camera_frame_.active())
+      cameras = drawn_camera_frame_.prepare();
+    submit_renderer_step(
+        [this, cameras = std::move(cameras)] { renderer_->end_gameplay_world(cameras); });
   }
 
   void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
@@ -3329,6 +3491,7 @@ public:
 
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.texture = -1;
     draw.sampler = ((state.address_u == 3 ? 3U : 1U) << 4) |
                    ((state.address_v == 3 ? 3U : 1U) << 8) | 3U;
@@ -3850,6 +4013,7 @@ private:
     suppress_model_draws_ = false;
     local_active_ = false;
     producer_view_ = {};
+    main_camera_pass_ = false;
     discard_gameplay_frame();
     reset_lens_flare_history();
     resident_width_ = resident_height_ = 0;
@@ -4101,6 +4265,7 @@ private:
 
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.native_sky = state.native_sky;
     draw.depth_only = depth_only;
     draw.first = first;
@@ -4424,56 +4589,51 @@ private:
     }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
-      if (!previous.model && !previous.screen_2d && previous.depth_only == draw.depth_only &&
-          previous.native_sky == draw.native_sky &&
+      if (!previous.model && !previous.native_alpha && !previous.screen_2d &&
+          previous.depth_only == draw.depth_only && previous.native_sky == draw.native_sky &&
           ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view) &&
-          previous.texture == draw.texture &&
-          previous.normal_texture == draw.normal_texture &&
+          previous.texture == draw.texture && previous.normal_texture == draw.normal_texture &&
           bool(previous.sun_tl) == bool(draw.sun_tl) &&
-          (!draw.sun_tl ||
-           (previous.sun_tl->camera_world == draw.sun_tl->camera_world &&
-            previous.sun_tl->projection == draw.sun_tl->projection)) &&
+          (!draw.sun_tl || (previous.sun_tl->camera_world == draw.sun_tl->camera_world &&
+                            previous.sun_tl->projection == draw.sun_tl->projection)) &&
           bool(previous.sky_view) == bool(draw.sky_view) &&
-          (!draw.sky_view ||
-           (previous.sky_view->camera_world == draw.sky_view->camera_world &&
-            previous.sky_view->projection == draw.sky_view->projection)) &&
+          (!draw.sky_view || (previous.sky_view->camera_world == draw.sky_view->camera_world &&
+                              previous.sky_view->projection == draw.sky_view->projection)) &&
           bool(previous.lit_normals) == bool(draw.lit_normals) &&
           bool(previous.raw_fog) == bool(draw.raw_fog) &&
           previous.surface_parameters == draw.surface_parameters &&
           previous.surface_eye == draw.surface_eye &&
           previous.emission_index == draw.emission_index &&
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
-          previous.sampler == draw.sampler &&
-          previous.prepared_model == draw.prepared_model &&
+          previous.sampler == draw.sampler && previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
           !previous.canopy_glass && !draw.canopy_glass &&
           (!bridge_config_.temporal_inputs || previous.static_scenery == draw.static_scenery) &&
           previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
-        if (previous.lit_normals && draw.lit_normals) {
-          auto merged_normals =
-              std::make_shared<std::vector<std::array<float, 3>>>(
-                  *previous.lit_normals);
-          merged_normals->insert(merged_normals->end(),
-                                 draw.lit_normals->begin(),
-                                 draw.lit_normals->end());
-          previous.lit_normals = std::move(merged_normals);
-        }
-        // Raw fog is attached only to CPU-clipped prepared draws, which are pushed directly and
-        // never built here, so today this branch cannot see two raw-fog draws. Merge it exactly
-        // like the normals anyway: a merged draw whose raw_fog stayed short would throw
-        // "Clipped raw-fog range mismatch" at submit.
-        if (previous.raw_fog && draw.raw_fog) {
-          auto merged_fog = std::make_shared<std::vector<std::array<float, 4>>>(*previous.raw_fog);
-          merged_fog->insert(merged_fog->end(), draw.raw_fog->begin(), draw.raw_fog->end());
-          previous.raw_fog = std::move(merged_fog);
-        }
-        previous.count += drawn;
-        if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
-          ++previous.temporal_diag->logical_draws;
-        observe_producer_draw(previous);
-        return;
+          if (previous.lit_normals && draw.lit_normals) {
+              auto merged_normals =
+                  std::make_shared<std::vector<std::array<float, 3>>>(*previous.lit_normals);
+              merged_normals->insert(merged_normals->end(), draw.lit_normals->begin(),
+                                     draw.lit_normals->end());
+              previous.lit_normals = std::move(merged_normals);
+          }
+          // Raw fog is attached only to CPU-clipped prepared draws, which are pushed directly and
+          // never built here, so today this branch cannot see two raw-fog draws. Merge it exactly
+          // like the normals anyway: a merged draw whose raw_fog stayed short would throw
+          // "Clipped raw-fog range mismatch" at submit.
+          if (previous.raw_fog && draw.raw_fog) {
+              auto merged_fog =
+                  std::make_shared<std::vector<std::array<float, 4>>>(*previous.raw_fog);
+              merged_fog->insert(merged_fog->end(), draw.raw_fog->begin(), draw.raw_fog->end());
+              previous.raw_fog = std::move(merged_fog);
+          }
+          previous.count += drawn;
+          if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
+              ++previous.temporal_diag->logical_draws;
+          observe_producer_draw(previous);
+          return;
       }
     }
     const std::size_t draw_index = scene_.draws.size();
@@ -4655,6 +4815,7 @@ private:
 
   void publish_texture_update(int32_t handle, const mw34::materials::SurfaceKey &source_key) {
     auto &entry = textures_.at(handle);
+    entry.forget_derived_bindings();
     entry.surface_key = source_key;
     entry.group_load_epoch = group_load_epoch_;
     entry.version = ++texture_version_;
@@ -4879,6 +5040,7 @@ private:
     auto draw = staged->draw;
     draw.prepared_model = true;
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.scissor = producer_scissor();
     const auto texture = prepared_texture(*source.texture, source.texture_owner);
     apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
@@ -4982,6 +5144,7 @@ private:
   }
 
   void initialize_renderer() {
+    VisualFloatScope float_scope; // trying FSR runs AMD's code on this thread
     forget_hud();
     const bool replacing_renderer = bool(renderer_);
     if (renderer_) {
@@ -4995,6 +5158,35 @@ private:
     display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (display_mode_ != sdlfe::DisplayMode::automatic)
       MW3_LOG(I, "Core lighting: capture display override hdr=%d\n", display_hdr_ ? 1 : 0);
+    if (upscaler_must_go())
+      use_settings_without_upscaler();
+    try {
+      create_renderer(replacing_renderer);
+    } catch (const mw34::fsr::Unavailable &error) {
+      // A player's graphics card may not run FSR, which is no reason to refuse to start. The
+      // development switch has nothing to fall back to and stays strict.
+      if (!without_upscaler_)
+        throw;
+      MW3_LOG(W, "FSR cannot run on this computer: %s\n", error.what());
+      use_settings_without_upscaler();
+      create_renderer(replacing_renderer);
+    }
+  }
+
+  // FSR failed in the last mission, so the saved anti-aliasing takes over.
+  bool upscaler_must_go() const {
+    return without_upscaler_ && renderer_ && renderer_->upscaler_failed();
+  }
+
+  void use_settings_without_upscaler() {
+    MW3_LOG(W, "Using the chosen anti-aliasing at full resolution instead of FSR\n");
+    quality_ = without_upscaler_->quality;
+    bridge_config_ = without_upscaler_->bridge_config;
+    without_upscaler_.reset();
+    camera_history_scope_.reset(); // only the upscaler needed it
+  }
+
+  void create_renderer(bool replacing_renderer) {
     auto source = native_wsi_ ? sdl_surface(window_, window_state_tracker_)
                               : vk::Renderer::WindowSurface{};
     // Never migrate GPU handles across a recreated device: invalidate the old
@@ -5029,6 +5221,7 @@ private:
     renderer_->set_terrain_shadow_sources(terrain_shadow_sources(terrain_detail_));
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
+    renderer_->check_upscaler();
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
       throw std::runtime_error("Core Critical DXGI transport is unavailable");
     }
@@ -5935,7 +6128,8 @@ private:
   cc_mw3_re::platform::NativeWindowHandle native_window_;
   HWND hwnd_;
   const bool native_wsi_;
-  const vk::Renderer::Quality quality_;
+  // Changes only when FSR gives way to ordinary anti-aliasing (use_settings_without_upscaler).
+  vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
   // Ours (#997): the campaign table's rain for the loaded mission (0 none),
   // how wet the world is, and the game clock it was last advanced to.
@@ -5996,10 +6190,17 @@ private:
   std::optional<FlareView> pending_flare_view_;
   bool sun_glare_{}, sun_visible_last_frame_{}, flare_world_drawn_{};
   bool gameplay_frame_{};
-  // Validate the original request before sanitizing or loading prepared models.
-  const RendererBridgeConfig bridge_config_;
+  // Validate the original request before sanitizing or loading prepared models. Changes only
+  // together with quality_.
+  RendererBridgeConfig bridge_config_;
+  // What to start with when the player's upscaler cannot run on this computer.
+  struct WithoutUpscaler {
+    vk::Renderer::Quality quality;
+    RendererBridgeConfig bridge_config;
+  };
+  std::optional<WithoutUpscaler> without_upscaler_;
   sdlfe::benchmark::Run* benchmark_run_{};
-  CameraHistoryEnableScope camera_history_scope_;
+  std::optional<CameraHistoryEnableScope> camera_history_scope_;
   std::optional<double> benchmark_time_;
   sdlfe::benchmark::EffectCounts benchmark_effects_;
   uint64_t benchmark_swapchain_{};
@@ -6051,11 +6252,14 @@ private:
   const sdlfe::FrameShape *shape_{};
   vk::Scene scene_{};
   ::platform::ProducerView producer_view_{};
+  bool main_camera_pass_{};
+  std::optional<::platform::ProducerProjection> main_projection_; // of this frame's main view
   std::uint64_t producer_reset_generation_{1}, producer_packet_id_{};
   bool producer_failed_{}, producer_generation_exhausted_{};
   testing::ProducerViewObserver* producer_observer_{};
   std::array<int, 4> viewport_{0, 0, 640, 480};
   std::array<float, 3> fog_{};
+  std::shared_ptr<SortedTextureMemory> sorted_texture_memory_ = std::make_shared<SortedTextureMemory>();
   std::vector<Texture> textures_;
   std::vector<uint32_t> held_;
   std::string capture_path_;
@@ -6108,6 +6312,9 @@ private:
   bool frontend_canvas_scope_{false};
   mw34::temporal::DrawnFrame drawn_camera_frame_;
   bool temporal_frame_since_present_{};
+  // A failed completion on the render thread, until the game thread reports it.
+  std::mutex drawn_frame_failure_mutex_;
+  std::exception_ptr drawn_frame_failure_;
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};
@@ -6141,8 +6348,9 @@ private:
 } // namespace
 
 RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
-                                      const sdlfe::CoreCriticalQuality &quality,
+                                      const sdlfe::CoreCriticalQuality &requested_quality,
                                       const sdlfe::CoreCriticalAssets &assets) {
+  const auto quality = quality_with_upscaler(requested_quality, assets);
   const bool pom_requested = assets.pom || assets.pom_quality != 0U;
   if (pom_requested &&
       (backend != sdlfe::RendererBackend::core_critical_dxgi &&
@@ -6266,16 +6474,19 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
 #ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
   config.temporal_jitter = false;
+  config.fsr = false;
   config.temporal_dump_frames.clear();
   config.temporal_dump_dir.clear();
 #else
   if (assets.benchmark_run) {
     config.temporal_inputs = false;
     config.temporal_jitter = false;
+    config.fsr = false;
     config.temporal_dump_frames.clear();
     config.temporal_dump_dir.clear();
   }
 #endif
+  configure_upscaler(config, assets);
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;
@@ -6432,6 +6643,34 @@ void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
     typed->emit_prepared_for_test(draw, context, batch_count);
 }
 
+testing::NativeAlphaTestState testing::native_alpha_state_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    return typed->native_alpha_state_for_test();
+}
+
+void testing::warm_scene_pipelines_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->warm_scene_pipelines_for_test();
+}
+
+void testing::set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_alpha_storage_limit_for_test(bytes);
+}
+
+void testing::set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_hypot_contract_for_test(qualified);
+}
+
 void testing::set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer,
                                               std::size_t max_records) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
@@ -6513,6 +6752,14 @@ PreloadTestState preload_test_state(VulkanFrameRenderer &renderer) {
 }
 bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).texture_receipt_for_test(handle, sharp);
+}
+UpscalerTestState upscaler_state(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  const auto &config = backend.bridge_config_for_test();
+  const auto quality = backend.quality_for_test();
+  return {config.fsr, config.temporal_inputs, quality.fxaa, quality.samples_x,
+          config.world_scale_percent, backend.fsr_version_for_test(), backend.upscaler_failed(),
+          backend.reduced_world_active_for_test(), backend.fsr_totals_for_test()[0]};
 }
 bool scene_overlap(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().scene_overlap();
@@ -6634,7 +6881,12 @@ TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &rendere
           static_cast<std::uint32_t>(rb.validity_layout),
           std::move(rb.depth),
           std::move(rb.motion),
-          std::move(rb.validity)};
+          std::move(rb.validity),
+          std::move(rb.reactive),
+          std::move(rb.fsr_motion),
+          std::move(rb.fsr_reactive),
+          std::move(rb.fallback_reason),
+          rb.reset_required};
 }
 
 struct RigidCaptureTestAccess {
@@ -6707,20 +6959,35 @@ struct RigidCaptureTestAccess {
     }
     static void set_slot_surface_key(VulkanFrameRenderer &renderer, int handle,
                                      const mw34::materials::SurfaceKey &key) {
-        impl(renderer).textures_.at(std::size_t(handle)).surface_key = key;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.surface_key = key;
     }
     static void set_slot_version(VulkanFrameRenderer &renderer, int handle,
                                  std::uint64_t version) {
-        impl(renderer).textures_.at(std::size_t(handle)).version = version;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.version = version;
     }
     static void set_slot_group_epoch(VulkanFrameRenderer &renderer, int handle,
                                      std::uint64_t epoch) {
-        impl(renderer).textures_.at(std::size_t(handle)).group_load_epoch = epoch;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.group_load_epoch = epoch;
+    }
+    static std::array<bool, 2> texture_cache_state(VulkanFrameRenderer &renderer, int handle) {
+        const auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        return {bool(slot.sorted_model_pixels), slot.surface_answers.normal_known};
     }
     static void set_slot_pixels(VulkanFrameRenderer &renderer, int handle,
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.prepared_image = nullptr;
+        slot.prepared_normal = nullptr;
+        slot.world_normal = -1;
+        slot.world_normal_reloaded = false;
         slot.width = width;
         slot.height = height;
         slot.pixels.store(std::move(pixels), mw34::texture_staging::Pack16::none);
@@ -6798,6 +7065,11 @@ void RigidCaptureTestHook::set_slot_version(
 void RigidCaptureTestHook::set_slot_group_epoch(
     VulkanFrameRenderer &renderer, int handle, std::uint64_t epoch) {
     RigidCaptureTestAccess::set_slot_group_epoch(renderer, handle, epoch);
+}
+
+std::array<bool, 2> RigidCaptureTestHook::texture_cache_state(
+    VulkanFrameRenderer &renderer, int handle) {
+    return RigidCaptureTestAccess::texture_cache_state(renderer, handle);
 }
 
 void RigidCaptureTestHook::set_slot_pixels(

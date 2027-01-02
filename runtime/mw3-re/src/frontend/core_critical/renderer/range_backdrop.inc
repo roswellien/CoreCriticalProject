@@ -167,9 +167,11 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
     if (!reduced_world_active && output_images_undefined)
         return false;
     // render() took a free set of commands for an overlapping scene. This copy uses it,
-    // and render_scene then moves on to the next set.
+    // and render_scene then moves on to the next set. Promoting above may have used it.
     if (!overlap_scene_)
         settle();
+    else if (scene_pending)
+        advance_scene_slot();
     const auto rect = scaled(r);
     // Any scaled scissor can collapse; Vulkan image copies require nonzero extents.
     if (!rect.extent.width || !rect.extent.height)
@@ -289,7 +291,10 @@ void capture_range_backdrops(Scene &original, bool upload, bool readback) {
         (leading_full_clear(original) & 1)) {
         quality_world_dirty = false;
         select_world_target(true, upload);
-        settle();
+        if (!overlap_scene_)
+            settle();
+        else if (scene_pending)
+            advance_scene_slot();
     }
     if (copy_zoom_backdrop(original, upload))
         return;

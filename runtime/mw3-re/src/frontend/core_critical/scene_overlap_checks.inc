@@ -83,7 +83,9 @@ std::vector<std::uint8_t> draw_scene_sequence(bool overlap, bool fxaa, unsigned 
 // cleared after the first frame, so a copy taken too early or too late changes the pictures
 // after it. Later frames cover earlier ones: only the last few decide the final picture.
 std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
-                                             unsigned &full_waits) {
+                                             unsigned &full_waits,
+                                             const std::vector<std::uint32_t> *alpha = nullptr,
+                                             bool gpu_alpha = true) {
   namespace vk = mw34::vkscene;
   using Purpose = ::platform::ProducerPurpose;
   constexpr unsigned width = 1024, height = 768, frame_count = 40;
@@ -98,8 +100,8 @@ std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
   config.remaster_width = width;
   config.remaster_height = height;
   config.lens_flare = true;
-  vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {2, 1, 1, false}, false, {}, false,
-                        config);
+  vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {2, 1, 1, false}, false, {},
+                        alpha != nullptr, config);
   renderer.set_scene_overlap(overlap);
 
   const auto make_scene = [&](Purpose purpose, const VkRect2D &area, std::uint32_t colour,
@@ -152,6 +154,37 @@ std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
     return scene;
   };
 
+  const auto append_alpha = [&](vk::Scene &scene) {
+    if (!alpha)
+      return;
+    namespace abi = cc::geometry::alpha;
+    const auto polygon = (*alpha)[abi::polygon_offset];
+    vk::Draw draw = scene.draws.front();
+    draw.count = (*alpha)[polygon + abi::output_count];
+    draw.texture = -1;
+    draw.key = {1, 5, 6, 1, 8, 0, 1};
+    if (gpu_alpha) {
+      draw.native_alpha = vk::Renderer::queue_native_alpha_output(*alpha);
+      draw.native_alpha_vertex_offset = VkDeviceSize((*alpha)[polygon + abi::output]) * 4;
+      draw.native_alpha_index_offset = VkDeviceSize((*alpha)[polygon + abi::output_indices]) * 4;
+      draw.native_alpha_canvas = {0, 0, 32, 32};
+    } else {
+      draw.first = unsigned(scene.vertices.size() / sizeof(::platform::TLVertex));
+      const auto start = scene.vertices.size();
+      scene.vertices.resize(start + draw.count * sizeof(::platform::TLVertex));
+      for (unsigned index = 0; index < draw.count; ++index) {
+        ::platform::TLVertex vertex;
+        std::memcpy(&vertex, alpha->data() + (*alpha)[polygon + abi::output] + index * 8,
+                    sizeof(vertex));
+        vertex.sx = vertex.sx * width / 32.f;
+        vertex.sy = vertex.sy * height / 32.f;
+        std::memcpy(scene.vertices.data() + start + index * sizeof(vertex), &vertex, sizeof(vertex));
+      }
+    }
+    scene.order.push_back({false, unsigned(scene.draws.size())});
+    scene.draws.push_back(std::move(draw));
+  };
+
   // Making images and growing buffers needs full waits. Seven scenes a frame take turns with
   // ten scene sets, so after ten frames every set has held every scene and stops growing.
   constexpr unsigned warm_up_frames = 12;
@@ -169,6 +202,7 @@ std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
       world.order.push_back({true, 0});
     }
     world.order.push_back({false, 0});
+    append_alpha(world);
     renderer.render(world, false, false);
 
     const std::array<float, 4> bounds{float(zoom_rect.offset.x), float(zoom_rect.offset.y),
@@ -181,6 +215,7 @@ std::vector<std::uint8_t> draw_zoom_sequence(bool overlap, unsigned &overlapped,
     zoom.clears.push_back({2, {}, 0, {zoom_rect}});
     zoom.order.push_back({true, 0});
     zoom.order.push_back({false, 0});
+    append_alpha(zoom);
     renderer.render(zoom, false, false);
     require(renderer.zoom_backdrop_resident_for_test(),
             "The overlap check's zoom scene copied no picture");
@@ -375,4 +410,19 @@ void check_scene_overlap(SDL_Window *window, sdlfe::RendererBackend backend) {
     require(cc_mw3_re::testing::scene_overlap(*host) == threaded,
             "Scenes must overlap by default with the render thread, and only then");
   }
+}
+
+// Sorted world polygons and the zoom view must share neither slot uploads nor
+// arena generations, including the frame's neighbouring HUD shape draws.
+void check_native_alpha_zoom_overlap(const std::vector<std::uint32_t> &input) {
+  unsigned ignored{}, waits{}, overlapped{}, overlap_waits{};
+  const auto reference = draw_zoom_sequence(false, ignored, waits, &input, false);
+  const auto serial = draw_zoom_sequence(false, ignored, waits, &input, true);
+  const auto concurrent = draw_zoom_sequence(true, overlapped, overlap_waits, &input, true);
+  require(reference == serial && reference == concurrent,
+          "Sorted native alpha with an open zoom view changed pixels");
+  require(waits > 0 && overlap_waits == 0 && overlapped >= 10,
+          "Sorted native alpha with an open zoom view added full waits or lost overlap");
+  std::printf("Native alpha zoom: exact CPU/serial/overlap pixels; %u overlapped, %u full waits\n",
+              overlapped, overlap_waits);
 }

@@ -37,7 +37,45 @@
 
         <StackPanel x:Name="SectionGraphics" Visibility="Collapsed">
             <TextBlock Text="IMAGE QUALITY" Style="{StaticResource SettingsGroupHeading}" />
+            <TextBlock Text="Upscaling:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboUpscaler" Margin="0,0,0,6" SelectionChanged="ControlChanged"
+                      AutomationProperties.Name="Upscaling">
+                <ComboBoxItem Content="Off (Default)" Tag="off" />
+                <ComboBoxItem Content="AMD FSR" Tag="fsr" />
+            </ComboBox>
+            <TextBlock Text="FSR draws the 3D world at a lower resolution and rebuilds it at full size. The HUD and menus stay at full size."
+                       FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock x:Name="TxtUpscalerStatus" Visibility="Collapsed" FontSize="11"
+                       Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock Text="FSR quality:" FontWeight="SemiBold" Margin="0,8,0,6" />
+            <ComboBox x:Name="ComboUpscaleMode" Margin="0,0,0,12" SelectionChanged="ControlChanged"
+                      AutomationProperties.Name="FSR quality">
+                <ComboBoxItem Content="Native (Anti-aliasing only, sharpest)" Tag="native" />
+                <ComboBoxItem Content="Quality (Recommended, 67% resolution)" Tag="quality" />
+                <ComboBoxItem Content="Balanced (59% resolution)" Tag="balanced" />
+                <ComboBoxItem Content="Performance (50% resolution)" Tag="performance" />
+            </ComboBox>
+            <TextBlock Text="Sharpness:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboUpscaleSharpness" Margin="0,0,0,12"
+                      SelectionChanged="ControlChanged"
+                      AutomationProperties.Name="FSR sharpness">
+                <ComboBoxItem Content="Automatic (Default)" Tag="auto" />
+                <ComboBoxItem Content="Off" Tag="0" />
+                <ComboBoxItem Content="Low" Tag="25" />
+                <ComboBoxItem Content="Medium" Tag="50" />
+                <ComboBoxItem Content="High" Tag="80" />
+            </ComboBox>
+            <TextBlock Text="FSR version:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboFsrVersion" Margin="0,0,0,6" SelectionChanged="ControlChanged"
+                      AutomationProperties.Name="FSR version">
+                <ComboBoxItem Content="Automatic (FSR 4 where the graphics card supports it) (Default)" Tag="auto" />
+                <ComboBoxItem Content="FSR 3.1" Tag="3" />
+            </ComboBox>
+            <TextBlock Text="Quality, sharpness and version apply only while Upscaling is set to AMD FSR. Your choices are kept."
+                       FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
             <TextBlock Text="Anti-Aliasing (AA):" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <TextBlock x:Name="TxtAntiAliasingStatus" Visibility="Collapsed" FontSize="11"
+                       Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,6" />
             <ComboBox x:Name="ComboAA" Margin="0,0,0,16" SelectionChanged="ControlChanged">
                 <ComboBoxItem Content="FXAA (Fast Approximate Anti-Aliasing)" Tag="fxaa" />
                 <ComboBoxItem Content="2x Supersampling (2x SSAA)" Tag="2" />

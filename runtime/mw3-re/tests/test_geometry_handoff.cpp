@@ -19,8 +19,12 @@
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/app_hud.h"
 #include "mech3/hud.h"
+#include "frontend/core_critical/renderer/geometry/native_alpha_math.hpp"
+#include "gamez/zimage/zimg_library.h"
+#include "gamez/zimage/zimg_texture.h"
 
 #include <array>
+#include <bit>
 #include <cfenv>
 #include <cmath>
 #include <cstring>
@@ -1155,6 +1159,418 @@ void check_native_sky_handoff() {
     std::cout << "Native sky handoff: passed (" << sky_cases << " cases)\n";
 }
 
+void check_transparent_keys() {
+    unsigned cases = 0;
+    for (int rounding : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO})
+        for (bool strip : {false, true})
+            for (uint32_t mask : {0U, 0x10U, 0xfU, 0x3fU})
+                for (unsigned scenario = 0; scenario < 16; ++scenario) {
+                    FarFixture fixture;
+                    fixture.renderer.mode = cc::geometry::Mode::legacy;
+                    std::fesetround(rounding);
+                    fixture.material.flags = 1;
+                    fixture.texture.type = 4;
+                    zimg::Texture image{};
+                    image.flags = 2;
+                    fixture.entry.image = &image;
+                    auto &clip = zmod::draw_state().clip;
+                    const float left = 0, top = 0, right = 32, bottom = 32;
+                    std::memcpy(&clip.side_04, &left, 4);
+                    std::memcpy(&clip.side_08, &top, 4);
+                    std::memcpy(&clip.side_1c, &right, 4);
+                    std::memcpy(&clip.side_20, &bottom, 4);
+                    fixture.positions = {-1, -1, 2, 1, -1, 4, 1, 1, 6, -1, 1, 5};
+                    if (scenario & 1)
+                        fixture.positions[8] = .5f;
+                    if (scenario & 2)
+                        fixture.positions[6] = -8;
+                    if (scenario & 4)
+                        fixture.positions[1] = 9;
+                    if (scenario & 8)
+                        fixture.positions[11] = .25f;
+                    fixture.model.vertices = fixture.positions.data();
+                    fixture.count(0x14, 4);
+                    fixture.polygon.flags = (strip ? 0x400U : 0x100U) | 4;
+                    fixture.draw(mask); // Independent, full current native producer.
+                    zmth::matrix_stack().top = 1;
+                    zmth::matrix_stack().slot[1] = &fixture.camera;
+                    const auto resource = zmod::register_rigid_source(fixture.model).resource;
+                    const auto pieces =
+                        zmod::measure_transparent_geometry(fixture.model, *resource, mask, true);
+                    if (pieces.size() != fixture.emissions.size())
+                        std::cerr << "Alpha case strip=" << strip << " mask=" << mask
+                                  << " scenario=" << scenario << " measured=" << pieces.size()
+                                  << " native=" << fixture.emissions.size() << '\n';
+                    require(pieces.size() == fixture.emissions.size(),
+                            "Alpha key/native piece count changed");
+                    for (size_t i = 0; i < pieces.size(); ++i) {
+                        int32_t key;
+                        std::memcpy(&key, &fixture.emissions[i].vertices[0].sz, 4);
+                        require(pieces[i].key == key &&
+                                    pieces[i].vertices == fixture.emissions[i].vertices.size(),
+                                "Alpha first-corner/near/screen/strip key parity failed");
+                        require(pieces[i].count == (strip ? 3U : 6U),
+                                "Alpha piece lost its GPU index range");
+                    }
+                    if (!strip && scenario == 0) {
+                        require(pieces.size() == 1 &&
+                                    fixture.emissions[0].vertices[0].sz != 1.f / 4.25f,
+                                "Alpha sort key changed from first corner to centroid");
+                    }
+                    ++cases;
+                }
+    // A 64-corner input is valid when it fits; an actual 65th clipped
+    // corner must refuse before writing past position-only scratch storage.
+    for (bool crossing : {false, true}) {
+        FarFixture fixture;
+        zmod::draw_state().backface = 0;
+        fixture.material.flags = 1;
+        fixture.texture.type = 4;
+        zimg::Texture image{};
+        image.flags = 2;
+        fixture.entry.image = &image;
+        std::vector<uint32_t> indices(64);
+        std::vector<float> uvs(128);
+        fixture.positions.resize(64 * 3);
+        for (unsigned j = 0; j < 64; ++j) {
+            const double angle = double(j) * 6.283185307179586 / 64;
+            indices[j] = j;
+            fixture.positions[3 * j] = float(1.019 + 1.02 * std::cos(angle));
+            fixture.positions[3 * j + 1] = float(std::sin(angle));
+            fixture.positions[3 * j + 2] = 3;
+        }
+        fixture.model.vertices = fixture.positions.data();
+        fixture.polygon.vertex_indices = indices.data();
+        fixture.polygon.uvs = uvs.data();
+        fixture.polygon.flags = 64 | 0x100;
+        fixture.count(0x14, 64);
+        auto &clip = zmod::draw_state().clip;
+        const float left = crossing ? 16.f : 0.f, top = 0, right = 64, bottom = 64;
+        std::memcpy(&clip.side_04, &left, 4);
+        std::memcpy(&clip.side_08, &top, 4);
+        std::memcpy(&clip.side_1c, &right, 4);
+        std::memcpy(&clip.side_20, &bottom, 4);
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &fixture.camera;
+        const auto resource = zmod::register_rigid_source(fixture.model).resource;
+        bool overflow = false;
+        std::vector<cc::geometry::TransparentPiece> pieces;
+        try {
+            pieces = zmod::measure_transparent_geometry(fixture.model, *resource, 0xf);
+        } catch (const std::length_error &) {
+            overflow = true;
+        }
+        if (overflow != crossing || (!crossing && (pieces.size() != 1 || pieces[0].vertices != 64)))
+            std::cerr << "Alpha clip boundary crossing=" << crossing << " overflow=" << overflow
+                      << " pieces=" << pieces.size()
+                      << " vertices=" << (pieces.empty() ? 0 : pieces[0].vertices) << '\n';
+        require(overflow == crossing &&
+                    (crossing || (pieces.size() == 1 && pieces[0].vertices == 64)),
+                "Native alpha position clip did not charge/refuse its exact scratch capacity");
+    }
+    {
+        const auto saved = zmod::clip2d();
+        struct Restore {
+            zmod::Clip2D value;
+            ~Restore() { zmod::clip2d() = value; }
+        } restore{saved};
+        for (float depth : {.5f, 7e-8f, 1e-11f}) {
+            zmod::Clip2D input{};
+            input.tl[0] = {-1, 1, 1};
+            input.tl[1] = {0, 2, depth};
+            input.tl[2] = {1, 1, depth};
+            for (auto &work : input.work)
+                std::fill_n(work.color, 3, 128.f);
+            zmod::ScreenClip rect{};
+            rect.right = rect.bottom = 32;
+            zmod::clip2d() = input;
+            int32_t count = 3;
+            require(zmod::clip2d_textured_lit(rect, &count) && count == 4,
+                    "Native perspective witness did not clip");
+            if (depth == 1e-11f)
+                require(!std::isfinite(zmod::clip2d().work[1].light[1]),
+                        "Native zero-depth cancellation witness lost its NaN point slot");
+            auto positions = input;
+            count = 3;
+            bool refused = false;
+            try {
+                zmod::clip2d_depth(rect, &count, positions, true);
+            } catch (const std::domain_error &) {
+                refused = true;
+            }
+            require(refused == (depth != .5f),
+                    "Alpha position-only perspective admission accepted unsafe weights");
+        }
+    }
+    std::cout << "Transparent alpha perspective: finite weights and zero-depth refusal passed\n";
+    std::cout << "Transparent position clip capacity: passed (64-corner boundary cases)\n";
+    std::cout << "Transparent native key parity: passed (" << cases << " cases)\n";
+}
+
+struct AlphaQueueRenderer : Renderer {
+    struct Packet : platform::DeferredModelGeometry {
+        unsigned id;
+        explicit Packet(unsigned n) : id(n) {}
+    };
+    std::vector<unsigned> sequence;
+    bool throw_deferred = false;
+    bool supports_sorted_model_geometry() const noexcept override { return true; }
+    void draw_deferred_model_geometry(
+        std::shared_ptr<const platform::DeferredModelGeometry> packet) override {
+        if (throw_deferred)
+            throw std::runtime_error("Authored alpha emit interruption");
+        sequence.push_back(static_cast<const Packet &>(*packet).id);
+    }
+    void draw(platform::Primitive, const platform::TLVertex *vertices, int,
+              const platform::DrawState &state) override {
+        if (state.queue == platform::DrawQueue::Overlay) {
+            require(state.depth_always, "GPU alpha changed overlay depth state");
+            sequence.push_back(vertices[0].diffuse);
+            return;
+        }
+        require(state.blend && !state.depth_write && !state.depth_always &&
+                    state.source_blend == 5 && state.destination_blend == 6,
+                "Native mixed queue lost transparent blend/depth state");
+        sequence.push_back(vertices[0].diffuse);
+    }
+};
+
+void check_transparent_queue() {
+    FarState restore;
+    AlphaQueueRenderer renderer;
+    zvid::set_render3d(&renderer);
+    zvid::draw_state() = {};
+    zvid::device_state() = {};
+    zvid::device_state().z_write = 1;
+    const std::array<float, 18> depths{.4f, .2f, .3f, .2f, .2f, .2f, .2f, .2f, .2f,
+                                       .2f, .2f, .2f, .2f, .2f, .2f, .1f, .4f, .2f};
+    const auto add_cpu = [&](unsigned id) {
+        auto *vertices = zvid::queue_transparent(6, 3, nullptr);
+        require(vertices != nullptr, "Authored queue unexpectedly refused CPU polygon");
+        for (unsigned corner = 0; corner < 3; ++corner) {
+            vertices[corner] = {};
+            vertices[corner].sz = depths[id];
+            vertices[corner].diffuse = id;
+        }
+    };
+    for (unsigned id = 0; id < depths.size(); ++id)
+        add_cpu(id);
+    auto &queue = zvid::transparent_queue();
+    for (unsigned i = 0; i < queue.count; ++i)
+        queue.order[i] = queue.count - 1 - i;
+    zvid::sort_transparent();
+    std::vector<unsigned> expected(queue.order, queue.order + queue.count);
+    zvid::reset_producer_transport();
+    std::weak_ptr<const platform::DeferredModelGeometry> lifetime;
+    for (unsigned id = 0; id < depths.size(); ++id) {
+        if (id % 2) {
+            add_cpu(id);
+            continue;
+        }
+        int32_t key;
+        std::memcpy(&key, &depths[id], 4);
+        auto packet = std::make_shared<AlphaQueueRenderer::Packet>(id);
+        lifetime = packet;
+        require(zvid::queue_model_geometry({{key, 3, packet}}),
+                "GPU range did not enter native queue");
+    }
+    require(queue.count == depths.size() && queue.vertex_count == depths.size() * 3 &&
+                !lifetime.expired(),
+            "GPU range did not retain ownership or native capacity charge");
+    zvid::flush_transparent();
+    require(renderer.sequence == expected && queue.count == 0 && queue.vertex_count == 0 &&
+                lifetime.expired(),
+            "Mixed queue changed native equal-key permutation or flush lifetime");
+    // An intermediate flush must end this sort domain; a later entry never joins it.
+    renderer.sequence.clear();
+    add_cpu(0);
+    zvid::flush_transparent();
+    auto packet = std::make_shared<AlphaQueueRenderer::Packet>(15);
+    int32_t key;
+    std::memcpy(&key, &depths[15], 4);
+    require(zvid::queue_model_geometry({{key, 3, packet}}),
+            "Intermediate flush refused fresh range");
+    zvid::flush_transparent();
+    require(renderer.sequence == std::vector<unsigned>{0, 15},
+            "Intermediate alpha flush was deferred");
+    auto &overlay = zvid::overlay_list();
+    overlay.count = 1;
+    overlay.polys[0] = {};
+    overlay.polys[0].type = 1;
+    overlay.polys[0].count = 3;
+    overlay.polys[0].verts[0].diffuse = 9;
+    zvid::flush_overlay();
+    require(renderer.sequence == std::vector<unsigned>{0, 15, 9},
+            "GPU alpha escaped the transparent-before-overlay boundary");
+    queue.count = zvid::TransparentQueue::kMaxPolys - 1;
+    const auto old_count = queue.count;
+    require(!zvid::queue_model_geometry({{key, 3, packet}, {key, 3, packet}}) &&
+                queue.count == old_count,
+            "Whole-model polygon budget admission inserted a partial batch");
+    queue.count = 0;
+    queue.vertex_count = zvid::TransparentQueue::kMaxVerts - 5;
+    require(!zvid::queue_model_geometry({{key, 3, packet}, {key, 3, packet}}) && queue.count == 0 &&
+                queue.vertex_count == zvid::TransparentQueue::kMaxVerts - 5,
+            "Whole-model vertex budget admission inserted a partial batch");
+    zvid::reset_producer_transport();
+    require(zvid::queue_model_geometry({{key, 3, packet}}), "Unwind fixture admission failed");
+    renderer.throw_deferred = true;
+    bool threw = false;
+    try {
+        zvid::flush_transparent();
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    require(threw && queue.count == 0 && queue.vertex_count == 0,
+            "Interrupted GPU alpha flush retained stale queue entries");
+    zvid::reset_producer_transport();
+    std::cout << "Transparent mixed queue/order/capacity/unwind: passed\n";
+}
+
+void check_transparent_admission() {
+    FarFixture fixture;
+    AlphaQueueRenderer renderer;
+    zvid::set_render3d(&renderer);
+    fixture.material.flags = 1;
+    fixture.texture.type = 4;
+    zimg::Texture image{};
+    image.flags = 2;
+    fixture.entry.image = &image;
+    zmth::matrix_stack().top = 1;
+    require(zmod::submit_geometry(fixture.node),
+            "Type-4 whole model remained texture-alpha-type CPU");
+    require(renderer.submitted && renderer.last_reason == cc::geometry::CpuReason::none,
+            "Admitted type-4 model retained CPU census reason");
+    fixture.colors.fill(126.5f);
+    const auto copied = zmod::copy_rigid_materials(fixture.model, *fixture.model.render_geometry);
+    require(copied.size() == 1 && copied[0].color == 0xff7f7f7f,
+            "Type-4 colour used material RGB instead of native rounded polygon RGB");
+    const auto refuse_colour = [&](cc::geometry::CpuReason reason) {
+        for (auto mode : {cc::geometry::Mode::partial, cc::geometry::Mode::gpu}) {
+            renderer.mode = mode;
+            bool refused = false;
+            try {
+                refused = !zmod::submit_geometry(fixture.node);
+            } catch (const std::runtime_error &error) {
+                refused =
+                    std::string_view(error.what()).find(cc::geometry::cpu_reason_name(reason)) !=
+                    std::string_view::npos;
+            }
+            require(
+                refused && renderer.last_reason == reason && zvid::transparent_queue().count == 0,
+                "Native transparent colour refusal lost whole-model atomicity or strict reason");
+        }
+    };
+    fixture.colors[3] = 127.f;
+    refuse_colour(cc::geometry::CpuReason::transparent_vertex_colour);
+    fixture.colors.fill(126.5f);
+    zmod::lighting().tint_on = 1;
+    refuse_colour(cc::geometry::CpuReason::transparent_native_lighting);
+    zmod::lighting().tint_on = 0;
+    uint32_t lighting_mask = 1;
+    zmod::lighting().mask = &lighting_mask;
+    zmod::light_list().any = 1;
+    fixture.count(8, 1);
+    refuse_colour(cc::geometry::CpuReason::transparent_native_lighting);
+    zmod::light_list().any = 0;
+    fixture.count(8, 2);
+    zmod::fog().on = 1;
+    refuse_colour(cc::geometry::CpuReason::transparent_native_fog);
+    zmod::fog().on = 0;
+    {
+        zmod::ScopedRenderFog edge_only(10.f, 20.f);
+        refuse_colour(cc::geometry::CpuReason::transparent_native_fog);
+    }
+    fixture.count(8, 0);
+    // Native screen clipping interpolates floating attributes before packing.
+    // Its perspective weights need not sum to one after separate rounding.
+    // This is the retained 126.5 witness, through the real native clipper.
+    auto &clipped = zmod::clip2d();
+    clipped = {};
+    clipped.tl[0] = {679.0020751953125f, 50.f, 0.9243875741958618f};
+    clipped.tl[1] = {200.f, 200.f, .75f};
+    clipped.tl[2] = {-252.83314514160156f, 100.f, 0.46239006519317627f};
+    for (auto &work : clipped.work)
+        std::fill_n(work.color, 3, 126.5f);
+    int clipped_count = 3;
+    zmod::ScreenClip rectangle{};
+    rectangle.right = 800;
+    rectangle.bottom = 400;
+    require(zmod::clip2d_textured(rectangle, &clipped_count) && clipped_count == 4 &&
+                zvid::unlit_textured_diffuse(clipped.work[0].color, 1.f) == 0xff7e7e7e,
+            "Native uniform 126.5 clip no longer exercises interpolated-then-packed colour");
+    const auto saved_positions = fixture.positions;
+    for (bool near_cut : {false, true}) {
+        auto &clip = zmod::draw_state().clip;
+        clip.side_04 = clip.side_08 = 0;
+        const float extent = 32;
+        std::memcpy(&clip.side_1c, &extent, sizeof extent);
+        std::memcpy(&clip.side_20, &extent, sizeof extent);
+        fixture.positions = saved_positions;
+        fixture.model.vertices = fixture.positions.data();
+        fixture.positions[near_cut ? 2 : 0] = near_cut ? .5f : -5.f;
+        fixture.model.invalidate_render_geometry();
+        for (auto mode : {cc::geometry::Mode::partial, cc::geometry::Mode::gpu}) {
+            renderer.mode = mode;
+            bool refused = false;
+            try {
+                refused = !zmod::submit_geometry(fixture.node, nullptr, 0x1f);
+            } catch (const std::runtime_error &error) {
+                refused = std::string_view(error.what()).find("transparent-native-colour-clip") !=
+                          std::string_view::npos;
+            }
+            require(refused &&
+                        renderer.last_reason ==
+                            cc::geometry::CpuReason::transparent_native_colour_clip &&
+                        zvid::transparent_queue().count == 0,
+                    "Native colour cut escaped atomic refusal or strict diagnostics");
+        }
+    }
+    fixture.positions = saved_positions;
+    fixture.model.vertices = fixture.positions.data();
+    fixture.model.invalidate_render_geometry();
+    for (auto mode : {cc::geometry::Mode::partial, cc::geometry::Mode::gpu}) {
+        renderer.mode = mode;
+        fixture.material.alpha = 127;
+        bool refused = false;
+        try {
+            refused = !zmod::submit_geometry(fixture.node);
+        } catch (const std::runtime_error &error) {
+            refused =
+                std::string_view(error.what()).find("material-alpha") != std::string_view::npos;
+        }
+        require(refused && renderer.last_reason == cc::geometry::CpuReason::material_alpha,
+                "Type-4 admission masked material-alpha first refusal");
+    }
+    fixture.material.alpha = 255;
+    std::array<zmod::Polygon, 2> polygons{fixture.polygon, fixture.polygon};
+    polygons[1].priority = 1;
+    fixture.model.polygons = polygons.data();
+    fixture.count(0x10, 2);
+    for (auto mode : {cc::geometry::Mode::partial, cc::geometry::Mode::gpu}) {
+        renderer.mode = mode;
+        bool refused = false;
+        try {
+            refused = !zmod::submit_geometry(fixture.node);
+        } catch (const std::runtime_error &error) {
+            refused =
+                std::string_view(error.what()).find("material-priority") != std::string_view::npos;
+        }
+        require(refused && renderer.last_reason == cc::geometry::CpuReason::material_priority &&
+                    zvid::transparent_queue().count == 0,
+                "Type-4 model admitted an earlier polygon before a later first refusal");
+    }
+    fixture.model.polygons = &fixture.polygon;
+    fixture.count(0x10, 1);
+    renderer.mode = cc::geometry::Mode::cpu_reference;
+    require(!zmod::submit_geometry(fixture.node) &&
+                renderer.last_reason == cc::geometry::CpuReason::texture_alpha_type,
+            "Type-4 changed the CPU-reference route");
+    renderer.mode = cc::geometry::Mode::legacy;
+    require(!zmod::submit_geometry(fixture.node), "Type-4 changed the legacy route");
+    std::cout << "Transparent whole-model admission/remaining reasons: passed\n";
+}
+
 void check_far_regressions() {
     struct Group { const char *name; void (*run)(); };
     const Group groups[]{
@@ -1798,7 +2214,79 @@ void check_cpu_geometry_census() {
 }
 } // namespace
 
+void check_native_alpha_cpu_arithmetic() {
+    namespace arithmetic = cc::geometry::alpha;
+    const int saved = std::fegetround();
+    std::fesetround(FE_TONEAREST);
+    unsigned divisions = 0, roots = 0;
+    const auto check = [&](float x, float y) {
+        volatile float quotient = x / y;
+        if (std::isfinite(quotient)) {
+            require(cc::geometry::alpha::bits<std::uint32_t>(arithmetic::divide(x, y)) ==
+                        cc::geometry::alpha::bits<std::uint32_t>(float(quotient)),
+                    "Native alpha CPU integer division differs from native RTE");
+            ++divisions;
+        }
+        const float positive = std::abs(x);
+        require(cc::geometry::alpha::bits<std::uint32_t>(arithmetic::sqrt32(positive)) ==
+                    cc::geometry::alpha::bits<std::uint32_t>(std::sqrt(positive)),
+                "Native alpha CPU integer sqrt32 differs from native RTE");
+        volatile double xx = double(x) * double(x), yy = double(y) * double(y);
+        volatile double sum = xx + yy;
+        require(cc::geometry::alpha::bits<std::uint64_t>(arithmetic::sqrt64(sum)) ==
+                    cc::geometry::alpha::bits<std::uint64_t>(std::sqrt(sum)),
+                "Native alpha CPU integer sqrt64 differs from native RTE");
+        ++roots;
+    };
+    for (unsigned exponent = 0; exponent < 255; ++exponent) {
+        for (unsigned mantissa : {0u, 1u, 2u, 0x3fffffu, 0x400000u, 0x7ffffeu, 0x7fffffu}) {
+            const float x = cc::geometry::alpha::bits<float>((exponent << 23) | mantissa);
+            for (float y : {1.f, -1.f, 2.f, 3.f, 853.f, 16777215.f})
+                check(x, y);
+        }
+    }
+    std::uint32_t random = 5984;
+    const auto next = [&] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    for (unsigned i = 0; i < 200000; ++i) {
+        const auto xb = next(), yb = next();
+        const float x =
+            cc::geometry::alpha::bits<float>((xb & 0x807fffffu) | ((next() % 255u) << 23));
+        const float y =
+            cc::geometry::alpha::bits<float>((yb & 0x807fffffu) | ((1u + next() % 254u) << 23));
+        check(x, y);
+    }
+    // Native double squares avoid binary32 overflow and preserve the distance.
+    const float huge = 0x1p100f;
+    volatile float squared = huge * huge;
+    require(std::isinf(squared) && float(arithmetic::sqrt64(double(huge) * huge)) == huge,
+            "Double hypot overflow witness stopped distinguishing binary32");
+    // Packing boundaries remain truncation of a separately rounded +0.5.
+    for (unsigned byte = 0; byte < 255; ++byte) {
+        const float boundary = float(byte) + .5f;
+        for (float source :
+             {std::nextafter(boundary, 0.f), boundary, std::nextafter(boundary, 256.f)}) {
+            volatile float shifted = source + .5f;
+            require(std::uint32_t(shifted) ==
+                        ((zvid::unlit_textured_diffuse(std::array<float, 3>{source, 0, 0}.data(),
+                                                       1.f) >>
+                          16u) &
+                         255u),
+                    "Native alpha byte boundary contract changed");
+        }
+    }
+    std::fesetround(saved);
+    std::cout << "Native alpha CPU arithmetic: " << divisions << " divisions, " << roots
+              << " sqrt32/sqrt64 pairs and 765 byte-boundary rows passed\n";
+}
+
 int main() try {
+    check_native_alpha_cpu_arithmetic();
+    check_transparent_keys();
+    check_transparent_queue();
+    check_transparent_admission();
     float positions[]{-1, -1, 3, 1, -1, 3, 0, 1, 3};
     uint32_t indices[]{0, 1, 2};
     zmod::Material material{};
@@ -2219,10 +2707,8 @@ int main() try {
         const auto clean_ctx = zmod::current_model_context(cyc_node);
         require(clean_ctx.static_scenery,
                 "Clean rigid model was rejected from static_scenery");
-#ifndef MW3_PACKAGE_BUILD
         require(clean_ctx.temporal.valid,
                 "Clean rigid model was rejected from P3a moving temporal eligibility");
-#endif
         // Live cycle pointer without flags&4: GPU source still supported, but
         // temporal static and moving eligibility both reject conservatively.
         mat.cycle = &cycle;
@@ -2267,7 +2753,6 @@ int main() try {
         require(!zcls::fixture_motion_source_revision(life1).has_value(),
                 "fixture_motion_source_revision returned a value while camera history was off");
 
-#ifndef MW3_PACKAGE_BUILD
         zcls::interp::set_camera_history_enabled(true);
         const auto p0 = zcls::fixture_source_proof(life1);
         const auto m0 = zcls::fixture_motion_source_revision(life1);
@@ -2387,7 +2872,6 @@ int main() try {
                     ctx_new.temporal.valid && ctx_new.temporal.node_life == life2 &&
                     ctx_new.temporal.source_revision == 1,
                 "Same-address re-registered node reused stale motion_source_revision");
-#endif
         std::cout << "Temporal appearance vs motion-source revision check passed\n";
     }
     // #598: GPU screen-2D handoff checks for screen-2d-hud-panel (transparent queue

@@ -590,7 +590,8 @@ public static class PlaytestDiagnostics
             settings.AnisotropicFiltering, settings.DrawDistance, settings.FogDistance,
             settings.LocalCdAudio, settings.InstantReplay, settings.PerformanceMonitor,
             settings.RenderThread, settings.NightVisibility, settings.DynamicLighting,
-            settings.DaytimeLighting };
+            settings.DaytimeLighting, settings.Upscaler, settings.UpscaleMode,
+            settings.UpscaleSharpness, settings.FsrVersion };
 
     private static string[] SafeReadLines(string path)
     {
@@ -711,8 +712,16 @@ public static class PlaytestDiagnostics
     private static readonly Regex JoinFailedLine = new(
         @"(mw3: network: joining ).*( failed)", RegexOptions.CultureInvariant);
 
+    // The game writes down its arguments when it starts itself again.
+    private static readonly Regex AddressArgument = new(
+        @"(--(?:net-lan|join)[ =]""?)[^\s""]+", RegexOptions.CultureInvariant);
+
+    internal static string RedactAddressArgument(string text) =>
+        AddressArgument.Replace(text, "${1}<address>");
+
     internal static string RedactMultiplayer(string text)
     {
+        text = RedactAddressArgument(text);
         text = ChatLine.Replace(text, "${1}<player> says <chat removed>");
         text = PlayerEventLine.Replace(text, "${1}<player>${2}");
         text = SessionLine.Replace(text, m =>

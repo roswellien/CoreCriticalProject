@@ -33,6 +33,8 @@ inline std::string temp_dir(const char* name) {
 // Defined in test_program.cpp: puts the process-wide state back to a new
 // process's, between two apps in one process.
 void reset_process_state();
+// Ends a network game whose world is already gone (test_znet.cpp).
+void end_leaked_network_game();
 
 // What the program gives the engine, without a window.
 struct FakeWindow : platform::Window {

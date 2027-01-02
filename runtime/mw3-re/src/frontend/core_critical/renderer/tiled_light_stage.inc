@@ -3,6 +3,7 @@
 
 #include "effect_lighting.hpp"
 #include "frontend/sdl/log.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -61,6 +62,7 @@ struct ViewBudget {
 struct alignas(16) View {
   std::array<float, 12> camera{};
   std::array<float, 4> projection{};
+  // Nearest and farthest depth, then the frame's wrap_rounding (camera-space units); w unused.
   std::array<float, 4> depth{};
   std::array<uint32_t, 4> extent{};
 };
@@ -363,6 +365,56 @@ constexpr float kMax = 1e6f;
         return false;
     }
   }
+  return true;
+}
+
+// The world-to-camera matrix without the move the game makes to draw a repeated map block
+// (platform::ProducerView::wrap_offset). Undoing it gives every block the scene's one camera.
+[[nodiscard]] inline Mat34 without_wrap(Mat34 world_to_camera, const float (&wrap_offset)[3]) {
+  for (unsigned row = 0; row < 3; ++row) {
+    double translation = world_to_camera[row * 4 + 3];
+    for (unsigned axis = 0; axis < 3; ++axis)
+      translation += double(world_to_camera[row * 4 + axis]) * wrap_offset[axis];
+    world_to_camera[row * 4 + 3] = float(translation);
+  }
+  return world_to_camera;
+}
+
+// The most one axis of the camera's translation can be off by float32 rounding, when the
+// numbers it was computed from add up to `magnitude`.
+[[nodiscard]] inline double translation_rounding(double magnitude) noexcept {
+  return 8.0 * 0x1p-23 * magnitude;
+}
+
+// How far without_wrap can leave a camera from the scene's own. Take the largest of a frame's
+// draws and store it in every View's depth[2]: one value for the whole frame keeps the sharing
+// independent of draw order, and light_cull_tiled.comp widens every light by it.
+[[nodiscard]] inline float wrap_rounding(const float (&wrap_offset)[3]) noexcept {
+  double distance = 0;
+  for (float axis : wrap_offset)
+    distance += std::abs(double(axis));
+  return float(translation_rounding(distance));
+}
+
+// Whether two draws can use the same light lists. Everything must be equal except the
+// camera's translation, which may differ by float32 rounding: each repeated map block gets
+// its own rounding when its move is undone. The culling shader widens every light by more.
+[[nodiscard]] inline bool same_view(const View &a, const View &b) noexcept {
+  if (a.projection != b.projection || a.depth != b.depth || a.extent != b.extent)
+    return false;
+  for (unsigned row = 0; row < 3; ++row) {
+    for (unsigned column = 0; column < 3; ++column)
+      if (a.camera[row * 4 + column] != b.camera[row * 4 + column])
+        return false;
+  }
+  double magnitude = 0;
+  for (unsigned row = 0; row < 3; ++row)
+    magnitude += std::max(std::abs(double(a.camera[row * 4 + 3])),
+                          std::abs(double(b.camera[row * 4 + 3])));
+  const double tolerance = a.depth[2] + translation_rounding(magnitude);
+  for (unsigned row = 0; row < 3; ++row)
+    if (std::abs(double(a.camera[row * 4 + 3]) - b.camera[row * 4 + 3]) > tolerance)
+      return false;
   return true;
 }
 

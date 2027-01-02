@@ -23,6 +23,7 @@ static class GraphicsSetupUiChecks
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
         PhotoPageUiChecks.ExecuteUi(app, photoRoot);
+        ServerBrowserChecks.ExecuteUi(app, Path.Combine(photoRoot, "servers"), null);
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
         ExecuteSettingsTabs(Path.Combine(packFolderRoot, "tabs"), null);
@@ -129,8 +130,9 @@ static class GraphicsSetupUiChecks
         var tabs = new Dictionary<string, string[]>
         {
             ["Display"] = ["ComboWindowMode", "ComboResolution", "ChkVsync", "ChkPerformanceMonitor"],
-            ["Graphics"] = ["ComboAA", "ComboAF", "ComboDrawDist", "ChkDynamicLighting", "ChkShadows",
-                "ComboPomQuality", "ComboMechNormalMaps", "ChkLoadCache", "ChkRenderThread"],
+            ["Graphics"] = ["ComboUpscaler", "ComboUpscaleMode", "ComboUpscaleSharpness",
+                "ComboFsrVersion", "ComboAA", "ComboAF", "ComboDrawDist", "ChkDynamicLighting",
+                "ChkShadows", "ComboPomQuality", "ComboMechNormalMaps", "ChkLoadCache", "ChkRenderThread"],
             ["Effects"] = ["ChkEnhancedExplosions", "ChkMissileExhaust", "ChkWorldRain", "ChkCanopyDrops",
                 "ChkWaterDetail", "ChkCloudDetail"],
             ["Gameplay"] = ["ChkHeadlights", "ChkUpscaledCutscenes", "ChkCdAudio"],
@@ -423,7 +425,8 @@ static class GraphicsSetupUiChecks
     private static void CheckOptionalEffectsUi(GraphicsPreferencesPanel panel, string root)
     {
         var supportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-supported"),
-            explosions: true, rain: true, canopy: true, nightVisibility: true, daytimeLighting: true);
+            explosions: true, rain: true, canopy: true, nightVisibility: true,
+            daytimeLighting: true, fsrUpscaling: true);
         var unsupportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-unsupported"),
             explosions: false, rain: false, canopy: false);
         var rainOnlyRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-rain-only"),
@@ -520,6 +523,8 @@ static class GraphicsSetupUiChecks
               GameSetupWindow.NightVisibilityReviewText("off", false) == "Night Visibility: Off",
               "Unexpected Night Visibility review text.");
 
+        CheckUpscalingUi(panel, supported, rainOnly);
+
         // #1287: Daytime Lighting defaults off, needs Dynamic Lighting and a runtime that has it,
         // and keeps the player's choice whenever it is unavailable.
         var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
@@ -575,6 +580,121 @@ static class GraphicsSetupUiChecks
         // Restore panel state for the rest of ExecuteHeadlights.
         panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "normal" },
             supported);
+    }
+
+    /// <summary>#869: FSR defaults off, takes over anti-aliasing while it is on, and keeps every
+    /// choice on a runtime without it.</summary>
+    private static void CheckUpscalingUi(GraphicsPreferencesPanel panel,
+        Mw3ReRuntimeContract supported, Mw3ReRuntimeContract unsupported)
+    {
+        var upscaler = (ComboBox)panel.FindName("ComboUpscaler");
+        var mode = (ComboBox)panel.FindName("ComboUpscaleMode");
+        var sharpness = (ComboBox)panel.FindName("ComboUpscaleSharpness");
+        var version = (ComboBox)panel.FindName("ComboFsrVersion");
+        var antiAliasing = (ComboBox)panel.FindName("ComboAA");
+        var upscalerStatus = (TextBlock)panel.FindName("TxtUpscalerStatus");
+        var antiAliasingStatus = (TextBlock)panel.FindName("TxtAntiAliasingStatus");
+        static void Choose(ComboBox combo, string tag) => combo.SelectedItem =
+            combo.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == tag);
+        bool FsrChoicesAre(bool enabled) =>
+            mode.IsEnabled == enabled && sharpness.IsEnabled == enabled &&
+            version.IsEnabled == enabled;
+
+        panel.SetRuntimeSupport(supported);
+        Check(panel.Read() is { Upscaler: "off", UpscaleMode: "quality",
+                    UpscaleSharpness: "auto", FsrVersion: "auto" },
+              "Upscaling must default to off, quality, automatic sharpness and version.");
+        Check(upscaler.IsEnabled && FsrChoicesAre(enabled: false) && antiAliasing.IsEnabled &&
+              upscalerStatus.Visibility == Visibility.Collapsed &&
+              antiAliasingStatus.Visibility == Visibility.Collapsed,
+              "With upscaling off, only Upscaling and Anti-Aliasing should be available.");
+        // The theme dims an unavailable choice; without that it looks the same as the others.
+        Check(mode.Opacity == 0.5 && antiAliasing.Opacity == 1,
+              "A disabled choice must be dimmed and an available one must not.");
+
+        Choose(antiAliasing, "4");
+        Choose(upscaler, "fsr");
+        Check(FsrChoicesAre(enabled: true) && !antiAliasing.IsEnabled &&
+              antiAliasingStatus.Visibility == Visibility.Visible &&
+              antiAliasingStatus.Text.Contains("FSR"),
+              "Turning FSR on did not open its choices or explain why " +
+              "Anti-Aliasing is unavailable.");
+        Choose(mode, "balanced");
+        Choose(sharpness, "25");
+        Choose(version, "3");
+        static bool KeepsEveryChoice(GraphicsPreferences read) => read is
+            { AntiAliasing: "4", Upscaler: "fsr", UpscaleMode: "balanced",
+              UpscaleSharpness: "25", FsrVersion: "3" };
+        Check(KeepsEveryChoice(panel.Read()), "The FSR choices did not reach GraphicsPreferences.");
+
+        panel.SetRuntimeSupport(unsupported);
+        Check(!upscaler.IsEnabled && FsrChoicesAre(enabled: false) && antiAliasing.IsEnabled &&
+              upscalerStatus.Visibility == Visibility.Visible &&
+              !string.IsNullOrWhiteSpace(upscalerStatus.Text) &&
+              antiAliasingStatus.Visibility == Visibility.Collapsed,
+              "An older runtime must explain missing FSR and leave Anti-Aliasing available.");
+        Check(KeepsEveryChoice(panel.Read()), "An older runtime lost an FSR choice.");
+
+        panel.SetRuntimeSupport(supported);
+        var fsr = panel.Read();
+        var fsrOff = fsr with { Upscaler = "off" };
+        Check(GameSetupWindow.UpscalingReviewText(fsr, true) == "Upscaling: AMD FSR (Balanced)" &&
+              GameSetupWindow.UpscalingReviewText(fsr, false) == "Upscaling: Saved (unavailable)" &&
+              GameSetupWindow.UpscalingReviewText(fsrOff, true) == "Upscaling: Off" &&
+              GameSetupWindow.AntiAliasingReviewText(fsr, true) ==
+                  "AA: By FSR (4x SSAA if FSR cannot run)" &&
+              GameSetupWindow.AntiAliasingReviewText(fsr, false) == "AA: 4x SSAA" &&
+              GameSetupWindow.AntiAliasingReviewText(fsrOff, true) == "AA: 4x SSAA",
+              "Unexpected upscaling review text.");
+        var saved = new LauncherSettings();
+        fsr.ApplyTo(saved);
+        var filtering = $"{saved.AnisotropicFiltering}x AF";
+        Check(MainWindow.ImageQualitySummary(saved, true) == "AMD FSR (Balanced), " + filtering &&
+              MainWindow.ImageQualitySummary(saved, false) == "4 AA, " + filtering,
+              "The home page summary must name FSR only on a runtime that has it.");
+
+        Choose(upscaler, "off");
+        Check(antiAliasing.IsEnabled && FsrChoicesAre(enabled: false) &&
+              panel.Read() is { AntiAliasing: "4", UpscaleMode: "balanced" },
+              "Turning FSR off did not give Anti-Aliasing back or lost the FSR choices.");
+
+        // Saved choices load into the boxes. None of them is a default, so a box that is not
+        // filled in shows up here.
+        var savedFsr = new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr",
+            UpscaleMode = "performance", UpscaleSharpness = "80", FsrVersion = "3" };
+        panel.Load(savedFsr, supported);
+        Check(panel.Read() is { AntiAliasing: "4", Upscaler: "fsr", UpscaleMode: "performance",
+                    UpscaleSharpness: "80", FsrVersion: "3" },
+              "The saved FSR choices did not load into the panel.");
+        Check(FsrChoicesAre(enabled: true) && !antiAliasing.IsEnabled,
+              "Loading saved FSR choices did not open them and close Anti-Aliasing.");
+
+        // Unknown saved values show as the defaults, and a launch uses exactly what is shown.
+        var unknownUpscaler = new LauncherSettings { Upscaler = "dlss", UpscaleMode = "ultra",
+            UpscaleSharpness = "60", FsrVersion = "4" };
+        panel.Load(unknownUpscaler, supported);
+        Check(panel.Read() is { Upscaler: "off", UpscaleMode: "quality",
+                    UpscaleSharpness: "auto", FsrVersion: "auto" },
+              "Unknown saved upscaling values must show as the defaults.");
+        var unknownChoices = new LauncherSettings { Upscaler = "fsr", UpscaleMode = "ultra",
+            UpscaleSharpness = "60", FsrVersion = "4" };
+        foreach (var settings in new[] { savedFsr, unknownUpscaler, unknownChoices })
+        {
+            panel.Load(settings, supported);
+            var shown = panel.Read();
+            var launched = NativeGameRunner.PlanningOptionsForSettings(settings, supported, 800,
+                Array.Empty<string>(), Array.Empty<string>(), null).Preview!;
+            Check(shown.Upscaler == launched.Upscaler &&
+                  shown.UpscaleMode == launched.UpscaleMode &&
+                  shown.UpscaleSharpness == launched.UpscaleSharpness &&
+                  shown.FsrVersion == launched.FsrVersion,
+                  "A launch used other upscaling choices than the panel shows.");
+        }
+        Check(MainWindow.ImageQualitySummary(unknownUpscaler, true).StartsWith("FXAA AA") &&
+              MainWindow.ImageQualitySummary(unknownChoices, true).StartsWith("AMD FSR (Quality)"),
+              "The home page summary must use the defaults for unknown saved values.");
+        // The checks after this one expect Dynamic Lighting on.
+        panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true }, supported);
     }
 
     private static void CheckAsyncRuntimeDiscovery(GraphicsPreferencesPanel panel, string root,
@@ -669,7 +789,7 @@ static class GraphicsSetupUiChecks
     }
 
     private static string CreateEffectsRuntimeFixture(string runtimeRoot, bool explosions, bool rain, bool canopy,
-        bool nightVisibility = false, bool daytimeLighting = false)
+        bool nightVisibility = false, bool daytimeLighting = false, bool fsrUpscaling = false)
     {
         Directory.CreateDirectory(Path.Combine(runtimeRoot, "bin"));
         File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"),
@@ -739,6 +859,7 @@ static class GraphicsSetupUiChecks
         if (canopy) capabilities["canopy-drops"] = new System.Text.Json.Nodes.JsonArray(1);
         if (nightVisibility) capabilities["night-visibility"] = new System.Text.Json.Nodes.JsonArray(1);
         if (daytimeLighting) capabilities["daytime-lighting"] = new System.Text.Json.Nodes.JsonArray(1);
+        if (fsrUpscaling) capabilities["fsr-upscaling"] = new System.Text.Json.Nodes.JsonArray(1);
         var descriptor = new System.Text.Json.Nodes.JsonObject
         {
             ["schema_version"] = 2,

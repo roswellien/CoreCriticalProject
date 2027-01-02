@@ -32,13 +32,16 @@ enum class CommandPollResult : uint8_t {
   kUnload,
   kShowMaps,
   kNextMap,  // with argument()
+  kShowPlayers,
+  kKick,  // with argument()
   kInvalid,
   kEof,
 };
 
 // Nonblocking line reader for a redirected stdin pipe. Accepts only exact
-// "load", "unload", "maps" and "map ID" lines (LF or CRLF), caps work per tick, discards oversized
-// lines without unbounded allocation, and reports EOF without stalling ENet.
+// "load", "unload", "maps", "map ID", "players" and "kick PILOT" lines (LF or CRLF), caps work per
+// tick, discards oversized lines without unbounded allocation, and reports EOF without stalling
+// ENet.
 class PipeCommandReader {
  public:
   static constexpr size_t kMaxLineBytes = 64;
@@ -154,6 +157,8 @@ class RoundSupervisor {
   void handle_unload_command(sdlfe::EnetTransport& transport, std::ostream& out);
   void choose_next_map(std::ostream& out, const std::string& id);
   void show_maps(std::ostream& out) const;
+  void show_players(sdlfe::EnetTransport& transport, std::ostream& out) const;
+  void kick_pilot(sdlfe::EnetTransport& transport, std::ostream& out, const std::string& pilot);
   // Tells the operator when another map is next, and when none is left that can be loaded.
   void report_rotation(std::ostream& out);
   // The round's world could not be loaded, so another map gets its turn. Not for a world

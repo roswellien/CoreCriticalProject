@@ -34,13 +34,6 @@
 namespace {
 bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
-// Package builds never opt into host camera-cut diagnostics.
-#ifdef MW3_PACKAGE_BUILD
-constexpr bool kCameraHistoryAvailable = false;
-#else
-constexpr bool kCameraHistoryAvailable = true;
-#endif
-
 // A turn of `degrees` about the up axis, at `x` along the ground.
 void yaw_at(float degrees, float x, float m[12]) {
   const float r = degrees * 3.14159265f / 180.0f;
@@ -436,11 +429,7 @@ TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
     g_zoom_shows = true;
     zoom_step(3.1f);
     // There was no closed-window draw to remove the previous zoom snapshot.
-    if (kCameraHistoryAvailable) {
-      EXPECT(zcls::interp::camera_history_epoch(zoom) > before_reopen);
-    } else {
-      EXPECT(zcls::interp::camera_history_epoch(zoom) == before_reopen);
-    }
+    EXPECT(zcls::interp::camera_history_epoch(zoom) > before_reopen);
   }
   zcls::interp::set_step_camera({});
   zcls::interp::clear();
@@ -1465,7 +1454,7 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     zcls::camera_set_position(camera, 100.f, 2.f, 3.f);
     zcls::interp::record();
     const auto after_pos_cut = zcls::interp::camera_history_epoch(camera);
-    EXPECT(after_pos_cut == before_pos_cut + unsigned(kCameraHistoryAvailable));
+    EXPECT(after_pos_cut == before_pos_cut + 1);
     for (float alpha : {0.25f, 0.5f, 0.75f, 1.0f}) {
       zcls::interp::apply(alpha);
       EXPECT(zcls::interp::camera_history_epoch(camera) == after_pos_cut);
@@ -1476,7 +1465,7 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     zcls::camera_set_rotation(camera, 0.f, 2.0f, 0.f);
     zcls::interp::record();
     const auto after_angle_cut = zcls::interp::camera_history_epoch(camera);
-    EXPECT(after_angle_cut == before_angle_cut + unsigned(kCameraHistoryAvailable));
+    EXPECT(after_angle_cut == before_angle_cut + 1);
     for (float alpha : {0.25f, 0.5f, 0.75f, 1.0f}) {
       zcls::interp::apply(alpha);
       EXPECT(zcls::interp::camera_history_epoch(camera) == after_angle_cut);
@@ -1494,12 +1483,12 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     const auto before_two_step_pos = zcls::interp::camera_history_epoch(camera);
     zcls::camera_set_position(camera, 60.f, 2.f, 3.f);
     zcls::interp::record();
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + 1);
     zcls::camera_set_position(camera, 45.f, 2.f, 3.f);
     zcls::interp::record();
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + 1);
     zcls::interp::apply(0.75f);
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_pos + 1);
     EXPECT(near(camera_x(camera), 48.75f));
     zcls::interp::restore();
 
@@ -1508,12 +1497,12 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     const auto before_two_step_angle = zcls::interp::camera_history_epoch(camera);
     zcls::camera_set_rotation(camera, 0.f, 2.0f, 0.f);
     zcls::interp::record();
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + 1);
     zcls::camera_set_rotation(camera, 0.f, 1.2f, 0.f);
     zcls::interp::record();
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + 1);
     zcls::interp::apply(0.75f);
-    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == before_two_step_angle + 1);
     EXPECT(near(static_cast<const zcls::Camera*>(camera->data)->get<float>(0x24), 1.4f));
     zcls::interp::restore();
   }
@@ -1530,22 +1519,17 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     zcls::camera_set_position(camera, 5.f, 2.f, 3.f);  // moved outside a step
     {
       zcls::interp::PhotoDrawScope photo(.5f);
-      EXPECT(zcls::interp::camera_history_epoch(camera) ==
-             before_outside_move + unsigned(kCameraHistoryAvailable));
+      EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move + 1);
     }
     EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
     try {
       zcls::interp::PhotoDrawScope photo(.5f);
-      EXPECT(kCameraHistoryAvailable
-                 ? zcls::interp::camera_history_epoch(camera) > before_outside_move
-                 : zcls::interp::camera_history_epoch(camera) == before_outside_move);
+      EXPECT(zcls::interp::camera_history_epoch(camera) > before_outside_move);
       throw std::runtime_error("authored photo draw failure");
     } catch (const std::runtime_error&) {}
     EXPECT(zcls::interp::camera_history_epoch(camera) == before_outside_move);
     zcls::interp::apply(.5f);
-    EXPECT(kCameraHistoryAvailable
-               ? zcls::interp::camera_history_epoch(camera) > before_outside_move
-               : zcls::interp::camera_history_epoch(camera) == before_outside_move);
+    EXPECT(zcls::interp::camera_history_epoch(camera) > before_outside_move);
     zcls::interp::restore();
 
     // Deterministic node/data reuse: forgetting and re-recording the exact same
@@ -1575,8 +1559,7 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     EXPECT(zcls::interp::camera_history_epoch(camera) == 0);
     zcls::interp::record();
     const auto epoch_after_forget = zcls::interp::camera_history_epoch(camera);
-    EXPECT(kCameraHistoryAvailable ? epoch_after_forget > epoch_first
-                                   : epoch_after_forget == 1);
+    EXPECT(epoch_after_forget > epoch_first);
 
     receiver.cameras.clear();
     zcls::interp::apply(1.f);
@@ -1590,8 +1573,7 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     zcls::interp::clear();
     zcls::interp::record();
     const auto epoch_after_clear = zcls::interp::camera_history_epoch(camera);
-    EXPECT(kCameraHistoryAvailable ? epoch_after_clear > epoch_after_forget
-                                   : epoch_after_clear == 1);
+    EXPECT(epoch_after_clear > epoch_after_forget);
 
     // Off-counter advancement guard: disabled record/cut/apply/forget/clear must
     // never advance the global monotonic camera epoch counter.
@@ -1614,8 +1596,7 @@ TEST(interp_drawn_camera_sidecar_uses_the_blended_world_walk) {
     }
     zcls::interp::clear();
     zcls::interp::record();
-    EXPECT(zcls::interp::camera_history_epoch(camera) ==
-           epoch_after_clear + unsigned(kCameraHistoryAvailable));
+    EXPECT(zcls::interp::camera_history_epoch(camera) == epoch_after_clear + 1);
   }
   zvid::set_render3d(previous_receiver);
   zcls::interp::clear();
@@ -1796,7 +1777,7 @@ TEST(interp_camera_record_preserves_guest_fp) {
       std::fesetenv(&saved);
       EXPECT(set_rounding && rounding_after == rounding);
       EXPECT(flags_after == flags_before);
-      const auto expected_cuts = unsigned(cut_case.expect_cut && kCameraHistoryAvailable);
+      const auto expected_cuts = unsigned(cut_case.expect_cut);
       EXPECT(zcls::interp::camera_history_epoch(camera) == before_cut + expected_cuts);
     }
   }
@@ -1859,9 +1840,9 @@ TEST(interp_camera_record_disabled_skips_cut_detection_and_preserves_fp) {
   EXPECT(!zcls::interp::camera_history_enabled());
   {
     CameraHistoryEnableScope enabled(true);
-    EXPECT(zcls::interp::camera_history_enabled() == kCameraHistoryAvailable);
+    EXPECT(zcls::interp::camera_history_enabled());
     zcls::interp::clear();
-    EXPECT(zcls::interp::camera_history_enabled() == kCameraHistoryAvailable);
+    EXPECT(zcls::interp::camera_history_enabled());
   }
   EXPECT(!zcls::interp::camera_history_enabled());
   CameraHistoryEnableScope disabled(false);

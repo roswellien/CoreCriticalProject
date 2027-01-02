@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <utility>
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
@@ -160,55 +161,64 @@ inline const char* fallback_cpu_draw_name(cc::geometry::CpuReason reason,
 // A synchronous model-producer view, valid until end_model_draw(). Matrices use
 // GameZ row vectors. Original polygon/light/cache work still runs within the scope.
 struct ModelDrawContext {
-  const void* node = nullptr;
-  const float* model_to_world = nullptr;
-  const float* model_to_camera = nullptr;
-  // Optional canonical scene view, borrowed only for this synchronous scope.
-  const float* world_to_camera = nullptr;
-  float near_z = 0, clip_near = 0, far_z = 0, fx_near = 0, fy_near = 0, cx = 0, cy = 0;
-  float opacity = 1;
-  float damage_tint_rgb[3] = {};
-  float damage_tint_weight = 0;
-  bool ordinary = false, morphing = false, overlay = false;
-  uint32_t source_vertices = 0, source_polygons = 0;
-  bool second_pass = false;
-  // Ours (#1003, prototype): the carved walls of a draw-only refined terrain
-  // model. Only drawn, never read by the simulation, so the GPU path may take
-  // them even when the original models stay on the CPU path (legacy mode).
-  bool draw_only_detail = false;
-  // Ours (#107): true only for ordinary rigid static terrain/scenery walked
-  // from non-wrapped world partition cells (never moving/animated/sky/fade).
-  bool static_scenery = false;
-  // Ours (#598): the stock producer's already-counted refusal must accompany
-  // late prepared CPU fallback so begin_model_draw reuses that reason/name
-  // without recounting or retaining a raw node pointer across calls.
-  CpuDrawDiagnostic cpu_diagnostic{};
-  // Ours (#1199): development-only stable identity metadata for FidelityFX P3a
-  // moving GPU model motion. Populated only while MW34_TEMPORAL_INPUTS is on;
-  // never alters existing renderer eligibility fields such as morphing.
-  enum class TemporalRejectReason : uint8_t {
-    None = 0,
-    NoLifetime,
-    Blended,
-    Morphing,
-    Overlay,
-    Cycling,
-    Height,
-    WrongView,
-    Sky,
-  };
-  struct TemporalModelMetadata {
-    uint64_t node_life = 0;
-    uint32_t node_serial = 0;
-    uint64_t source_revision = 0;
-    uint64_t load_epoch = 0;
-    uintptr_t model_ptr = 0;
-    int32_t prepared_skin = 0;
-    const char* node_name = nullptr; // borrowed synchronously for this draw scope
-    TemporalRejectReason reject_reason = TemporalRejectReason::None;
-    bool cockpit = false;
-    bool valid = false;
-  };
+    // The native eligibility scan already visits every polygon. Other producers
+    // leave this unknown so the adapter checks their material list itself.
+    std::optional<bool> has_sorted_materials;
+    // Borrowed only during synchronous admission; deferred packets own their ranges.
+    const std::vector<cc::geometry::TransparentPiece> *transparent_pieces = nullptr;
+    // Finished raw shade/clip input. Successful synchronous admission may move
+    // this vector into an immutable deferred GPU lease. The producer retains
+    // continuation scalars before the call; GPU results are not read back.
+    std::vector<std::uint32_t> *native_alpha_words = nullptr;
+    const void *node = nullptr;
+    const float *model_to_world = nullptr;
+    const float *model_to_camera = nullptr;
+    // Optional canonical scene view, borrowed only for this synchronous scope.
+    const float *world_to_camera = nullptr;
+    float near_z = 0, clip_near = 0, far_z = 0, fx_near = 0, fy_near = 0, cx = 0, cy = 0;
+    float opacity = 1;
+    float damage_tint_rgb[3] = {};
+    float damage_tint_weight = 0;
+    bool ordinary = false, morphing = false, overlay = false;
+    uint32_t source_vertices = 0, source_polygons = 0;
+    bool second_pass = false;
+    // Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+    // model. Only drawn, never read by the simulation, so the GPU path may take
+    // them even when the original models stay on the CPU path (legacy mode).
+    bool draw_only_detail = false;
+    // Ours (#107): true only for ordinary rigid static terrain/scenery walked
+    // from non-wrapped world partition cells (never moving/animated/sky/fade).
+    bool static_scenery = false;
+    // Ours (#598): the stock producer's already-counted refusal must accompany
+    // late prepared CPU fallback so begin_model_draw reuses that reason/name
+    // without recounting or retaining a raw node pointer across calls.
+    CpuDrawDiagnostic cpu_diagnostic{};
+    // Ours (#1199): development-only stable identity metadata for FidelityFX P3a
+    // moving GPU model motion. Populated only while MW34_TEMPORAL_INPUTS is on;
+    // never alters existing renderer eligibility fields such as morphing.
+    enum class TemporalRejectReason : uint8_t {
+        None = 0,
+        NoLifetime,
+        Blended,
+        Morphing,
+        Overlay,
+        Cycling,
+        Height,
+        WrongView,
+        Sky,
+    };
+    struct TemporalModelMetadata {
+        uint64_t node_life = 0;
+        uint32_t node_serial = 0;
+        uint64_t source_revision = 0;
+        uint64_t load_epoch = 0;
+        uintptr_t model_ptr = 0;
+        int32_t prepared_skin = 0;
+        const char *node_name = nullptr; // borrowed synchronously for this draw scope
+        TemporalRejectReason reject_reason = TemporalRejectReason::None;
+        bool cockpit = false;
+        bool valid = false;
+    };
   TemporalModelMetadata temporal{};
 };
 
@@ -242,6 +252,15 @@ struct MaterialDrawContext {
 // with respect to native Node/Model/Material/TextureEntry storage.
 struct DeferredMaterialBinding {
   virtual ~DeferredMaterialBinding() = default;
+};
+
+struct DeferredModelGeometry {
+    virtual ~DeferredModelGeometry() = default;
+};
+struct QueuedModelGeometry {
+    std::int32_t key{};
+    std::uint32_t vertices{};
+    std::shared_ptr<const DeferredModelGeometry> packet;
 };
 
 // Borrowed native player actor node, valid only during the tick callback.
@@ -361,6 +380,19 @@ class Render3D {
                                        const CockpitLiveState&) {
     return false;
   }
+  // Synchronously returns GPU-generated raw work and vertices, with no native
+  // state mutation on refusal. Only the native alpha ABI may use this boundary.
+  virtual bool compute_native_alpha(std::vector<std::uint32_t>&) { return false; }
+  virtual bool supports_sorted_model_geometry() const noexcept { return false; }
+  virtual bool supports_native_alpha() const noexcept { return false; }
+  virtual cc::geometry::CpuReason preflight_model_geometry(
+      std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,
+      const std::vector<cc::geometry::Material>&) {
+    return cc::geometry::CpuReason::backend_refusal;
+  }
+  virtual void draw_deferred_model_geometry(std::shared_ptr<const DeferredModelGeometry>) {
+      throw std::runtime_error("Deferred GPU model geometry is unsupported");
+  }
   virtual cc::geometry::Submission submit_model_geometry(
       std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,
       const std::vector<cc::geometry::Material>&, const cc::geometry::Fog&) {
@@ -394,6 +426,9 @@ class Render3D {
   virtual void restore_producer_view(const ProducerViewRestoreToken&) noexcept {}
   virtual void abandon_producer_work() noexcept {}
   virtual void reset_producer_work() noexcept {}
+  // For the temporal inputs, which FSR needs: the draws that follow come from a separate pass, such as the
+  // player's cockpit, that uses the main world view's camera but carries no producer view.
+  virtual void set_main_camera_pass(bool) {}
   virtual void begin_gameplay_world() {}
   virtual void end_gameplay_world() {}
   // Development-only camera sidecars; all original rendering stays synchronous.

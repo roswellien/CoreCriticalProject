@@ -1545,9 +1545,9 @@ bool MainState::update() {
     if (!run.opened && run.screen == EntryRun::kPlay && !run.campaign.empty()) {
       const ModCampaign* found = nullptr;
       for (const ModCampaign& c : mod_campaigns())
-        if (c.mod == run.mod && c.id == run.campaign) found = &c;
+        if (c.mod == run.campaign_mod && c.id == run.campaign) found = &c;
       why = "its campaign is not among the mounted mods'";
-      if (found && campaign_enter(*found, &why)) why.clear();
+      if (found && campaign_enter(*found, &why, run.id)) why.clear();
       if (!why.empty()) std::printf("mw3: entry %s cannot be played: %s\n", run.id.c_str(), why.c_str());
     }
     if (run.opened || !why.empty()) {

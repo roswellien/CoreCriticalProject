@@ -78,6 +78,7 @@
             <Border Grid.Row="1" Background="#161B1B" BorderBrush="{StaticResource BrushRule}" BorderThickness="0,0,0,1">
                 <WrapPanel Orientation="Horizontal" Margin="16,0">
                     <RadioButton x:Name="TabPlay" Content="DASHBOARD" Style="{StaticResource NavTabStyle}" IsChecked="True" Checked="Tab_Checked" />
+                    <RadioButton x:Name="TabServers" Content="SERVERS" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                     <Button Content="CONTROLS" Click="OpenControls" Style="{StaticResource SecondaryButton}" Padding="12,8" Margin="4,6" />
                     <RadioButton x:Name="TabMods" Content="MODS &amp; PACKS" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                     <RadioButton x:Name="TabPhotoReplay" Content="PHOTO MODE" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
@@ -497,6 +498,16 @@
                             <!-- Not shown, but loading and saving settings go through it. -->
                             <CheckBox DockPanel.Dock="Top" Visibility="Collapsed" x:Name="ChkInstantReplay" Content="Replay buffer unavailable" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
                             <local:PhotoGalleryPanel x:Name="PhotoGallery" />
+                        </DockPanel>
+                    </Border>
+                </Grid>
+
+                <!-- Servers -->
+                <Grid x:Name="ViewServers" Visibility="Collapsed">
+                    <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="SERVERS" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,12" />
+                            <local:ServersPanel x:Name="Servers" />
                         </DockPanel>
                     </Border>
                 </Grid>
