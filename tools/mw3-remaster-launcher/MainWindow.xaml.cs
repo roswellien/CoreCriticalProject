@@ -350,9 +350,10 @@ namespace MW3RemasterLauncher
         /// anti-aliasing, but only on a game version that has it (#869).</summary>
         public static string ImageQualitySummary(LauncherSettings settings, bool supportsFsr)
         {
-            var fsrActive = settings.Upscaler == "fsr" && supportsFsr;
+            var upscaling = GraphicsPreferences.SavedUpscaling(settings);
+            var fsrActive = upscaling.Upscaler == "fsr" && supportsFsr;
             var antiAliasing = fsrActive
-                ? GraphicsPreferences.FsrDisplayName(settings.UpscaleMode)
+                ? GraphicsPreferences.FsrDisplayName(upscaling.Mode)
                 : settings.AntiAliasing.ToUpperInvariant() + " AA";
             return $"{antiAliasing}, {settings.AnisotropicFiltering}x AF";
         }

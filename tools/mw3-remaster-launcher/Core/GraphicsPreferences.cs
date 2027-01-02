@@ -1,5 +1,9 @@
 namespace MW3RemasterLauncher.Core;
 
+/// <summary>The upscaling choices that belong together (#869).</summary>
+public sealed record UpscalingChoices(string Upscaler, string Mode, string Sharpness,
+    string FsrVersion);
+
 /// <summary>A validated graphics selection shared by setup and normal launch.</summary>
 public sealed record GraphicsPreferences(int Width, int Height, string WindowMode,
     string AntiAliasing, int AnisotropicFiltering, int DrawDistance,
@@ -12,20 +16,52 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     string Upscaler = "off", string UpscaleMode = "quality", string UpscaleSharpness = "auto",
     string FsrVersion = "auto")
 {
-    public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
+    public static GraphicsPreferences From(LauncherSettings s) => From(s, SavedUpscaling(s));
+
+    private static GraphicsPreferences From(LauncherSettings s,
+        UpscalingChoices upscaling) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
         s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail,
         s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps,
         s.MissileExhaust, s.EnhancedExplosions, s.WorldRain, s.CanopyDrops,
         s.NightVisibility, s.DaytimeLighting,
-        s.Upscaler, s.UpscaleMode, s.UpscaleSharpness, s.FsrVersion);
+        upscaling.Upscaler, upscaling.Mode, upscaling.Sharpness, upscaling.FsrVersion);
 
-    public static bool IsKnownUpscaler(string value) => value is "off" or "fsr";
-    public static bool IsKnownUpscaleMode(string value) =>
+    /// <summary>
+    /// The saved upscaling choices, with the default in place of any value this launcher does not
+    /// know. A hand-edited file or one from a later launcher can hold such a value. Everything that
+    /// reads the saved choices uses this, so the game starts with what the settings page shows.
+    /// </summary>
+    public static UpscalingChoices SavedUpscaling(LauncherSettings s) => new(
+        IsKnownUpscaler(s.Upscaler) ? s.Upscaler : "off",
+        IsKnownUpscaleMode(s.UpscaleMode) ? s.UpscaleMode : "quality",
+        IsKnownUpscaleSharpness(s.UpscaleSharpness) ? s.UpscaleSharpness : "auto",
+        IsKnownFsrVersion(s.FsrVersion) ? s.FsrVersion : "auto");
+
+    /// <summary>Log text naming the saved values that were replaced, or null for none.</summary>
+    public static string? ReplacedUpscalingNote(LauncherSettings s)
+    {
+        var used = SavedUpscaling(s);
+        var replaced = new List<string>();
+        void Compare(string name, string saved, string usedValue)
+        {
+            if (saved != usedValue) replaced.Add($"{name} \"{saved}\" (using \"{usedValue}\")");
+        }
+        Compare("upscaler", s.Upscaler, used.Upscaler);
+        Compare("quality", s.UpscaleMode, used.Mode);
+        Compare("sharpness", s.UpscaleSharpness, used.Sharpness);
+        Compare("FSR version", s.FsrVersion, used.FsrVersion);
+        if (replaced.Count == 0) return null;
+        return "Upscaling: this launcher does not know the saved " +
+            string.Join(", ", replaced) + ".";
+    }
+
+    private static bool IsKnownUpscaler(string value) => value is "off" or "fsr";
+    private static bool IsKnownUpscaleMode(string value) =>
         value is "native" or "quality" or "balanced" or "performance";
-    public static bool IsKnownUpscaleSharpness(string value) =>
+    private static bool IsKnownUpscaleSharpness(string value) =>
         value is "auto" or "0" or "25" or "50" or "80";
-    public static bool IsKnownFsrVersion(string value) => value is "auto" or "3";
+    private static bool IsKnownFsrVersion(string value) => value is "auto" or "3";
 
     /// <summary>A summary's name for FSR at this quality, such as "AMD FSR (Quality)".</summary>
     public static string FsrDisplayName(string upscaleMode)
@@ -58,20 +94,13 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
             throw new InvalidOperationException("Choose a supported mech normal map level.");
         if (NightVisibility is not ("off" or "low" or "medium" or "high"))
             throw new InvalidOperationException("Choose a supported night visibility level.");
-        ValidateUpscaling(Upscaler, UpscaleMode, UpscaleSharpness, FsrVersion);
-    }
-
-    /// <summary>Shared with the launch path, which reads saved settings directly.</summary>
-    public static void ValidateUpscaling(string upscaler, string mode, string sharpness,
-        string fsrVersion)
-    {
-        if (!IsKnownUpscaler(upscaler))
+        if (!IsKnownUpscaler(Upscaler))
             throw new InvalidOperationException("Choose a supported upscaler.");
-        if (!IsKnownUpscaleMode(mode))
+        if (!IsKnownUpscaleMode(UpscaleMode))
             throw new InvalidOperationException("Choose a supported FSR quality.");
-        if (!IsKnownUpscaleSharpness(sharpness))
+        if (!IsKnownUpscaleSharpness(UpscaleSharpness))
             throw new InvalidOperationException("Choose a supported FSR sharpness.");
-        if (!IsKnownFsrVersion(fsrVersion))
+        if (!IsKnownFsrVersion(FsrVersion))
             throw new InvalidOperationException("Choose a supported FSR version.");
     }
 

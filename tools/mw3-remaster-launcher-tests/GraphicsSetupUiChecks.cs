@@ -607,6 +607,9 @@ static class GraphicsSetupUiChecks
               upscalerStatus.Visibility == Visibility.Collapsed &&
               antiAliasingStatus.Visibility == Visibility.Collapsed,
               "With upscaling off, only Upscaling and Anti-Aliasing should be available.");
+        // The theme dims an unavailable choice; without that it looks the same as the others.
+        Check(mode.Opacity == 0.5 && antiAliasing.Opacity == 1,
+              "A disabled choice must be dimmed and an available one must not.");
 
         Choose(antiAliasing, "4");
         Choose(upscaler, "fsr");
@@ -653,6 +656,44 @@ static class GraphicsSetupUiChecks
         Check(antiAliasing.IsEnabled && FsrChoicesAre(enabled: false) &&
               panel.Read() is { AntiAliasing: "4", UpscaleMode: "balanced" },
               "Turning FSR off did not give Anti-Aliasing back or lost the FSR choices.");
+
+        // Saved choices load into the boxes. None of them is a default, so a box that is not
+        // filled in shows up here.
+        var savedFsr = new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr",
+            UpscaleMode = "performance", UpscaleSharpness = "80", FsrVersion = "3" };
+        panel.Load(savedFsr, supported);
+        Check(panel.Read() is { AntiAliasing: "4", Upscaler: "fsr", UpscaleMode: "performance",
+                    UpscaleSharpness: "80", FsrVersion: "3" },
+              "The saved FSR choices did not load into the panel.");
+        Check(FsrChoicesAre(enabled: true) && !antiAliasing.IsEnabled,
+              "Loading saved FSR choices did not open them and close Anti-Aliasing.");
+
+        // Unknown saved values show as the defaults, and a launch uses exactly what is shown.
+        var unknownUpscaler = new LauncherSettings { Upscaler = "dlss", UpscaleMode = "ultra",
+            UpscaleSharpness = "60", FsrVersion = "4" };
+        panel.Load(unknownUpscaler, supported);
+        Check(panel.Read() is { Upscaler: "off", UpscaleMode: "quality",
+                    UpscaleSharpness: "auto", FsrVersion: "auto" },
+              "Unknown saved upscaling values must show as the defaults.");
+        var unknownChoices = new LauncherSettings { Upscaler = "fsr", UpscaleMode = "ultra",
+            UpscaleSharpness = "60", FsrVersion = "4" };
+        foreach (var settings in new[] { savedFsr, unknownUpscaler, unknownChoices })
+        {
+            panel.Load(settings, supported);
+            var shown = panel.Read();
+            var launched = NativeGameRunner.PlanningOptionsForSettings(settings, supported, 800,
+                Array.Empty<string>(), Array.Empty<string>(), null).Preview!;
+            Check(shown.Upscaler == launched.Upscaler &&
+                  shown.UpscaleMode == launched.UpscaleMode &&
+                  shown.UpscaleSharpness == launched.UpscaleSharpness &&
+                  shown.FsrVersion == launched.FsrVersion,
+                  "A launch used other upscaling choices than the panel shows.");
+        }
+        Check(MainWindow.ImageQualitySummary(unknownUpscaler, true).StartsWith("FXAA AA") &&
+              MainWindow.ImageQualitySummary(unknownChoices, true).StartsWith("AMD FSR (Quality)"),
+              "The home page summary must use the defaults for unknown saved values.");
+        // The checks after this one expect Dynamic Lighting on.
+        panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true }, supported);
     }
 
     private static void CheckAsyncRuntimeDiscovery(GraphicsPreferencesPanel panel, string root,

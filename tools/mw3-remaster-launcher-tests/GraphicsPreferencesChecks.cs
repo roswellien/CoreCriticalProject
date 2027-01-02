@@ -55,6 +55,23 @@ static class GraphicsPreferencesChecks
             if (!refused)
                 throw new Exception("An unknown upscaling choice passed validation: " + unknown);
         }
+
+        // A hand-edited file, or one from a later launcher, reads as the defaults. Saving such a
+        // value stays refused, as checked above.
+        var unknownSaved = new LauncherSettings
+            { Upscaler = "dlss", UpscaleMode = "ultra", UpscaleSharpness = "60",
+              FsrVersion = null };
+        if (!HasDefaults(GraphicsPreferences.From(unknownSaved)))
+            throw new Exception("Unknown saved upscaling values did not read as the defaults.");
+        var note = GraphicsPreferences.ReplacedUpscalingNote(
+            new LauncherSettings { Upscaler = "fsr", UpscaleSharpness = "60" });
+        if (note == null || !note.Contains("sharpness \"60\" (using \"auto\")") ||
+            note.Contains("fsr"))
+            throw new Exception("The note must name the replaced value and no other: " + note);
+        var knownChoices = new LauncherSettings { Upscaler = "fsr" };
+        if (GraphicsPreferences.ReplacedUpscalingNote(knownChoices) != null)
+            throw new Exception("Known upscaling values were reported as replaced.");
+
         choice.ApplyTo(settings.Current);
         settings.Save();
     }

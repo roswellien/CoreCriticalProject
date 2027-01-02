@@ -407,8 +407,7 @@ public sealed class NativeGameRunner
             throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
         if (settings.NightVisibility is not ("off" or "low" or "medium" or "high"))
             throw new InvalidOperationException("Unknown night visibility level: " + settings.NightVisibility);
-        GraphicsPreferences.ValidateUpscaling(settings.Upscaler, settings.UpscaleMode,
-            settings.UpscaleSharpness, settings.FsrVersion);
+        var upscaling = GraphicsPreferences.SavedUpscaling(settings);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -466,10 +465,10 @@ public sealed class NativeGameRunner
                 SupportsNightVisibility = contract.SupportsNightVisibility,
                 DaytimeLighting = settings.DaytimeLighting && settings.DynamicLighting,
                 SupportsDaytimeLighting = contract.SupportsDaytimeLighting,
-                Upscaler = settings.Upscaler,
-                UpscaleMode = settings.UpscaleMode,
-                UpscaleSharpness = settings.UpscaleSharpness,
-                FsrVersion = settings.FsrVersion,
+                Upscaler = upscaling.Upscaler,
+                UpscaleMode = upscaling.Mode,
+                UpscaleSharpness = upscaling.Sharpness,
+                FsrVersion = upscaling.FsrVersion,
                 SupportsFsrUpscaling = contract.SupportsFsrUpscaling
             }
         };
@@ -640,6 +639,8 @@ public sealed class NativeGameRunner
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
             environments, headlightBindings, uiPacks, skinPacks, scenery);
+        if (GraphicsPreferences.ReplacedUpscalingNote(settings) is string replacedUpscaling)
+            log(replacedUpscaling);
         if (!contract.SupportsMechNormalMaps)
             log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         if (!contract.SupportsMissileExhaust)

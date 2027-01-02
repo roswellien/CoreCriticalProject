@@ -184,18 +184,11 @@ public partial class GraphicsPreferencesPanel : UserControl
             if (!ComboResolution.Items.OfType<ComboBoxItem>().Any(x => x.Tag?.ToString() == resolution))
                 ComboResolution.Items.Add(new ComboBoxItem { Content = resolution + " (saved display resolution)", Tag = resolution });
             Select(ComboResolution, resolution);
-            // An unknown saved value shows as its default, like Night Visibility below.
-            Select(ComboUpscaler,
-                GraphicsPreferences.IsKnownUpscaler(settings.Upscaler) ? settings.Upscaler : "off");
-            Select(ComboUpscaleMode,
-                GraphicsPreferences.IsKnownUpscaleMode(settings.UpscaleMode)
-                    ? settings.UpscaleMode : "quality");
-            Select(ComboUpscaleSharpness,
-                GraphicsPreferences.IsKnownUpscaleSharpness(settings.UpscaleSharpness)
-                    ? settings.UpscaleSharpness : "auto");
-            Select(ComboFsrVersion,
-                GraphicsPreferences.IsKnownFsrVersion(settings.FsrVersion)
-                    ? settings.FsrVersion : "auto");
+            var upscaling = GraphicsPreferences.SavedUpscaling(settings);
+            Select(ComboUpscaler, upscaling.Upscaler);
+            Select(ComboUpscaleMode, upscaling.Mode);
+            Select(ComboUpscaleSharpness, upscaling.Sharpness);
+            Select(ComboFsrVersion, upscaling.FsrVersion);
             Select(ComboAA, settings.AntiAliasing == "1" ? "off" : settings.AntiAliasing);
             Select(ComboAF, settings.AnisotropicFiltering.ToString());
             Select(ComboDrawDist, settings.DrawDistance.ToString());

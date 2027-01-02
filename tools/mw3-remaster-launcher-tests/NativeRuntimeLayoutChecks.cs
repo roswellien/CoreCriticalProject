@@ -1417,14 +1417,16 @@ static class NativeRuntimeLayoutChecks
     private static void CheckUpscalingProjection(string root, JsonObject descriptor)
     {
         var descriptorPath = Path.Combine(root, "runtime.json");
-        var savedChoices = new[]
+        // Each saved choice, and what a launch must use for it. The last two hold values this
+        // launcher does not know: they must launch with the defaults instead of failing.
+        var cases = new (UpscalingChoices Saved, UpscalingChoices Used)[]
         {
-            new LauncherSettings { AntiAliasing = "4" },
-            new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr" },
-            new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr", UpscaleMode = "native",
-                UpscaleSharpness = "0", FsrVersion = "3" },
-            new LauncherSettings { AntiAliasing = "4", Upscaler = "fsr",
-                UpscaleMode = "performance", UpscaleSharpness = "80" }
+            (new("off", "quality", "auto", "auto"), new("off", "quality", "auto", "auto")),
+            (new("fsr", "quality", "auto", "auto"), new("fsr", "quality", "auto", "auto")),
+            (new("fsr", "native", "0", "3"), new("fsr", "native", "0", "3")),
+            (new("fsr", "performance", "80", "auto"), new("fsr", "performance", "80", "auto")),
+            (new("fsr", "ultra", "60", "4"), new("fsr", "quality", "auto", "auto")),
+            (new("dlss", "ultra", "60", "4"), new("off", "quality", "auto", "auto"))
         };
         try
         {
@@ -1438,8 +1440,11 @@ static class NativeRuntimeLayoutChecks
                 var supported = version == 1;
                 if (contract.SupportsFsrUpscaling != supported)
                     throw new Exception("FSR upscaling capability version was not respected.");
-                foreach (var settings in savedChoices)
+                foreach (var (saved, used) in cases)
                 {
+                    var settings = new LauncherSettings { AntiAliasing = "4",
+                        Upscaler = saved.Upscaler, UpscaleMode = saved.Mode,
+                        UpscaleSharpness = saved.Sharpness, FsrVersion = saved.FsrVersion };
                     var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract,
                         800, Array.Empty<string>(), Array.Empty<string>(), null);
                     var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
@@ -1454,13 +1459,13 @@ static class NativeRuntimeLayoutChecks
                         var position = argv.IndexOf(option);
                         return position < 0 ? null : argv[position + 1];
                     }
-                    var fsrChosen = settings.Upscaler == "fsr";
+                    var fsrChosen = used.Upscaler == "fsr";
                     var fsrActive = fsrChosen && supported;
-                    if (ValueOf("--cc-upscaler") != (supported ? settings.Upscaler : null) ||
-                        ValueOf("--cc-upscale-mode") != (fsrActive ? settings.UpscaleMode : null) ||
+                    if (ValueOf("--cc-upscaler") != (supported ? used.Upscaler : null) ||
+                        ValueOf("--cc-upscale-mode") != (fsrActive ? used.Mode : null) ||
                         ValueOf("--cc-upscale-sharpness") !=
-                            (fsrActive ? settings.UpscaleSharpness : null) ||
-                        ValueOf("--cc-fsr-version") != (fsrActive ? settings.FsrVersion : null))
+                            (fsrActive ? used.Sharpness : null) ||
+                        ValueOf("--cc-fsr-version") != (fsrActive ? used.FsrVersion : null))
                         throw new Exception(
                             "Upscaling argv did not follow the settings and runtime.");
                     // The planner calls 4x supersampling "ssaa4".
@@ -1473,16 +1478,6 @@ static class NativeRuntimeLayoutChecks
                             "Missing FSR upscaling was not reported to the player.");
                 }
             }
-            var unknownRefused = false;
-            try
-            {
-                NativeGameRunner.PlanningOptionsForSettings(
-                    new LauncherSettings { Upscaler = "unknown" },
-                    Mw3ReRuntimeContract.ReadStructure(root), 800, Array.Empty<string>(),
-                    Array.Empty<string>(), null);
-            }
-            catch (InvalidOperationException) { unknownRefused = true; }
-            if (!unknownRefused) throw new Exception("An unknown saved upscaler reached a launch.");
         }
         finally
         {
