@@ -12,8 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
-from donor_gaits import (AXIS, F, MOVING, controller_frames, initialize, leg_geometry,
-                         native_validation_times, pose, quat_matrix, require, sample, solve_leg)
+from donor_gaits import (AXIS, F, MAX_START_SHIFT, MOVING, controller_frames, decode_motion,
+                         foot_path_errors, initialize, leg_geometry, native_validation_times,
+                         pose, quat_matrix, require, sample, solve_leg)
 
 
 def rotation(matrix):
@@ -225,16 +226,38 @@ def integrate_velocity(velocities, start, end, duration):
     return total
 
 
-# How far a sole may be from the ground, as a share of the mech's height: six millimetres
+# How deep a sole may be in the ground, as a share of the mech's height: six millimetres
 # for a mech of this size. MW3's own Bushwacker stands that much too deep.
 CONTACT_TOLERANCE = 0.0007
-# A planted foot may slide no more than the MW3 mech's own, at the import's size. The
-# one percent covers the few millimetres by which transfer() may move a foot (keep_loop_start).
-SLIP_ALLOWANCE = 1.01
+# How far a standing sole may be above the ground. The two feet of a real mech are not exactly
+# equal: the MW5 Bushwacker's differ by 1.6 millimetres, which is just inside this share.
+HOVER_TOLERANCE = 0.0002
 # In a trot or run MW3's mechs leave the ground for a moment. A foot of another shape leaves
 # it slightly sooner or later: by up to this share of the loop, and two centimetres in height.
 LIFT_OFF_WINDOW = 0.025
 LIFT_OFF_TOLERANCE = 0.0025
+
+# The game moves a foot evenly from one animation key to the next. Hips that turn less than the
+# MW3 mech's take another path between the same two keys, so a planted foot is a hair ahead of or
+# behind MW3's in some slices of a few milliseconds and makes it up in others. Such a movement may
+# slide this much further in one slice, as a share of the mech's height...
+LESS_HIP_TURN_SLICE_SLIDE = 0.00005
+# ...but over the whole loop each foot may hardly slide further than the MW3 mech's.
+LESS_HIP_TURN_LOOP_SLIDE = 1.001
+
+
+def loop_slides(rows):
+    """Each planted foot's slide over the whole loop beside the MW3 mech's at the same size."""
+    totals = {}
+    for row in rows:
+        total = totals.setdefault((row["side"], row["direction"]), dict(
+            side=row["side"], direction=row["direction"], slide=0., mw3_slide=0., worst_slice_excess=0.))
+        total["slide"] += row["slip"]
+        total["mw3_slide"] += row["mw3_at_this_size"]
+        total["worst_slice_excess"] = max(total["worst_slice_excess"], row["slip"]-row["allowed_without_hips"])
+    for total in totals.values():
+        total["allowed"] = total["mw3_slide"]*LESS_HIP_TURN_LOOP_SLIDE
+    return list(totals.values())
 
 
 def nearby_lift(places, lowest_soles, index):
@@ -244,9 +267,21 @@ def nearby_lift(places, lowest_soles, index):
     return max(0., float(lowest_soles[nearby].max()))
 
 
-def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait, stride_share=1.):
+def start_shift_allowance(shift, key_count, first_place, last_place):
+    """How much of keep_loop_start()'s move of one left-foot key shows between two places.
+
+    The moved key is where the game starts the loop, at place 0. The foot moves evenly from key
+    to key, so the move fades out over one key on each side, and one of the game's 60 more.
+    """
+    reach = 1/key_count+1/60
+    near_start = first_place <= reach or last_place >= 1-reach
+    return shift*key_count*(last_place-first_place) if near_start else 0.
+
+
+def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait, stride_share=1., hip_turn=1.):
     """Judge one fitted movement on both models. `scale` is the size of the stride; a stride
-    shortened by `stride_share` leaves the sideways movement at the mech's full size."""
+    shortened by `stride_share` leaves the sideways movement at the mech's full size.
+    `hip_turn` is the share of the MW3 hips' twist and side tilt that the movement keeps."""
     speed = (13. if gait == 'limp' else refs.get('ground_speed', 10.)) if gait in MOVING else 0.
     target = initialize(document, gait, speed=speed)
     stock = initialize(donor_document, gait, speed=speed)
@@ -259,7 +294,16 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
     duration = target["duration"]
     # Include each key of the actual native 60-frame playback and midpoints.
     times = native_validation_times(target,refs['target_legs'])
+    places = np.asarray(times, float)/float(duration)
+    tracks, _ = decode_motion(document, gait)
+    donor_tracks, _ = decode_motion(donor_document, gait)
+    key_count, start_shift = len(tracks["hip"][0]), 0.
+    if gait in MOVING:
+        start = int(np.argmin(donor_tracks["lfoot"][0][:, 2]))
+        errors = foot_path_errors(tracks, donor_tracks, refs, scale/stride_share, stride_share)
+        start_shift = min(MAX_START_SHIFT, abs(float(errors["l"][start, 2])))
     failures, lod_reports = [], []
+    close_up_low = lowest_soles = None
     for lod, scene in enumerate(scenes):
         rig = project["rig"]
         names = [b["name"] for b in rig["bones"]]
@@ -271,7 +315,8 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         require(all(soles.values()), "Both fitted feet need sole geometry.")
         standing_low = [min(float(vertices[name][:, 2].min()) for name in soles[s]) for s in ("Left", "Right")]
         contact = CONTACT_TOLERANCE*project["target_height"]
-        require(max(map(abs, standing_low)) <= contact, "Standing sole is not on the ground.",
+        hover = HOVER_TOLERANCE*project["target_height"]
+        require(min(standing_low) >= -contact and max(standing_low) <= hover, "Standing sole is not on the ground.",
                 gait, lod=lod, soles=standing_low)
         full_height = max(points[:, 2].max() for points in vertices.values())-min(points[:, 2].min() for points in vertices.values())
         # The converter judges the height by this same limit.
@@ -343,18 +388,29 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
             stock_low.append(minima)
         stock_low = np.asarray(stock_low)
         stock_support = stock_low.min(axis=1)
-        places = np.asarray(times, float)/float(duration)
+        if close_up_low is None:
+            close_up_low = lowest_soles = low
+        lowest_soles = np.minimum(lowest_soles, low)
         for i in range(len(times)):
             frame_number = 60*times[i]/float(duration)
             for side in range(2):
-                # A sole that already stands a little deep isn't the movement's fault.
-                deepest_allowed = min(0., stock_low[i, side])+min(0., standing_low[side])-contact
+                # A sole that already stands a little deep isn't the movement's fault. Only the
+                # deeper of the two counts, or one fault would excuse the other.
+                deepest_allowed = min(0., stock_low[i, side], standing_low[side])-contact
                 if low[i, side] < deepest_allowed:
                     failures.append(dict(lod=lod, check="sole_penetration", frame=frame_number,
                                          side=side, measured=float(low[i, side]), stock=float(stock_low[i, side])))
-            stock_lift = nearby_lift(places, stock_support, i)
-            lift_tolerance = LIFT_OFF_TOLERANCE*project["target_height"]
-            if gait in MOVING and min(low[i]) > stock_lift+lift_tolerance:
+                # The far-away model must not sink when the game changes to it.
+                if low[i, side] < min(0., close_up_low[i, side])-contact:
+                    failures.append(dict(lod=lod, check="deeper_than_close_up", frame=frame_number, side=side,
+                                         measured=float(low[i, side]), close_up=float(close_up_low[i, side])))
+            if gait in MOVING:
+                highest_allowed = (nearby_lift(places, stock_support, i)
+                                   + LIFT_OFF_TOLERANCE*project["target_height"])
+            else:
+                # Standing and stepping on the spot keep a foot down all the time.
+                highest_allowed = max(0., stock_support[i])+contact
+            if min(low[i]) > highest_allowed:
                 failures.append(dict(lod=lod, check="ground_support", frame=frame_number, error=float(min(low[i]))))
         slip, slip_failures = [], []
         # A step on the spot has no ground speed, but its planted foot mustn't slide either.
@@ -370,10 +426,10 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                         travel_d = integrate_velocity(stock["velocities"], times[i-1], time, duration)
                     for side, prefix in enumerate("lr"):
                         # Native contact is ankle height relative to its standing reference.
-                        def contact(at):
+                        def planted(at):
                             frame = control_pose(refs["donor"][lod], stock["tracks"], at, duration,gait)
                             return abs(frame[prefix+"foot"][2, 3]-refs["donor"][lod]["world"][prefix+"foot"][1, 3]) <= .2
-                        if contact(times[i-1]) and contact(time):
+                        if planted(times[i-1]) and planted(time):
                             ankle_change = ankle[i, side]-ankle[i-1, side]
                             stock_change = wd[side]-previous_wd[side]
                             for direction, hip_t, hip_d, column, size in (
@@ -381,9 +437,17 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                     ("sideways", 0., 0., 1, scale/stride_share)):
                                 fitted_slip = abs(hip_t+ankle_change[column])
                                 stock_slip = abs(hip_d+stock_change[column])
-                                allowed = SLIP_ALLOWANCE*size*stock_slip+refs["epsilon"]
+                                allowed = size*stock_slip+refs["epsilon"]
+                                if prefix == "l" and direction == "along":
+                                    allowed += start_shift_allowance(start_shift, key_count,
+                                                                     places[i-1], places[i])
+                                allowed_without_hips = allowed
+                                if hip_turn < 1:
+                                    allowed += LESS_HIP_TURN_SLICE_SLIDE*project["target_height"]
                                 row = dict(frame=60*time/float(duration), side=prefix, direction=direction,
                                            slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
+                                           allowed_without_hips=float(allowed_without_hips),
+                                           mw3_at_this_size=float(size*stock_slip),
                                            hip_travel=float(hip_t), ankle_change=float(ankle_change[column]),
                                            elapsed_seconds=(time-times[i-1])/target["mult"])
                                 slip.append(row)
@@ -392,15 +456,23 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                 previous_wd = wd
             if slip_failures:
                 failures.append(dict(lod=lod, check="stance_slip", frames=slip_failures))
+        slides = loop_slides(slip) if hip_turn < 1 else []
+        too_far = [row for row in slides if row["slide"] > row["allowed"]]
+        if too_far:
+            failures.append(dict(lod=lod, check="loop_slide", frames=too_far))
         lod_reports.append(dict(lod=lod, reach_clamps=sum(row["clamps"] for row in clamp_frames),
                                 clamp_frames=clamp_frames, gaps=gaps, length_change=length_change,
                                 minimum_sole=low.min(axis=0).tolist(), maximum_support=float(np.min(low, axis=1).max()),
-                                standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
+                                standing_height=float(full_height), knee_errors=bends, stance_slip=slip,
+                                slice_slide_allowance=(LESS_HIP_TURN_SLICE_SLIDE*project["target_height"]
+                                                       if hip_turn < 1 else 0.),
+                                loop_slides=slides))
     return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
                 ground_speed=speed, maximum_ground_velocity=velocity_peak,
                 loop_seconds=float(duration)/target['mult'],
                 stock_loop_seconds=float(stock['duration'])/stock['mult'],
-                stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures)
+                stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures,
+                soles=dict(first=target["first"], places=places, stock=stock_low, fitted=lowest_soles))
 
 
 def write_strip_poses(output, project, document, refs, scenes, drop, gait):
