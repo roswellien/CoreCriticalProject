@@ -132,9 +132,10 @@ inline Hierarchy build(const Node *root, std::vector<Step> *steps = nullptr) {
 // Main thread only. The game draws a mech one part at a time, and every part needs the
 // whole mech's hierarchy. This keeps it between the parts of one scene, and from one scene
 // to the next. A kept node is only read after the walk from the live root has reached it, so
-// one that was freed in between is never touched. Each use walks the live mech again: a moved part gets its new matrix, worked out exactly as build() does,
-// and any other difference builds the hierarchy anew. A SourceAsset's own name counts are
-// not compared: they are fixed once the asset is loaded.
+// one that was freed in between is never touched. Each use walks the live mech again: a
+// moved part gets its new matrix, worked out exactly as build() does, and any other
+// difference builds the hierarchy anew. A SourceAsset's own name counts are not compared:
+// they are fixed once the asset is loaded.
 class Cache {
   public:
     struct Entry {
@@ -196,7 +197,8 @@ class Cache {
     // When the chosen models change: what was found out about them no longer holds.
     void clear() noexcept { entries_.clear(); }
 
-    static constexpr std::uint64_t kScenesKept = 16;
+    // A few frames. Too few would only cost a rebuild.
+    static constexpr std::uint64_t kScenesKept = 64;
 
   private:
     // Matrices are only kept while the rounding and other control bits stay the same.
