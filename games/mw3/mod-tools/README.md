@@ -413,6 +413,36 @@ the Hatamoto model renders correctly or that the native game reaches Instant Act
 pack active. For the attended check, import a fitted candidate, map both LODs, convert,
 export and install. Record the result in Instant Action.
 
+### Campaigns
+
+**File > New project > Campaign…** makes a campaign project: `campaign.json`, plus a `studio.json`
+with `type: campaign`. A campaign is an ordered list of missions, and each mission is one that an
+**installed** map pack provides. Adding a mission straight from a map project is not available yet;
+export and install the map first.
+
+- **Map changes:** a mission records its map pack's version and a fingerprint of the installed
+  `pack.json`. When the installed map differs, **Check** names the mission, and **Accept map
+  update** moves it to the installed copy. A missing map, mission or world build script is also named.
+- **Export** writes a checked `.mw3pack` into `build/campaign-<UTC timestamp>/`. The pack holds only
+  the campaign. It lists its map packs in `dependencies` and as `needs=` rows, so the game loads them
+  first, and players must install them too.
+- **The campaign ID** is the pack ID and the campaign file's name. Saved pilots are kept under it, so
+  changing it starts new saves.
+- **Saved, not used in game yet:** mission titles, briefing text, next missions, branch conditions,
+  salvage and the pilot roster stay in the project and are not put in the pack.
+- **Author and description** always go in `pack.json`. They go in the campaign file only when the
+  runtime reports that it accepts them; otherwise Export says they were left out.
+- **Install and play** installs through the launcher's pack installer, then starts the game at the
+  campaign's pilot screen (`--entry <id>~<id> --entry-play`). Studio does not confirm that the game
+  got there.
+
+A mission is refused when two installed packs declare its world, because the game would use only one
+of them. Loose mods in the player's own `mods` folder are not checked.
+
+The commands behind these buttons are `campaign-maps`, `campaign-validate`, `campaign-build` and
+`campaign-check` in [`studio_bridge.py`](studio_bridge.py). Automated checks use small placeholder
+maps, so they prove the pack's contents and rules, not that a mission plays.
+
 ### Installer upgrades and recovery
 
 Normal launcher builds include Mod Studio, shared Planner Python and the Mod Tools
