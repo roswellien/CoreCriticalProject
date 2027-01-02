@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json.Nodes;
 using CoreCriticalModStudio.Core;
 
 /// <summary>
@@ -76,11 +77,19 @@ internal static class DonorActivationChecks
             folder => ChangeLastByte(Path.Combine(folder, "donor/import-001/donor-import.json")));
         Refuse("edited MW3 mech", "stock-summary.json",
             folder => ChangeLastByte(Path.Combine(folder, "mw3/read-001/stock-summary.json")));
+        // The documents above stay as they are; only a file that they name changes.
+        string[] inputFiles = InputFilesOf(template.Folder);
+        foreach (string file in inputFiles)
+            Refuse("edited " + file, Path.GetFileName(file),
+                folder => ChangeLastByte(Path.Combine(folder, file)));
 
         string otherTools = Path.Combine(root, "other-tools");
         string presets = Path.Combine("donor_data", "presets");
         DonorFitFixture.CopyFolder(
             Path.Combine(fixture.ToolsFolder, presets), Path.Combine(otherTools, presets));
+        CheckHeldUntilCommit(fixture, template.Folder, Path.Combine(root, "held"), otherTools,
+            inputFiles);
+        await CheckDamagedReadAsync(fixture, template.Folder, Path.Combine(root, "damaged-read"));
         foreach (string preset in Directory.GetFiles(Path.Combine(otherTools, presets)))
             Append(preset);
         Refuse("updated preset", "preset changed", _ => { },
@@ -110,6 +119,71 @@ internal static class DonorActivationChecks
         DonorFitChecks.RequireRefusal(
             () => DonorFitConfirmation.Confirm(late, fitted, fixture.CreateBridge()),
             "game files changed", "Changed game files were not noticed.");
+    }
+
+    /// <summary>The files behind the import, the MW3 mech and the hand-made far-away model.</summary>
+    private static string[] InputFilesOf(string folder)
+    {
+        const string import = "donor/import-001/";
+        const string read = "mw3/read-001/";
+        var document = JsonNode.Parse(
+            File.ReadAllText(Path.Combine(folder, import + "donor-import.json")))!;
+        return
+        [
+            "authored-lod1.json",
+            import + document["exterior"]!["path"]!.GetValue<string>(),
+            import + document["skeleton"]!["path"]!.GetValue<string>(),
+            read + "controller-0.json", read + "controller-1.json",
+            read + "stand.json", read + "definition.json"
+        ];
+    }
+
+    /// <summary>
+    /// Everything that Confirm compared must stay unchanged until the project is saved.
+    /// </summary>
+    private static void CheckHeldUntilCommit(DonorFitFixture fixture, string template,
+        string folder, string toolsFolder, string[] inputFiles)
+    {
+        DonorFitFixture.CopyFolder(template, folder);
+        var project = MechProject.Open(folder);
+        var files = inputFiles.Select(file => Path.Combine(folder, file)).ToList();
+        files.Add(fixture.ReaderPath);
+        files.Add(Path.Combine(toolsFolder, "donor_data", "presets", "default-v1.json"));
+        List<string>? changeable = null;
+        DonorFitConfirmation.Confirm(project, DonorFitFlow.LoadCurrent(project)!,
+            fixture.CreateBridge(toolsFolder: toolsFolder),
+            new ProjectFileAccess.FileAccessHooks
+            {
+                BeforeTransactionCommit = () => changeable = files.Where(CanBeChanged).ToList()
+            });
+        DonorFitChecks.Require(changeable is { Count: 0 },
+            "These could change between the comparison and the commit: "
+                + string.Join(", ", changeable ?? ["nothing was looked at"]));
+    }
+
+    private static bool CanBeChanged(string path)
+    {
+        try
+        {
+            using var writer = new FileStream(
+                path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+            return true;
+        }
+        catch (IOException) { return false; }
+    }
+
+    /// <summary>After "Press Fit again", a damaged copy of the MW3 mech must be replaced.</summary>
+    private static async Task CheckDamagedReadAsync(
+        DonorFitFixture fixture, string template, string folder)
+    {
+        DonorFitFixture.CopyFolder(template, folder);
+        ChangeLastByte(Path.Combine(folder, "mw3/read-001/controller-0.json"));
+        await DonorFitFlow.FitAsync(MechProject.Open(folder), fixture.CreateBridge(),
+            new ModStudioSettings(Path.Combine(folder, "..", "settings.json")),
+            new DonorFitChoices(DonorFitFixture.MotionDonor),
+            Mw3MotionDonors.Read(fixture.StockRoot));
+        DonorFitChecks.Require(Directory.Exists(Path.Combine(folder, "mw3", "read-002")),
+            "The damaged MW3 mech was not read from the game again.");
     }
 
     private static int CountFileOpens(DonorFitFixture fixture, string template, string folder)

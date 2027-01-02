@@ -96,7 +96,19 @@ public static class DonorFitFlow
     }
 
     /// <summary>True while the game files still match the ones a mech was read from.</summary>
-    internal static bool GameFilesMatch(JsonObject summary, string stockRoot)
+    private static bool GameFilesMatch(JsonObject summary, string stockRoot)
+    {
+        var held = new List<FileStream>();
+        try { return HoldGameFiles(held, summary, stockRoot); }
+        finally { foreach (var stream in held) stream.Dispose(); }
+    }
+
+    /// <summary>
+    /// Does the same, and keeps the files open, so that they stay unchanged until the caller
+    /// closes them.
+    /// </summary>
+    internal static bool HoldGameFiles(
+        List<FileStream> held, JsonObject summary, string stockRoot)
     {
         if (summary["containers"] is not JsonObject containers) return false;
         foreach (var (name, record) in containers)
@@ -104,8 +116,11 @@ public static class DonorFitFlow
             var expected = RecordedFile.Read(record, name);
             var path = Path.Combine(
                 stockRoot, expected.Path.Replace('/', Path.DirectorySeparatorChar));
-            if (!File.Exists(path) || new FileInfo(path).Length != expected.Bytes
-                || DonorRunFiles.HashFile(path) != expected.Sha256) return false;
+            if (!File.Exists(path)) return false;
+            var stream = DonorRunFiles.OpenHeld(path);
+            held.Add(stream);
+            if (stream.Length != expected.Bytes || DonorRunFiles.Hash(stream) != expected.Sha256)
+                return false;
         }
         return true;
     }
@@ -152,10 +167,17 @@ public static class DonorFitFlow
         MechProject project, string motionDonor, string stockRoot)
     {
         if (project.Fit!["stock_summary"] is not JsonObject reference) return null;
-        string path;
-        try { path = ResolveReference(project, reference, "MW3 mech"); }
+        JsonObject summary;
+        try
+        {
+            string path = ResolveReference(project, reference, "MW3 mech");
+            summary = DonorRunFiles.ParseObject(File.ReadAllBytes(path), "stock-summary.json");
+            foreach (var file in DonorInputFiles.OfMotionDonor(summary))
+                DonorRunFiles.OpenVerified(
+                    Path.GetDirectoryName(path)!, file, DonorRunFiles.MaximumJsonBytes).Dispose();
+        }
+        // A damaged copy is simply read from the game again.
         catch (Exception error) when (error is IOException or InvalidDataException) { return null; }
-        var summary = DonorRunFiles.ParseObject(File.ReadAllBytes(path), "stock-summary.json");
         bool isSameMech = summary["motion_donor"]?.GetValue<string>() == motionDonor;
         return isSameMech && GameFilesMatch(summary, stockRoot)
             ? (JsonObject)reference.DeepClone()

@@ -105,15 +105,21 @@ internal static class DonorRunFiles
 
     public static string HashFile(string path)
     {
-        ExportSource.RequireUnlinkedPath(path);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = OpenHeld(path);
         return Hash(stream);
+    }
+
+    /// <summary>Opens a file that nobody can change while the stream is open.</summary>
+    public static FileStream OpenHeld(string path)
+    {
+        ExportSource.RequireUnlinkedPath(path);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
     }
 
     public static string Hash(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-    private static string Hash(Stream stream) =>
+    public static string Hash(Stream stream) =>
         Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
 
     public static JsonObject ParseObject(byte[] bytes, string label)

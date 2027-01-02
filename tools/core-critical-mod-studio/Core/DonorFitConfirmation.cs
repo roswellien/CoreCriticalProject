@@ -88,13 +88,20 @@ internal static class DonorFitConfirmation
 
         var importDocument = DonorRunFiles.ParseObject(DonorRunFiles.ReadVerified(
             project.Folder, import, DonorRunFiles.MaximumJsonBytes), "donor-import.json");
-        if (CurrentPresetHash(project, importDocument, bridge) != presetHash)
+        string importFolder = FolderOf(project, import);
+        HoldAll(held, importFolder, DonorInputFiles.OfImport(importFolder, importDocument));
+        if (project.Fit["authored_lod1"] is { } distanceModel)
+            HoldAll(held, project.Folder, [DonorInputFiles.ReadWithoutLength(
+                project.Folder, distanceModel, "hand-made far-away model")]);
+        if (HoldCurrentPreset(held, project, importDocument, bridge) != presetHash)
             throw new InvalidOperationException(
                 "The fitting preset changed after this fit was made. "
                 + "Press Fit again and look at the new result.");
         var summaryDocument = DonorRunFiles.ParseObject(DonorRunFiles.ReadVerified(
             project.Folder, summary, DonorRunFiles.MaximumJsonBytes), "stock-summary.json");
-        if (!DonorFitFlow.GameFilesMatch(summaryDocument, bridge.ResolveDonorInputs().StockRoot))
+        HoldAll(held, FolderOf(project, summary), DonorInputFiles.OfMotionDonor(summaryDocument));
+        if (!DonorFitFlow.HoldGameFiles(
+            held, summaryDocument, bridge.ResolveDonorInputs().StockRoot))
             throw new InvalidOperationException(
                 "The MW3 game files changed after this fit was made. "
                 + "Press Fit again and look at the new result.");
@@ -108,17 +115,33 @@ internal static class DonorFitConfirmation
         reference?["path"]?.GetValue<string>() == record.Path
         && reference["sha256"]?.GetValue<string>() == record.Sha256;
 
-    private static string CurrentPresetHash(
-        MechProject project, JsonObject import, BridgeClient bridge)
+    private static string FolderOf(MechProject project, RecordedFile document) =>
+        Path.GetDirectoryName(DonorRunFiles.Resolve(project.Folder, document.Path))!;
+
+    private static void HoldAll(
+        List<FileStream> held, string folder, IReadOnlyList<RecordedFile> files)
     {
+        foreach (var file in files)
+            held.Add(DonorRunFiles.OpenVerified(folder, file, SceneFile.MaximumBytes));
+    }
+
+    /// <summary>Returns the digest of the preset that Fit would use now.</summary>
+    private static string HoldCurrentPreset(List<FileStream> held, MechProject project,
+        JsonObject import, BridgeClient bridge)
+    {
+        string path;
         if (project.Fit!["preset"] is JsonObject chosen)
-            return DonorRunFiles.HashFile(
-                DonorFitFlow.ResolveReference(project, chosen, "fitting preset"));
-        // donor_fit.py picks its built-in preset the same way.
-        string name = import["source_kind"]?.GetValue<string>() == "mw5" ? "mw5-v1.json"
-            : "default-v1.json";
-        return DonorRunFiles.HashFile(
-            Path.Combine(bridge.ToolsFolder, "donor_data", "presets", name));
+            path = DonorFitFlow.ResolveReference(project, chosen, "fitting preset");
+        else
+        {
+            // donor_fit.py picks its built-in preset the same way.
+            string name = import["source_kind"]?.GetValue<string>() == "mw5" ? "mw5-v1.json"
+                : "default-v1.json";
+            path = Path.Combine(bridge.ToolsFolder, "donor_data", "presets", name);
+        }
+        var stream = DonorRunFiles.OpenHeld(path);
+        held.Add(stream);
+        return DonorRunFiles.Hash(stream);
     }
 
     /// <summary>
