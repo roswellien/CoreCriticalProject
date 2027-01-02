@@ -2233,12 +2233,28 @@ class CampaignCompilerTests(unittest.TestCase):
             "mission=alpha 3 id=m3\n",
         )
 
-        # The map packs' own reader of campaign files accepts the headings too.
+        parsed = _parse_campaign_file(text, allow_branches=True)
+        self.assertEqual(parsed["mission_ids"], ["m1", "m2", "m3"])
+        self.assertEqual(parsed["nexts"], ["m2", "end", None])
+
+        # The map packs' own reader of campaign files accepts the headings too, whatever the
+        # title says. A very long title is cut, so the file stays small.
         plain = _sample_project()
-        plain["missions"][0]["title"] = "Farm Raid"
         campaign_file = self.root / "titled.txt"
-        campaign_file.write_bytes(campaign.campaign_file_text(plain, False).encode("utf-8"))
-        self.assertEqual(pack_builder._parse_campaign_missions(campaign_file), [("alpha", 1)])
+        headings = {
+            "Farm Raid": "Farm Raid",
+            "# Zurück = BASES=99 bases=foo 1": "# Zurück = 1",
+            "x" * 79 + " tail": "x" * 79,
+            "y" * 5000: "y" * 80,
+        }
+        for title, heading in headings.items():
+            plain["missions"][0]["title"] = title
+            titled_text = campaign.campaign_file_text(plain, False)
+            self.assertEqual(titled_text, f"name=Iron March\nop={heading}\nmission=alpha 1\n")
+            campaign_file.write_bytes(titled_text.encode("utf-8"))
+            self.assertEqual(
+                pack_builder._parse_campaign_missions(campaign_file), [("alpha", 1)]
+            )
 
         # A title that isn't text or says nothing leaves the plain file as it was.
         for no_title in (None, 7, "", "bases=3"):

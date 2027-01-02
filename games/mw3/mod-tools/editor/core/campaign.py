@@ -1258,7 +1258,8 @@ def _mission_headings(missions: list[dict[str, Any]]) -> list[str]:
             title = ""
         words = "".join(c if c.isprintable() else " " for c in title).split()
         # The game reads a word such as "bases=2" in a heading as a setting.
-        titles.append(" ".join(word for word in words if not word.lower().startswith("bases=")))
+        heading = " ".join(word for word in words if not word.lower().startswith("bases="))
+        titles.append(heading[:MAX_CAMPAIGN_TITLE_CHARS].rstrip())
     if not any(titles):
         return []
     return [title or f"Mission {position}" for position, title in enumerate(titles, start=1)]
