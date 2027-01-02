@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +27,16 @@ namespace mech3::patch12 {
 // per file found.
 bool is_10(const std::string& path);
 void forget_files();  // after the mounts change
+// Isolated authoring readers must not reuse another install's cached identity.
+class FileVersionScope {
+ public:
+  FileVersionScope();
+  ~FileVersionScope();
+  FileVersionScope(const FileVersionScope&) = delete;
+  FileVersionScope& operator=(const FileVersionScope&) = delete;
+ private:
+  std::map<std::string, bool> saved_;
+};
 
 // The whole files 1.2 adds that 1.0 has nowhere (c3's multiplayer maps),
 // written to the write dir when the install's world is 1.0's and no mount has

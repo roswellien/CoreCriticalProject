@@ -2,7 +2,7 @@
 
 Usage, from the repository root:
     python games/mw3/mod-tools/pack_checker.py <pack folder or .mw3pack> \
-        [--runtime <mw3 executable>] [--install <game folder>]
+        [--runtime <mw3 executable>] [--install <game folder>] [--local-mod-studio]
 
 The checker first runs the contract 1 pack check from tools/packs/check_pack.py
 (imported, not copied) on the pack and prints each problem with its problem code.
@@ -623,8 +623,14 @@ def format_report(report: dict[str, Any], source: dict[str, Any]) -> tuple[list[
     return lines, errors, warnings
 
 
-def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> int:
-    """Run the whole check on a pack folder and return the exit code."""
+def check_pack_folder(pack: Path, runtime: str | None, install: str | None, *,
+                      local_mod_studio: bool = False) -> int:
+    """Run the whole check on a pack folder and return the exit code.
+
+    local_mod_studio is the explicit local Mod Studio development context: it is the
+    only thing that lets the contract 1 check accept the reserved development
+    min_engine_version 0.0.0, and it relaxes no other check.
+    """
     _reject_unsafe_entries(pack)
     if install is not None and not Path(install).is_dir():
         print(f"no game folder at {Path(install)}")
@@ -633,6 +639,7 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
         pack,
         native_runtime=Path(runtime) if runtime is not None else None,
         stock_root=Path(install) if install is not None else None,
+        local_mod_studio=local_mod_studio,
     )
     for problem in problems:
         print(problem.line())
@@ -725,6 +732,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FOLDER",
         help="the game folder to give the runtime; only used with --runtime",
     )
+    parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="accept the reserved development min_engine_version 0.0.0; only for a local "
+        "Mod Studio development pack, never for a shared or published one",
+    )
     return parser
 
 
@@ -738,7 +751,8 @@ def main(arguments: list[str]) -> int:
         return 2
     try:
         with pack_folder_argument(args.pack) as pack:
-            return check_pack_folder(pack, args.runtime, args.install)
+            return check_pack_folder(pack, args.runtime, args.install,
+                                     local_mod_studio=args.local_mod_studio)
     except InputError as error:
         print(error)
         return 2

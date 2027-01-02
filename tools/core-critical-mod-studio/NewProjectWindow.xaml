@@ -1,0 +1,37 @@
+<Window x:Class="CoreCriticalModStudio.NewProjectWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="New project" Width="460" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource BrushGround}" Foreground="{StaticResource BrushInk}"
+        FontFamily="{StaticResource FontBody}" FontSize="13">
+    <StackPanel Margin="24">
+        <TextBlock Text="New project" FontFamily="{StaticResource FontDisplay}" FontSize="20"
+                   Margin="0,0,0,20" />
+        <Label Content="Project _type" Target="{Binding ElementName=TypePicker}" />
+        <ComboBox x:Name="TypePicker" SelectedIndex="0" Margin="0,0,0,14">
+            <ComboBoxItem Content="Mech" />
+            <ComboBoxItem Content="Map (coming soon)" IsEnabled="False" />
+            <ComboBoxItem Content="Campaign (coming soon)" IsEnabled="False" />
+            <ComboBoxItem Content="Content (coming soon)" IsEnabled="False" />
+        </ComboBox>
+        <Label Content="_Model name" Target="{Binding ElementName=ModelName}" />
+        <TextBox x:Name="ModelName" MaxLength="15" Margin="0,0,0,6" />
+        <TextBlock Text="Up to 15 lowercase letters, digits or underscores; start with a letter."
+                   TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,16" />
+        <Label Content="_Start with" Target="{Binding ElementName=ChoicePicker}" />
+        <ComboBox x:Name="ChoicePicker" SelectedIndex="0" Margin="0,0,0,12">
+            <ComboBoxItem x:Name="EmptyChoice" Content="Empty" />
+            <ComboBoxItem x:Name="ImportDonorChoice" Content="Import donor" />
+            <ComboBoxItem x:Name="ExampleChoice" Content="Hatamoto-Chi example" />
+        </ComboBox>
+        <TextBlock Text="Empty projects save your settings while waiting for a donor fit."
+                   TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,12" />
+        <TextBlock x:Name="ValidationMessage" TextWrapping="Wrap" Margin="0,0,0,12"
+                   AutomationProperties.LiveSetting="Polite" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="Cancel" IsCancel="True" MinWidth="80" Margin="0,0,8,0" />
+            <Button Content="Create" IsDefault="True" Click="CreateProject" MinWidth="80" />
+        </StackPanel>
+    </StackPanel>
+</Window>

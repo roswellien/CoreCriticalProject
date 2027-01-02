@@ -491,7 +491,8 @@ class ConverterTests(unittest.TestCase):
             self.load_glb(document, binary).scene()
         model = self.load_glb(document, binary)
         with (
-            patch.object(data, "MAX_ALLOCATION_BYTES", 6000),
+            # Retain 6000 bytes of geometry headroom after the input/JSON reservation.
+            patch.object(data, "MAX_ALLOCATION_BYTES", model.budget.allocated + 6000),
             patch.object(glb.struct, "unpack_from", wraps=struct.unpack_from) as unpack,
             self.assertRaisesRegex(ConversionError, "accessor 0: allocation budget"),
         ):
