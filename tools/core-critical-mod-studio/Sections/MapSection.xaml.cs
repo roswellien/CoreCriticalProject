@@ -22,7 +22,8 @@ public partial class MapSection : UserControl, IStudioSection
     private const double RefusedMarkRadius = 12;
 
     // The one settings object the window hands to this section; the map panels get it too.
-    private ModStudioSettings settings = new();
+    // Until then it reads nothing.
+    private ModStudioSettings settings = ModStudioSettings.Unloaded();
     internal ModStudioSettings Settings
     {
         get => settings;

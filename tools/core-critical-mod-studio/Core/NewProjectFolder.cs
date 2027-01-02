@@ -102,9 +102,13 @@ public static class NewProjectFolder
         }
         // One space stands for every run of white space.
         var name = Regex.Replace(builder.ToString(), @"\s+", " ");
-        // "nul.txt" is refused too, so the part before the first dot must not be a device name;
-        // the words are appended to that part, which keeps the rest of the name. This runs
-        // before the length cut, so the appended words can't push the name past the limit.
+        // Windows refuses names that start or end with a space or a dot, so decide on the
+        // trimmed name: ".con" would otherwise become the reserved "con".
+        name = name.Trim(' ', '.');
+        // "nul.txt" is refused too, so the part before the first dot must not be a device
+        // name; the words are appended to that part, which keeps the rest of the name. This
+        // runs before the length cut, so the appended words can't push the name past the
+        // limit.
         int dot = name.IndexOf('.');
         var head = (dot < 0 ? name : name[..dot]).Trim();
         if (DeviceNames.Contains(head))
@@ -116,10 +120,8 @@ public static class NewProjectFolder
             // cutting there would split the pair.
             if (char.IsLowSurrogate(name[cut]))
                 cut--;
-            name = name[..cut];
+            name = name[..cut].TrimEnd(' ', '.');
         }
-        // Windows refuses names that start or end with a space or a dot.
-        name = name.Trim(' ', '.');
         if (name.Length == 0)
             return "New project";
         return name;
@@ -144,13 +146,16 @@ public static class NewProjectFolder
     /// </summary>
     public static string? CheckName(string? name)
     {
-        if (string.IsNullOrEmpty(name))
+        if (string.IsNullOrWhiteSpace(name))
             return "Type a name for the project.";
         if (name.Length > MaxNameLength)
             return $"The name is more than {MaxNameLength} characters long, because the files "
                 + "inside the project need the rest of Windows' path limit. Shorten the name.";
         foreach (char ch in name)
         {
+            if (ch is '\u2028' or '\u2029')
+                return "The name has a line separator character that Windows forbids in a "
+                    + "folder name. Remove it.";
             if (char.IsControl(ch))
                 return "The name has a character that can't be seen, such as a tab. Remove it.";
             if (InvalidNameChars.Contains(ch))
@@ -193,10 +198,27 @@ public static class NewProjectFolder
         {
             var suffix = number == 1 ? "" : " " + number;
             var maxBase = MaxNameLength - suffix.Length;
-            var cut = baseName.Length > maxBase ? baseName[..maxBase] : baseName;
+            var cut = baseName.Length > maxBase ? maxBase : baseName.Length;
+            // A low surrogate at the cut is the second half of the character before it, so
+            // cutting there would split the pair.
+            if (cut < baseName.Length && char.IsLowSurrogate(baseName[cut]))
+                cut--;
             // Windows drops a trailing space or dot, so the cut must not leave one behind.
-            return cut.TrimEnd(' ', '.') + suffix;
+            return baseName[..cut].TrimEnd(' ', '.') + suffix;
         }
+    }
+
+    /// <summary>
+    /// Shortens a button label to at most <paramref name="max"/> characters, without
+    /// splitting a surrogate pair and ending with an ellipsis when it was shortened.
+    /// </summary>
+    internal static string TrimLabel(string label, int max)
+    {
+        if (label.Length <= max) return label;
+        var cut = max - 1;
+        if (cut > 0 && char.IsLowSurrogate(label[cut]))
+            cut--;
+        return label[..cut] + "…";
     }
 
     /// <summary>

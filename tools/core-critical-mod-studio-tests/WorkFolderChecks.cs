@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json.Nodes;
 using CoreCriticalModStudio.Core;
+using MW3RemasterLauncher.Core;
 
 // Checks the work folder and creating a project by name: the settings that hold the work
 // folder, every refusal of WorkFolder.Check, Prepare, Suggest, the requireNewFolder switch
@@ -24,6 +25,7 @@ internal static class WorkFolderChecks
             CheckSuggest(suite);
             CheckCreateByName(suite);
             CheckSettings(suite);
+            CheckLauncherSettings(suite);
             CheckTypedNames(suite);
         }
         finally
@@ -36,7 +38,17 @@ internal static class WorkFolderChecks
     {
         var folder = Path.Combine(
             Path.GetTempPath(), "wf-" + Guid.NewGuid().ToString("N")[..8]);
-        return Directory.CreateDirectory(folder).FullName;
+        var created = Directory.CreateDirectory(folder).FullName;
+        // The fixture's accepted paths (a suggestion under Documents, a prepared work
+        // folder) must stay under the 100-character work-folder limit, so the root itself
+        // needs room for the longest suffix; a long user name in TEMP can leave too little.
+        const int longestAcceptedSuffix = 46; // "\s\suggest\Documents\Core Critical Mod Studio"
+        if (created.Length + longestAcceptedSuffix > PackLibrary.MaxRootLength)
+            throw new IOException(
+                $"The temporary folder is too long for the work-folder checks: \"{created}\" "
+                + $"leaves less than {longestAcceptedSuffix} of the {PackLibrary.MaxRootLength} "
+                + "characters the fixture needs. Set TEMP to a shorter folder.");
+        return created;
     }
 
     private static void CheckNamesAndFolderFor(string suite)
@@ -74,7 +86,12 @@ internal static class WorkFolderChecks
         Require(Reason("   ") is not null, "A blank folder was accepted.");
         Require(Reason("relative\\folder") is not null, "A relative path was accepted.");
         if (OperatingSystem.IsWindows())
-            Require(Reason(@"\\?\C:\work") is not null, "A device path was accepted.");
+        {
+            var deviceReason = Reason(@"\\?\C:\work");
+            Require(deviceReason is not null
+                && deviceReason.Contains("ordinary", StringComparison.Ordinal),
+                "A device path was accepted, or its refusal lost its reason: " + deviceReason);
+        }
 
         var platformRoot = Path.GetPathRoot(Path.GetFullPath(baseDir))!;
         var rootReason = Reason(platformRoot);
@@ -91,6 +108,104 @@ internal static class WorkFolderChecks
         var filePath = Path.Combine(baseDir, "a-file.txt");
         File.WriteAllText(filePath, "x");
         Require(Reason(filePath) is not null, "A file was accepted as the work folder.");
+
+        // An ancestor that is a file gives a refusal in plain words, no exception.
+        var underFile = Reason(Path.Combine(filePath, "child", "work"));
+        Require(underFile is not null && underFile.Contains("because", StringComparison.Ordinal),
+            "A folder under a file did not give a plain refusal: " + underFile);
+
+        // A drive that isn't ready gets the "isn't ready" text, not the NTFS text.
+        var notReadyReason = Reason(
+            Path.Combine(baseDir, "work"), MakeContext(baseDir, format: null));
+        Require(notReadyReason is not null
+            && notReadyReason.Contains("isn't ready", StringComparison.Ordinal)
+            && !notReadyReason.Contains("NTFS", StringComparison.Ordinal),
+            "A drive that isn't ready got the NTFS text: " + notReadyReason);
+
+        // A subst drive: the real path is on another drive letter, so refuse with that path.
+        var alias = Path.Combine(baseDir, "subst");
+        var substContext = MakeContext(baseDir,
+            resolveRealPath: p => p.StartsWith(alias, StringComparison.OrdinalIgnoreCase)
+                ? @"Q:\Real\Elsewhere" + p[alias.Length..]
+                : Path.GetFullPath(p));
+        var substReason = Reason(alias, substContext);
+        Require(substReason is not null
+            && substReason.Contains("is another name for", StringComparison.Ordinal)
+            && substReason.Contains(@"Q:\Real\Elsewhere", StringComparison.Ordinal)
+            && substReason.Contains("Choose that folder itself", StringComparison.Ordinal),
+            "A subst alias was not refused with its real path: " + substReason);
+
+        // A short 8.3 name hides a long real path; the limit applies to the real path.
+        var shortName = Path.Combine(baseDir, "SHORT~1");
+        var longReal = Path.Combine(baseDir, new string('r', 120));
+        var shortContext = MakeContext(baseDir,
+            resolveRealPath: p => p.StartsWith(shortName, StringComparison.OrdinalIgnoreCase)
+                ? longReal + p[shortName.Length..]
+                : Path.GetFullPath(p));
+        var shortReason = Reason(shortName, shortContext);
+        Require(shortReason is not null
+            && shortReason.Contains("at most 100", StringComparison.Ordinal),
+            "The 100-character limit was not applied to the real path: " + shortReason);
+
+        // A protected folder saved as a short name is compared by its real path.
+        var gameAlias = Path.Combine(baseDir, "GAMES~1");
+        var aliasContext = MakeContext(baseDir,
+            resolveRealPath: p => p.StartsWith(gameAlias, StringComparison.OrdinalIgnoreCase)
+                ? Path.Combine(baseDir, "Games", "MW3") + p[gameAlias.Length..]
+                : Path.GetFullPath(p),
+            gameFolders: [gameAlias]);
+        var aliasGameReason = Reason(Path.Combine(baseDir, "Games", "MW3", "work"), aliasContext);
+        Require(aliasGameReason is not null
+            && aliasGameReason.Contains("game folder", StringComparison.Ordinal),
+            "A game folder saved as a short name was not protected by its real path: "
+            + aliasGameReason);
+
+        // The same for the Studio's own folder, also when its saved path is the short name.
+        var installAlias = Path.Combine(baseDir, "INSTAL~1");
+        var realInstall = Path.Combine(baseDir, "Installed Studio");
+        var installAliasContext = MakeContext(baseDir, installRoot: installAlias,
+            resolveRealPath: p => p.StartsWith(installAlias, StringComparison.OrdinalIgnoreCase)
+                ? realInstall + p[installAlias.Length..]
+                : Path.GetFullPath(p));
+        Require(Reason(Path.Combine(realInstall, "Projects"), installAliasContext) is not null,
+            "The Studio's folder saved as a short name was not protected by its real path.");
+
+        // The real path lookup of this computer: an ordinary folder is itself, a missing one
+        // below it too, a link is its target, and an ordinary folder can be chosen.
+        var lookedUp = WorkFolderContext.ResolveRealPathOnComputer(baseDir);
+        Require(Path.GetPathRoot(lookedUp) == Path.GetPathRoot(baseDir)
+            && Path.GetFileName(lookedUp) == Path.GetFileName(baseDir)
+            && Directory.Exists(lookedUp),
+            "The real path of an ordinary folder is wrong: " + lookedUp);
+        var lookupLink = Path.Combine(baseDir, "lookup-link");
+        Require(NativeJunctions.TryCreateDirectoryJunction(lookupLink,
+            Folder(baseDir, "lookup-target"), out var lookupWhy),
+            "Junction fixture unavailable: " + lookupWhy);
+        var lookupTarget = WorkFolderContext.ResolveRealPathOnComputer(
+            Path.Combine(lookupLink, "not there", "work"));
+        Directory.Delete(lookupLink, recursive: false);
+        Require(lookupTarget == Path.Combine(lookedUp, "lookup-target", "not there", "work"),
+            "The real path below a link is wrong: " + lookupTarget);
+        var realLookupContext = MakeContext(baseDir,
+            resolveRealPath: WorkFolderContext.ResolveRealPathOnComputer);
+        var ordinaryReason = Reason(Path.Combine(baseDir, "ordinary", "work"), realLookupContext);
+        Require(ordinaryReason is null,
+            "An ordinary folder was refused with the real path lookup: " + ordinaryReason);
+
+        // The real write probe: a folder it can make passes, an ancestor that is a file
+        // refuses in plain words.
+        var probeOk = WorkFolderContext.ProbeRealComputer(
+            Path.Combine(baseDir, "probe-ok", "work"));
+        Require(probeOk is null, "The real write probe refused a folder it can make: " + probeOk);
+        Require(Directory.GetFileSystemEntries(baseDir, ".studio-write-*").Length == 0
+            && !Directory.Exists(Path.Combine(baseDir, "probe-ok")),
+            "The real write probe left something behind.");
+        var probeFileReason = WorkFolderContext.ProbeRealComputer(
+            Path.Combine(filePath, "under", "work"));
+        Require(probeFileReason is not null
+            && probeFileReason.Contains("is a file", StringComparison.Ordinal),
+            "The real write probe did not refuse a folder under a file in plain words: "
+            + probeFileReason);
 
         var realTarget = Folder(baseDir, "real-target");
         var link = Path.Combine(baseDir, "link");
@@ -299,6 +414,29 @@ internal static class WorkFolderChecks
             "FreeSpace did not report the drive's free space.");
         Require(WorkFolder.FreeSpace(Path.Combine(documents, "x"), unreadable) is null,
             "FreeSpace did not report unreadable free space as null.");
+
+        // A first suggestion that doesn't pass the checks for any reason — here a network
+        // Documents folder — falls back to the profile folder, then the NTFS drives by free
+        // space.
+        var netRoot = Path.Combine(baseDir, "Net");
+        var netDocuments = Path.Combine(netRoot, "Documents");
+        var netContext = MakeContext(baseDir, documentsFolder: netDocuments, userProfile: profile,
+            writeProbe: _ => null,
+            extraDrives: [new WorkFolderDrive(WithSeparator(netRoot), "NTFS", 100L << 30,
+                WorkFolderDriveKind.Network)]);
+        var netSuggested = WorkFolder.Suggest(netContext);
+        Require(netSuggested == Path.Combine(profile, "Core Critical Mod Studio"),
+            "A network Documents folder did not move the suggestion to the profile folder: "
+            + netSuggested);
+
+        // A too-long first suggestion moves to the profile folder as well.
+        var longDocuments = Path.Combine(baseDir, new string('d', 90), "Documents");
+        var longContext = MakeContext(baseDir, documentsFolder: longDocuments,
+            userProfile: profile, writeProbe: _ => null);
+        Require(WorkFolder.Suggest(longContext)
+            == Path.Combine(profile, "Core Critical Mod Studio"),
+            "A too-long Documents suggestion did not move to the profile folder: "
+            + WorkFolder.Suggest(longContext));
     }
 
     private static void CheckCreateByName(string suite)
@@ -436,6 +574,89 @@ internal static class WorkFolderChecks
             "A failed mech create left more than the foreign file behind.");
         mechForeignFolder = null;
 
+        // A foreign studio.json with our exact bytes that appears before ours is published is
+        // not ours: the cleanup leaves it alone.
+        var twinMap = Path.Combine(work, WorkFolder.MapsName, "Twin");
+        MapProject.Create(twinMap, MapProject.NewDocument("twin", "Twin", "c1"), install,
+            requireNewFolder: true);
+        var foreignBytes = File.ReadAllBytes(Path.Combine(twinMap, "studio.json"));
+        bool foreignFileWritten = false;
+        var failMapIdentical = Path.Combine(work, WorkFolder.MapsName, "FailMapIdentical");
+        var identicalHooks = new ProjectFileAccess.FileAccessHooks
+        {
+            AfterTempWriteBeforePublish = (target, _) =>
+            {
+                if (Path.GetFileName(target)
+                    .Equals("studio.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    File.WriteAllBytes(target, foreignBytes);
+                    foreignFileWritten = true;
+                    throw new IOException("simulated failure");
+                }
+            }
+        };
+        Expect<IOException>(() => MapProject.CreateInternal(failMapIdentical,
+            MapProject.NewDocument("fail_map_identical", "Fail Map Identical", "c1"), install,
+            identicalHooks, requireNewFolder: true));
+        Require(foreignFileWritten, "The foreign studio.json was never written.");
+        Require(Directory.Exists(failMapIdentical)
+            && Directory.GetFileSystemEntries(failMapIdentical).Select(Path.GetFileName)
+                .SequenceEqual(["studio.json"])
+            && File.ReadAllBytes(Path.Combine(failMapIdentical, "studio.json"))
+                .SequenceEqual(foreignBytes),
+            "A foreign byte-identical studio.json that appeared before ours was published was "
+            + "deleted.");
+
+        // The cleanup runs through the still-held pin, never follows a link and never
+        // deletes a file whose bytes changed.
+        var cleanupBase = Folder(baseDir, "cleanup");
+        var otherProject = Folder(cleanupBase, "other-project");
+        var otherStudio = Path.Combine(otherProject, "studio.json");
+        File.WriteAllText(otherStudio, "shared bytes");
+        var junctionLeaf = Path.Combine(cleanupBase, "link-leaf");
+        Require(NativeJunctions.TryCreateDirectoryJunction(junctionLeaf, otherProject, out var jw),
+            "Junction fixture unavailable: " + jw);
+        var changed = Path.Combine(cleanupBase, "changed.txt");
+        File.WriteAllText(changed, "changed bytes");
+        var unchanged = Path.Combine(cleanupBase, "unchanged.txt");
+        File.WriteAllText(unchanged, "written bytes");
+        var written = System.Text.Encoding.UTF8.GetBytes("written bytes");
+        using (var prefix = ProjectFileAccess.PinExistingPrefix(cleanupBase))
+        {
+            StudioProject.RemoveFailedCreation(prefix,
+            [
+                new StudioProject.CreatedFile("link-leaf",
+                    System.Text.Encoding.UTF8.GetBytes("shared bytes")),
+                new StudioProject.CreatedFile("changed.txt", written),
+                new StudioProject.CreatedFile("unchanged.txt", written)
+            ]);
+        }
+        Require(File.ReadAllText(otherStudio) == "shared bytes" && Directory.Exists(junctionLeaf),
+            "The cleanup followed or deleted a link.");
+        Require(File.ReadAllText(changed) == "changed bytes",
+            "The cleanup deleted a file whose bytes changed.");
+        Require(!File.Exists(unchanged), "The cleanup did not delete the file it wrote.");
+        Directory.Delete(junctionLeaf, recursive: false);
+
+        // A created folder that is replaced by a junction to another project meanwhile is
+        // not followed either.
+        using (var prefix = ProjectFileAccess.PinExistingPrefix(
+            Path.Combine(cleanupBase, "created-sub")))
+        {
+            Require(NativeJunctions.TryCreateDirectoryJunction(
+                Path.Combine(cleanupBase, "created-sub"), otherProject, out _),
+                "Junction fixture unavailable.");
+            StudioProject.RemoveFailedCreation(prefix,
+            [
+                new StudioProject.CreatedFile("studio.json",
+                    System.Text.Encoding.UTF8.GetBytes("shared bytes"))
+            ]);
+        }
+        Require(File.ReadAllText(otherStudio) == "shared bytes"
+            && Directory.Exists(Path.Combine(cleanupBase, "created-sub")),
+            "The cleanup deleted through a junction that replaced a created folder.");
+        Directory.Delete(Path.Combine(cleanupBase, "created-sub"), recursive: false);
+
         static ProjectFileAccess.FileAccessHooks ThrowOnStudioJson(string? foreignFolder) =>
             new()
             {
@@ -555,8 +776,76 @@ internal static class WorkFolderChecks
         using (new FileStream(lockedFile, FileMode.Open, FileAccess.Read, FileShare.Delete))
             Expect<IOException>(lockedSettings.Save);
         Require(File.ReadAllText(lockedFile) == good
-            && Directory.GetFiles(Path.GetDirectoryName(lockedFile)!).Length == 1,
+            && Directory.GetFiles(Path.GetDirectoryName(lockedFile)!)
+                .Count(name => !name.EndsWith(".lock", StringComparison.Ordinal)) == 1,
             "A save replaced or copied a settings file that was only locked.");
+
+        // The whole save runs under a lock file beside settings.json: while another Studio
+        // holds it, the save is tried again for at most 3 seconds and then fails in plain
+        // words; afterwards it works and merges over the file the other Studio wrote.
+        var sharedLockFile = Path.Combine(Folder(suite, "settings-two-studios"), "settings.json");
+        File.WriteAllText(sharedLockFile, """{"blender": "C:\\Tools\\blender.exe"}""");
+        var otherStudio = new ModStudioSettings(sharedLockFile);
+        var waiter = new ModStudioSettings(sharedLockFile) { WorkFolder = work };
+        using (var lockHandle = new FileStream(sharedLockFile + ".lock", FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None))
+        {
+            var started = DateTime.UtcNow;
+            Expect<IOException>(waiter.Save);
+            var waited = DateTime.UtcNow - started;
+            Require(waited >= TimeSpan.FromSeconds(2),
+                "The save did not try the lock again for seconds: " + waited);
+        }
+        otherStudio.SetupSeen = 2;
+        otherStudio.Save();
+        waiter.Save();
+        var merged = JsonNode.Parse(File.ReadAllText(sharedLockFile))!.AsObject();
+        Require(merged["work_folder"]!.GetValue<string>() == work
+            && merged["setup_seen"]!.GetValue<int>() == 2
+            && merged["blender"]!.GetValue<string>() == @"C:\Tools\blender.exe",
+            "The first save while another Studio creates the file did not merge over it: "
+            + File.ReadAllText(sharedLockFile));
+
+        // Invalid UTF-8 counts as "can't be read", so the copy is kept first; a BOM is fine.
+        var bomFile = Path.Combine(Folder(suite, "settings-bom"), "settings.json");
+        File.WriteAllBytes(bomFile,
+            new byte[] { 0xEF, 0xBB, 0xBF }.Concat(
+                System.Text.Encoding.UTF8.GetBytes("""{"setup_seen": 1}""")).ToArray());
+        Require(new ModStudioSettings(bomFile).SetupSeen == 1
+            && new ModStudioSettings(bomFile).LoadProblem is null,
+            "A BOM in the settings file was not accepted.");
+        var invalidFile = Path.Combine(Folder(suite, "settings-invalid-utf8"), "settings.json");
+        File.WriteAllBytes(invalidFile,
+            System.Text.Encoding.UTF8.GetBytes("""{"blender": "C:\\x""")
+                .Concat(new byte[] { 0xFF, 0xFE })
+                .Concat(System.Text.Encoding.UTF8.GetBytes("\"}")).ToArray());
+        var invalidOriginal = File.ReadAllBytes(invalidFile);
+        var invalidSettings = new ModStudioSettings(invalidFile);
+        Require(invalidSettings.LoadProblem is not null
+            && invalidSettings.LoadProblem.Contains("could not be read", StringComparison.Ordinal),
+            "Invalid UTF-8 did not count as unreadable.");
+        invalidSettings.SetupSeen = 1;
+        invalidSettings.Save();
+        var invalidBackups = Directory.GetFiles(Path.GetDirectoryName(invalidFile)!,
+            "settings.json.unreadable-*");
+        Require(invalidBackups.Length == 1
+            && File.ReadAllBytes(invalidBackups[0]).SequenceEqual(invalidOriginal)
+            && new ModStudioSettings(invalidFile).SetupSeen == 1,
+            "The invalid-UTF-8 file was not kept as a copy before the first write.");
+
+        // setup_seen is never lowered, in memory or on disk.
+        var seenFile = Path.Combine(Folder(suite, "settings-seen"), "settings.json");
+        File.WriteAllText(seenFile, """{"setup_seen": 2}""");
+        var seen = new ModStudioSettings(seenFile);
+        seen.SetupSeen = 1;
+        Require(seen.SetupSeen == 2, "setup_seen was lowered in memory.");
+        seen.Save();
+        Require(JsonNode.Parse(File.ReadAllText(seenFile))!["setup_seen"]!.GetValue<int>() == 2,
+            "setup_seen was lowered on disk.");
+        seen.SetupSeen = 3;
+        seen.Save();
+        Require(new ModStudioSettings(seenFile).SetupSeen == 3,
+            "A higher setup_seen did not round-trip.");
 
         // A save that fails keeps the changed value, so the next save writes it.
         var blocked = Path.Combine(Folder(suite, "settings-blocked"), "settings.json");
@@ -569,6 +858,33 @@ internal static class WorkFolderChecks
         blockedSettings.Save();
         Require(new ModStudioSettings(blocked).SetupSeen == 1,
             "A changed value was lost after a failed save.");
+    }
+
+    // The launcher's own settings.json is read with a BOM too, and a GamePath that names
+    // Mech3.exe protects its folder.
+    private static void CheckLauncherSettings(string suite)
+    {
+        var dataRoot = Folder(suite, "launcher-data");
+        var gameFolder = Path.Combine(dataRoot, "Games", "MW3");
+        Directory.CreateDirectory(gameFolder);
+        var exe = Path.Combine(gameFolder, "Mech3.exe");
+        File.WriteAllText(exe, "MZ");
+        var settingsPath = Path.Combine(dataRoot, "settings.json");
+        var json = $$"""{"GamePath": "{{exe.Replace("\\", "\\\\")}}"}""";
+        File.WriteAllBytes(settingsPath,
+            new byte[] { 0xEF, 0xBB, 0xBF }.Concat(
+                System.Text.Encoding.UTF8.GetBytes(json)).ToArray());
+        var (gameFolders, packLibrary) = WorkFolderContext.ReadLauncherFolders(dataRoot);
+        Require(gameFolders.Count == 1 && gameFolders[0] == gameFolder
+            && packLibrary is null,
+            "A GamePath naming Mech3.exe did not protect its folder (read with a BOM): "
+            + string.Join(";", gameFolders));
+
+        // Without the BOM it reads the same.
+        File.WriteAllText(settingsPath, json);
+        var withoutBom = WorkFolderContext.ReadLauncherFolders(dataRoot);
+        Require(withoutBom.GameFolders.Count == 1 && withoutBom.GameFolders[0] == gameFolder,
+            "The launcher settings did not read without a BOM.");
     }
 
     private static void CheckTypedNames(string suite)
@@ -589,6 +905,15 @@ internal static class WorkFolderChecks
             && !File.Exists(Path.Combine(parent, nextLong)),
             "The next free name for a 60-character name was not free or too long: " + nextLong);
 
+        // The next free name never cuts a surrogate pair in half.
+        var emojiName = new string('a', 57) + "\U0001F600";
+        Directory.CreateDirectory(Path.Combine(parent, emojiName));
+        var nextEmoji = NewProjectFolder.NextFreeName(parent, emojiName);
+        Require(nextEmoji == new string('a', 57) + " 2"
+            && nextEmoji.Length <= 60
+            && !nextEmoji.Any(char.IsSurrogate),
+            "The next free name cut a surrogate pair in half: " + nextEmoji);
+
         // CheckName accepts everything SafeName returns, over many odd names.
         var oddNames = new[]
         {
@@ -597,7 +922,11 @@ internal static class WorkFolderChecks
             "a" + new string('b', 59), new string('q', 61), "\t\n", "Name\x0001",
             "日本語の地図", "\U0001F680 emoji", "  spaced  out  ", "trailing...", "semi;colon",
             "percent%s", "star*", "quote\"", "less<", "greater>", "pipe|",
-            "con." + new string('d', 100), "com¹." + new string('e', 100)
+            "con." + new string('d', 100), "com¹." + new string('e', 100),
+            // Device names hidden behind leading dots or spaces must not come back reserved.
+            ".con", "..nul", ".com1.txt", " .aux", "nul. ",
+            // Line separators that Windows forbids are folded to a space by SafeName.
+            "a\u2028b", "a\u2029b", "\u2028", "\u00A0"
         };
         foreach (var name in oddNames)
         {
@@ -605,13 +934,17 @@ internal static class WorkFolderChecks
             var problem = NewProjectFolder.CheckName(safe);
             Require(problem is null,
                 $"CheckName refused what SafeName returns for \"{name}\": \"{safe}\": {problem}");
+            Require(!NewProjectFolder.IsDeviceName(safe),
+                $"SafeName returned the reserved device name \"{safe}\" for \"{name}\".");
         }
         // And it refuses the bad names with a reason.
         var badNames = new[]
         {
             "", " ", "con", "CON", "con.txt", "com¹", "a/b", "a\\b", "a:b", "a*b", "a?b",
             "a\"b", "a<b", "a>b", "a|b", "\x01", " lead", "trail ", "trail.",
-            new string('z', 61)
+            new string('z', 61),
+            // Only white space of any kind, and the line separator characters.
+            "\u00A0", "\u2028", "\u2029", "a\u2028b", "a\u2029b", " \u00A0 "
         };
         foreach (var name in badNames)
             Require(NewProjectFolder.CheckName(name) is not null,
@@ -625,14 +958,17 @@ internal static class WorkFolderChecks
 
     private static WorkFolderContext MakeContext(
         string baseDir,
-        string format = "NTFS",
+        string? format = "NTFS",
         long? freeSpace = 100L * 1024 * 1024 * 1024,
         WorkFolderDriveKind kind = WorkFolderDriveKind.Fixed,
         Func<string, string?>? writeProbe = null,
         IReadOnlyList<WorkFolderDrive>? extraDrives = null,
         string? documentsFolder = null,
         string? userProfile = null,
-        IReadOnlyList<string>? oneDrive = null)
+        IReadOnlyList<string>? oneDrive = null,
+        Func<string, string>? resolveRealPath = null,
+        IReadOnlyList<string>? gameFolders = null,
+        string? installRoot = null)
     {
         var drives = new List<WorkFolderDrive>
         {
@@ -646,12 +982,13 @@ internal static class WorkFolderChecks
             UserProfileFolder = userProfile ?? Path.Combine(baseDir, "User"),
             OneDriveFolders = oneDrive ?? [],
             Drives = drives,
-            InstallRoot = Path.Combine(baseDir, "Install"),
+            InstallRoot = installRoot ?? Path.Combine(baseDir, "Install"),
             LauncherDataRoot = Path.Combine(baseDir, "AppData", "MW3Remaster"),
             PackLibraryFolder = Path.Combine(baseDir, "Packs"),
-            GameFolders = [Path.Combine(baseDir, "Games", "MW3")],
+            GameFolders = gameFolders ?? [Path.Combine(baseDir, "Games", "MW3")],
             Mech3AxFolder = Path.Combine(baseDir, "Mech3AX"),
-            WriteProbe = writeProbe ?? WorkFolderContext.ProbeRealComputer
+            WriteProbe = writeProbe ?? WorkFolderContext.ProbeRealComputer,
+            ResolveRealPath = resolveRealPath ?? (path => Path.GetFullPath(path))
         };
     }
 

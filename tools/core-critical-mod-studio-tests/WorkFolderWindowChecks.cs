@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
@@ -9,6 +11,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using CoreCriticalModStudio;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 
 // One MainWindow for the checks: a settings file in the check's own temporary folder and a
 // made-up WorkFolderContext, so no check reads or writes this computer's real settings file,
@@ -48,7 +51,8 @@ internal static class CheckWindows
             PackLibraryFolder = Path.Combine(root, "Packs"),
             GameFolders = [Path.Combine(root, "Games", "MW3")],
             Mech3AxFolder = Path.Combine(root, "Mech3AX"),
-            WriteProbe = _ => null
+            WriteProbe = _ => null,
+            ResolveRealPath = path => Path.GetFullPath(path)
         };
     }
 
@@ -137,6 +141,8 @@ internal static class WorkFolderWindowChecks
             MapWindowInWorkFolder,
             RaceOnCreate,
             MissingWorkFolder,
+            WindowErrorHandling,
+            ChoicesAndWarnings,
             OpenStartFolder,
             OldWayWithoutWorkFolder,
             CancelledPickerKeepsTypedName,
@@ -167,7 +173,7 @@ internal static class WorkFolderWindowChecks
         try
         {
             int shown = 0;
-            window.ShowSetupDialog = _ => shown++;
+            window.ShowSetupDialog = _ => { shown++; return true; };
             window.ShowSetupIfNeeded();
             Require(shown == 1, "The setup page did not open while setup_seen is 0.");
 
@@ -180,7 +186,7 @@ internal static class WorkFolderWindowChecks
             try
             {
                 int shownWithTools = 0;
-                toolsWindow.ShowSetupDialog = _ => shownWithTools++;
+                toolsWindow.ShowSetupDialog = _ => { shownWithTools++; return true; };
                 toolsWindow.ShowSetupIfNeeded();
                 Require(shownWithTools == 1,
                     "The setup page did not open although only programs were set.");
@@ -195,7 +201,7 @@ internal static class WorkFolderWindowChecks
             try
             {
                 int shownSeen = 0;
-                seenWindow.ShowSetupDialog = _ => shownSeen++;
+                seenWindow.ShowSetupDialog = _ => { shownSeen++; return true; };
                 seenWindow.ShowSetupIfNeeded();
                 Require(shownSeen == 0, "The setup page opened although setup_seen is 1.");
             }
@@ -217,6 +223,52 @@ internal static class WorkFolderWindowChecks
                     "The load problem was not shown exactly once.");
             }
             finally { brokenWindow.Close(); }
+
+            // A settings file that is locked when Studio starts: the load is tried for up
+            // to a second, then the load problem is shown and the setup page stays closed.
+            var lockedAtStart = Path.Combine(folder, "locked-at-start.json");
+            File.WriteAllText(lockedAtStart,
+                """{"setup_seen": 1, "blender": "C:\\Tools\\blender.exe"}""");
+            using (new FileStream(lockedAtStart, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                var lockedWindow = new MainWindow(new ModStudioSettings(lockedAtStart),
+                    () => CheckWindows.FakeContext(folder));
+                try
+                {
+                    var problems = new List<string>();
+                    lockedWindow.ShowFolderProblem = problems.Add;
+                    int shownLocked = 0;
+                    lockedWindow.ShowSetupDialog = _ => { shownLocked++; return true; };
+                    lockedWindow.ShowSetupIfNeeded();
+                    Require(shownLocked == 0,
+                        "The setup page opened although the settings file was locked at start.");
+                    Require(problems.Count == 1
+                        && problems[0].Contains("could not be read", StringComparison.Ordinal),
+                        "The load problem of a file locked at start was not shown: "
+                        + string.Join(";", problems));
+                }
+                finally { lockedWindow.Close(); }
+            }
+
+            // The load problem is also shown when setup_seen is 1.
+            var fieldProblemFile = Path.Combine(folder, "field-problem.json");
+            File.WriteAllText(fieldProblemFile,
+                """{"setup_seen": 1, "blender": "relative\\blender.exe"}""");
+            var fieldWindow = new MainWindow(new ModStudioSettings(fieldProblemFile),
+                () => CheckWindows.FakeContext(folder));
+            try
+            {
+                var problems = new List<string>();
+                fieldWindow.ShowFolderProblem = problems.Add;
+                int shownField = 0;
+                fieldWindow.ShowSetupDialog = _ => { shownField++; return true; };
+                fieldWindow.ShowSetupIfNeeded();
+                Require(shownField == 0 && problems.Count == 1
+                    && problems[0].Contains("could not be read", StringComparison.Ordinal),
+                    "The load problem was not shown when setup_seen is 1: "
+                    + string.Join(";", problems));
+            }
+            finally { fieldWindow.Close(); }
         }
         finally { window.Close(); }
     }
@@ -241,12 +293,16 @@ internal static class WorkFolderWindowChecks
             && kept["unknown_kept"]!.GetValue<int>() == 7,
             "Skip did not save setup_seen, or lost the existing settings.");
 
-        var closeWindow = new SetupWindow(new ModStudioSettings(settingsFile),
+        // Closing the setup window counts as Skip and saves setup_seen, proven with a fresh
+        // settings file that has no setup_seen yet.
+        var closeFile = Path.Combine(folder, "close-settings.json");
+        File.WriteAllText(closeFile, """{"blender": "C:\\Tools\\blender.exe"}""");
+        var closeWindow = new SetupWindow(new ModStudioSettings(closeFile),
             () => context, false);
         closeWindow.Close();
         Require(closeWindow.Choice == SetupChoice.Skipped
-            && new ModStudioSettings(settingsFile).SetupSeen == 1,
-            "Closing the setup window did not count as Skip.");
+            && new ModStudioSettings(closeFile).SetupSeen == 1,
+            "Closing the setup window did not save setup_seen.");
 
         var before = File.ReadAllText(settingsFile);
         var pageWindow = new SetupWindow(new ModStudioSettings(settingsFile), () => context, true);
@@ -271,6 +327,17 @@ internal static class WorkFolderWindowChecks
             "A failing save on Skip did not show a message.");
         Require(blockedWindow.Choice == SetupChoice.Skipped,
             "Skip did not finish after a failed save.");
+
+        // After that failed save a later save of another field must not write setup_seen.
+        var blockedSettings = blockedWindow.Settings;
+        Directory.Delete(blockedFile);
+        blockedSettings.Blender = @"C:\Blender\blender.exe";
+        blockedSettings.Save();
+        var afterLaterSave = JsonNode.Parse(File.ReadAllText(blockedFile))!.AsObject();
+        Require(afterLaterSave["blender"]!.GetValue<string>() == @"C:\Blender\blender.exe"
+            && afterLaterSave["setup_seen"] is null,
+            "A failed Skip save left setup_seen changed, so a later save wrote it: "
+            + File.ReadAllText(blockedFile));
     }
 
     // "Use this folder" prepares the folder and saves work_folder and setup_seen; a refused
@@ -695,7 +762,7 @@ internal static class WorkFolderWindowChecks
             cancelled.Settings.WorkFolder = gone;
             cancelled.MapEditor.Layout = layout;
             cancelled.AskMissingWorkFolder = _ => answer;
-            cancelled.ShowSetupDialog = _ => { };
+            cancelled.ShowSetupDialog = _ => false;
             int pickers = 0;
             cancelled.PickFolder = _ => { pickers++; return null; };
             try
@@ -721,6 +788,7 @@ internal static class WorkFolderWindowChecks
             Require(fromPage, "The settings page was not opened for the missing work folder.");
             Directory.CreateDirectory(newWork);
             window2.Settings.WorkFolder = newWork;
+            return true;
         };
         var dialogs = new List<NewProjectDialogRequest>();
         window2.ShowNewProjectDialog = request =>
@@ -741,6 +809,265 @@ internal static class WorkFolderWindowChecks
                 "The mech was not created in the new work folder.");
         }
         finally { window2.Close(); }
+    }
+
+    // File system errors stay inside the windows: creating the windows with given settings
+    // reads no settings file, Open's picker error shows in the section, the setup window
+    // shows a computer error as its reason, and the name windows show an unreadable folder
+    // as text with Create/OK off.
+    private static void WindowErrorHandling(string root)
+    {
+        // Creating MainWindow, the sections and the map panels with given settings must not
+        // read the real settings file first.
+        var noReadFolder = Folder(root, "no-read");
+        var noReadFile = Path.Combine(noReadFolder, "settings.json");
+        File.WriteAllText(noReadFile, """{"setup_seen": 1}""");
+        var noReadSettings = new ModStudioSettings(noReadFile);
+        int readsBefore = ModStudioSettings.FilesRead;
+        var noReadWindow = new MainWindow(noReadSettings,
+            () => CheckWindows.FakeContext(noReadFolder));
+        _ = new MapViewPanel(noReadSettings);
+        _ = new MapSection();
+        _ = new MechSection();
+        _ = new MapExportPanel();
+        Require(ModStudioSettings.FilesRead == readsBefore,
+            "Creating the windows with given settings read a settings file first.");
+        noReadWindow.Close();
+
+        // File > Open: an error from the picker shows in the section and never leaves the
+        // event handler.
+        var openFolder = Folder(root, "open-error");
+        var openWindow = CheckWindows.CreateWindow(openFolder);
+        openWindow.AskToSaveChanges = () => MessageBoxResult.No;
+        openWindow.PickFolder = _ => throw new IOException("simulated picker failure");
+        try
+        {
+            SelectRail(openWindow.MapRailItem);
+            Click(openWindow.OpenMenuItem);
+            Require(openWindow.MapEditor.Status.Text.Contains(
+                "simulated picker failure", StringComparison.Ordinal),
+                "Open's picker error was not shown in the section: "
+                + openWindow.MapEditor.Status.Text);
+        }
+        finally { openWindow.Close(); }
+
+        // The setup window: an error while reading the computer shows as the reason.
+        var setupFolder = Folder(root, "setup-error");
+        var setupFile = Path.Combine(setupFolder, "settings.json");
+        var presetWork = Path.Combine(setupFolder, "work");
+        File.WriteAllText(setupFile,
+            $@"{{""work_folder"": ""{presetWork.Replace("\\", "\\\\")}""}}");
+        var setupWindow = new SetupWindow(new ModStudioSettings(setupFile),
+            () => throw new IOException("simulated computer failure"), false);
+        try
+        {
+            Require(setupWindow.ReasonText.Text.Contains("simulated computer failure",
+                StringComparison.Ordinal) && !setupWindow.UseButton.IsEnabled,
+                "A computer error at start was not shown as the reason: "
+                + setupWindow.ReasonText.Text);
+            setupWindow.PickSetupFolder = () => Path.Combine(setupFolder, "other");
+            SectionChecks.Click(setupWindow.ChooseButton);
+            Require(setupWindow.ReasonText.Text.Contains("simulated computer failure",
+                StringComparison.Ordinal) && !setupWindow.UseButton.IsEnabled,
+                "Choose folder… did not show the computer error as the reason: "
+                + setupWindow.ReasonText.Text);
+        }
+        finally { setupWindow.Close(); }
+
+        // The same without a saved folder, when already the suggestion fails; then an error
+        // from the folder picker.
+        var suggestWindow = new SetupWindow(
+            new ModStudioSettings(Path.Combine(setupFolder, "no-settings.json")),
+            () => throw new IOException("simulated suggestion failure"), false);
+        try
+        {
+            Require(suggestWindow.ReasonText.Text.Contains("simulated suggestion failure",
+                StringComparison.Ordinal) && !suggestWindow.UseButton.IsEnabled,
+                "An error while suggesting a folder was not shown: "
+                + suggestWindow.ReasonText.Text);
+            suggestWindow.PickSetupFolder =
+                () => throw new IOException("simulated setup picker failure");
+            SectionChecks.Click(suggestWindow.ChooseButton);
+            Require(suggestWindow.ReasonText.Text.Contains("simulated setup picker failure",
+                StringComparison.Ordinal),
+                "The setup's picker error was not shown: " + suggestWindow.ReasonText.Text);
+        }
+        finally { suggestWindow.Close(); }
+
+        // The name windows: an unreadable folder shows as text, with Create/OK off, and the
+        // suggestion button never throws.
+        var mapsFolder = Folder(root, "unreadable-maps");
+        var maps = Path.Combine(mapsFolder, "Maps");
+        Directory.CreateDirectory(maps);
+        var deny = new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+            FileSystemRights.ListDirectory, AccessControlType.Deny);
+        var mapsInfo = new DirectoryInfo(maps);
+        var acl = mapsInfo.GetAccessControl();
+        acl.AddAccessRule(deny);
+        mapsInfo.SetAccessControl(acl);
+        try
+        {
+            var project = new NewProjectWindow(
+                new NewProjectDialogRequest("New mech", maps, "Fresh"));
+            try
+            {
+                Require(!project.CreateButton.IsEnabled && project.NameError.Text.Length > 0,
+                    "An unreadable folder was not shown as text in the name window: '"
+                    + project.NameError.Text + "'");
+                SectionChecks.Click(project.SuggestButton);
+                Require(!project.CreateButton.IsEnabled && project.NameError.Text.Length > 0,
+                    "The suggestion button left the error out of the window.");
+            }
+            finally { if (project.Choice is null) project.Close(); }
+
+            var mapDialog = new NewMapWindow(
+                new NewMapDialogRequest(MapSupport.Parse(SupportJson), maps));
+            try
+            {
+                mapDialog.TitleEditor.Text = "Good Map";
+                Require(!mapDialog.OkButton.IsEnabled && mapDialog.FolderNameError.Text.Length > 0,
+                    "An unreadable folder was not shown as text in the map window: '"
+                    + mapDialog.FolderNameError.Text + "'");
+                SectionChecks.Click(mapDialog.SuggestButton);
+                Require(!mapDialog.OkButton.IsEnabled && mapDialog.FolderNameError.Text.Length > 0,
+                    "The map window's suggestion button left the error out of the window.");
+            }
+            finally { if (mapDialog.Choice is null) mapDialog.Close(); }
+        }
+        finally
+        {
+            var current = mapsInfo.GetAccessControl();
+            current.RemoveAccessRule(deny);
+            mapsInfo.SetAccessControl(current);
+        }
+    }
+
+    // Choices and warnings: Cancel in the settings page ends the command after "Choose
+    // folder…" even when the old folder is back; a new campaign with "Choose another
+    // folder…" keeps the typed name as title and ID; a OneDrive drive root is recognised,
+    // and a link refusal inside OneDrive says Studio needs a folder outside OneDrive.
+    private static void ChoicesAndWarnings(string root)
+    {
+        // Cancel in the settings page, with the old work folder back meanwhile.
+        var missingFolder = Folder(root, "missing-cancel");
+        var gone = Path.Combine(missingFolder, "gone-work");
+        var layout = MakeLayout(missingFolder);
+        Directory.CreateDirectory(layout.TemplatePath);
+        File.WriteAllText(Path.Combine(layout.TemplatePath, "project.example.json"),
+            MechTemplateJson);
+        var missingWindow = CheckWindows.CreateWindow(missingFolder);
+        missingWindow.Settings.WorkFolder = gone;
+        missingWindow.MapEditor.Layout = layout;
+        missingWindow.AskToSaveChanges = () => MessageBoxResult.No;
+        missingWindow.AskMissingWorkFolder = _ => MissingWorkFolderChoice.ChooseFolder;
+        int setups = 0;
+        int dialogs = 0;
+        int pickers = 0;
+        missingWindow.ShowSetupDialog = _ =>
+        {
+            setups++;
+            // The old folder is back while the settings page is open; Cancel still ends it.
+            Directory.CreateDirectory(gone);
+            return false;
+        };
+        missingWindow.ShowNewProjectDialog = _ => { dialogs++; return null; };
+        missingWindow.PickFolder = _ => { pickers++; return null; };
+        try
+        {
+            Click(missingWindow.NewMechMenuItem);
+            Require(setups == 1 && dialogs == 0 && pickers == 0
+                && missingWindow.MechEditor.Project is null,
+                "Cancel in the settings page did not end the command although the old folder "
+                + "was back.");
+        }
+        finally { missingWindow.Close(); Directory.Delete(gone, recursive: true); }
+
+        // New campaign with "Choose another folder…" keeps the typed name as title and ID.
+        var campaignFolder = Folder(root, "campaign-other");
+        var work = Path.Combine(campaignFolder, "work");
+        WorkFolder.Prepare(work, CheckWindows.FakeContext(campaignFolder));
+        var campaignWindow = CheckWindows.CreateWindow(campaignFolder);
+        campaignWindow.Settings.WorkFolder = work;
+        campaignWindow.AskToSaveChanges = () => MessageBoxResult.No;
+        campaignWindow.MapEditor.Layout = MakeLayout(campaignFolder);
+        var elsewhere = Path.Combine(campaignFolder, "elsewhere");
+        Directory.CreateDirectory(elsewhere);
+        campaignWindow.PickFolder = _ => elsewhere;
+        int campaignDialogs = 0;
+        var typedName = "Far: March";
+        campaignWindow.ShowNewProjectDialog = _ =>
+        {
+            campaignDialogs++;
+            // A colon can't be in a folder's name; the rest of the name must still be kept.
+            return new NewProjectChoice(NewProjectDialogResult.ChooseAnotherFolder, typedName);
+        };
+        try
+        {
+            Click(campaignWindow.NewCampaignMenuItem);
+            Require(campaignDialogs == 1, "The name window was not asked for the campaign.");
+            var made = campaignWindow.CampaignEditor.Project;
+            Require(made is not null
+                && made.Folder == Path.GetFullPath(elsewhere)
+                && made.Title == "Far March" && made.Id == "far_march",
+                "New campaign with \"Choose another folder…\" did not keep the typed name as "
+                + "title and ID: "
+                + (made is null ? "no project"
+                    : $"{made.Title}/{made.Id} in {made.Folder}"));
+        }
+        finally { campaignWindow.Close(); }
+
+        // A drive root as the OneDrive folder is recognised.
+        var oneDriveFolder = Folder(root, "onedrive-root");
+        var oneDriveFile = Path.Combine(oneDriveFolder, "settings.json");
+        var driveRoot = Path.GetPathRoot(Path.GetFullPath(oneDriveFolder))!;
+        var rootContext = CheckWindows.FakeContext(oneDriveFolder, oneDrive: [driveRoot]);
+        var rootWindow = new SetupWindow(new ModStudioSettings(oneDriveFile),
+            () => rootContext, false);
+        try
+        {
+            rootWindow.PickSetupFolder = () => Path.Combine(oneDriveFolder, "Work");
+            SectionChecks.Click(rootWindow.ChooseButton);
+            Require(rootWindow.WarningText.Text.Contains("OneDrive", StringComparison.Ordinal)
+                && rootWindow.UseButton.IsEnabled,
+                "A drive root as the OneDrive folder was not recognised: "
+                + rootWindow.WarningText.Text);
+        }
+        finally { rootWindow.Close(); }
+
+        // A link refusal inside a OneDrive folder says Studio needs a folder outside OneDrive.
+        if (OperatingSystem.IsWindows())
+        {
+            var linkBase = Folder(oneDriveFolder, "OneDrive");
+            var linkTarget = Folder(oneDriveFolder, "link-target");
+            var workLink = Path.Combine(linkBase, "Work");
+            Require(NativeJunctions.TryCreateDirectoryJunction(workLink, linkTarget, out var lw),
+                "Junction fixture unavailable: " + lw);
+            try
+            {
+                var linkContext = CheckWindows.FakeContext(oneDriveFolder, oneDrive: [linkBase]);
+                var linkWindow = new SetupWindow(new ModStudioSettings(oneDriveFile),
+                    () => linkContext, false);
+                try
+                {
+                    linkWindow.PickSetupFolder = () => workLink;
+                    SectionChecks.Click(linkWindow.ChooseButton);
+                    var reason = WorkFolder.Check(workLink, linkContext);
+                    Require(reason is not null
+                        && reason.Contains("is a link", StringComparison.Ordinal),
+                        "The linked folder was not refused as a link in the fixture: " + reason);
+                    Require(!linkWindow.UseButton.IsEnabled
+                        && linkWindow.WarningText.Text.Contains(
+                            "OneDrive manages this folder", StringComparison.Ordinal)
+                        && !linkWindow.WarningText.Text.Contains(
+                            "You can still use it", StringComparison.Ordinal),
+                        "A link refusal inside a OneDrive folder did not say that Studio needs a "
+                        + "folder outside OneDrive: " + linkWindow.WarningText.Text);
+                }
+                finally { linkWindow.Close(); }
+            }
+            finally { Directory.Delete(workLink, recursive: false); }
+        }
     }
 
     // File > Open starts in the matching subfolder of the work folder, or the work folder.
@@ -927,10 +1254,19 @@ internal static class WorkFolderWindowChecks
         {
             Require(project.CreateButton.IsDefault && project.CancelButton.IsCancel,
                 "Create is not the default button, or Cancel does not answer Esc.");
+            // A 60-character taken name puts the longest text on the suggestion button; the
+            // window trims it so the button fits.
+            var longTaken = new string('x', 60);
+            Directory.CreateDirectory(Path.Combine(maps, longTaken));
+            project.NameEditor.Text = longTaken;
+            Require(project.TakenRow.Visibility == Visibility.Visible
+                && ((string)project.SuggestButton.Content).Length <= 41,
+                "The suggestion button's text was not trimmed for a 60-character name: "
+                + project.SuggestButton.Content);
             project.NameError.Text = LongestRefusal;
             project.TakenRow.Visibility = Visibility.Visible;
-            RequireFitsAt800x500(project, project.ChooseFolderButton, project.CancelButton,
-                project.CreateButton);
+            RequireFitsAt800x500(project, project.SuggestButton, project.ChooseFolderButton,
+                project.CancelButton, project.CreateButton);
             RequireNames(project, project.NameEditor, project.PathText, project.NameError,
                 project.TakenText, project.SuggestButton, project.ChooseFolderButton,
                 project.CancelButton, project.CreateButton);
@@ -943,12 +1279,20 @@ internal static class WorkFolderWindowChecks
         {
             Require(mapDialog.OkButton.IsDefault && mapDialog.CancelButton.IsCancel,
                 "OK is not the default button, or Cancel does not answer Esc.");
+            // The same for the map window: a 60-character taken title on the button.
+            var longTitle = new string('y', 60);
+            Directory.CreateDirectory(Path.Combine(maps, longTitle));
+            mapDialog.TitleEditor.Text = longTitle;
+            Require(mapDialog.TakenRow.Visibility == Visibility.Visible
+                && ((string)mapDialog.SuggestButton.Content).Length <= 41,
+                "The map window's suggestion button text was not trimmed: "
+                + mapDialog.SuggestButton.Content);
             mapDialog.TitleEditor.Text = new string('y', 80) + "/bad";
             mapDialog.TitleError.Text = LongestRefusal;
             mapDialog.FolderNameError.Text = LongestRefusal;
             mapDialog.TakenRow.Visibility = Visibility.Visible;
-            RequireFitsAt800x500(mapDialog, mapDialog.ChooseFolderButton, mapDialog.OkButton,
-                mapDialog.CancelButton);
+            RequireFitsAt800x500(mapDialog, mapDialog.SuggestButton, mapDialog.ChooseFolderButton,
+                mapDialog.OkButton, mapDialog.CancelButton);
             RequireNames(mapDialog, mapDialog.TitleEditor, mapDialog.TitleError, mapDialog.PathText,
                 mapDialog.FolderNameError, mapDialog.TakenText, mapDialog.SuggestButton,
                 mapDialog.PackIdEditor, mapDialog.PackIdError, mapDialog.BasePicker,

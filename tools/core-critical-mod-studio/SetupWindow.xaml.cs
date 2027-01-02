@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Automation;
 using CoreCriticalModStudio.Core;
 using Microsoft.Win32;
+using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio;
 
@@ -45,12 +46,21 @@ public partial class SetupWindow : Window
             fromSettingsPage ? "Keep the work folder as it is" : "Go on without a work folder");
         Title = fromSettingsPage ? "Work folder" : "Set up your work folder";
         // Settings… shows the folder in use, so that accepting it doesn't move the work folder.
-        Folder = settings.WorkFolder ?? WorkFolder.Suggest(contextFactory());
+        try { Folder = settings.WorkFolder ?? WorkFolder.Suggest(contextFactory()); }
+        catch (Exception error) when (IsReadError(error))
+        {
+            // Without a suggestion the user can still choose a folder, or skip.
+            ShowReadProblem(error);
+            return;
+        }
         Refresh();
     }
 
     /// <summary>The folder that would become the work folder.</summary>
     internal string Folder { get; private set; } = "";
+
+    /// <summary>The one settings object the window works on.</summary>
+    internal ModStudioSettings Settings => settings;
 
     /// <summary>How the window ended; null while it is open.</summary>
     internal SetupChoice? Choice { get; private set; }
@@ -61,7 +71,13 @@ public partial class SetupWindow : Window
 
     private void ChooseClick(object sender, RoutedEventArgs e)
     {
-        var folder = PickSetupFolder();
+        string? folder;
+        try { folder = PickSetupFolder(); }
+        catch (Exception error) when (IsReadError(error))
+        {
+            ShowReadProblem(error);
+            return;
+        }
         if (folder is null) return;
         Folder = folder;
         Refresh();
@@ -106,16 +122,15 @@ public partial class SetupWindow : Window
     {
         try { WorkFolder.Prepare(Folder, contextFactory()); }
         catch (Exception error) { return error.Message; }
-        var earlierFolder = settings.WorkFolder;
-        int earlierSetupSeen = settings.SetupSeen;
+        var before = settings.CaptureState();
         settings.WorkFolder = Folder;
         settings.SetupSeen = 1;
         try { settings.Save(); }
         catch (Exception error)
         {
-            // Cancel must still change nothing, also for the rest of this session.
-            settings.WorkFolder = earlierFolder;
-            settings.SetupSeen = earlierSetupSeen;
+            // A failed save leaves the settings object exactly as it was, changed fields
+            // included, so Cancel must still change nothing, also for the rest of this session.
+            settings.Restore(before);
             return "The settings couldn't be saved, so the work folder wasn't stored: "
                 + error.Message;
         }
@@ -131,10 +146,14 @@ public partial class SetupWindow : Window
             Choice = SetupChoice.Cancelled;
             return;
         }
+        var before = settings.CaptureState();
         settings.SetupSeen = 1;
         try { settings.Save(); }
         catch (Exception error)
         {
+            // Undo the change as well, so a later save of another field doesn't write
+            // setup_seen.
+            settings.Restore(before);
             ShowSetupMessage("The settings couldn't be saved, so the setup will be shown again "
                 + "next time. " + error.Message);
         }
@@ -144,23 +163,46 @@ public partial class SetupWindow : Window
     // Re-reads everything the window shows: the free space, the warnings and the refusal.
     private void Refresh()
     {
-        var context = contextFactory();
-        PathText.Text = Folder;
-        var free = WorkFolder.FreeSpace(Folder, context);
-        FreeSpaceText.Text = free is { } bytes
-            ? $"{FormatGb(bytes)} free on this drive."
-            : "The free space of this drive can't be read.";
-        var warnings = new List<string>();
-        if (free is not null && free.Value < WorkFolder.LowFreeSpaceBytes)
-            warnings.Add("This drive has less than 5 GB free. Studio can still use the folder, "
-                + "but projects need room.");
-        if (context.OneDriveFolders.Any(oneDrive => IsAtOrInside(Folder, oneDrive)))
-            warnings.Add("This folder is in OneDrive, which locks and uploads large files while "
-                + "Studio writes. You can still use it.");
-        WarningText.Text = string.Join(" ", warnings);
-        var reason = WorkFolder.Check(Folder, context);
-        ReasonText.Text = reason ?? "";
-        UseButton.IsEnabled = reason is null;
+        try
+        {
+            var context = contextFactory();
+            PathText.Text = Folder;
+            var free = WorkFolder.FreeSpace(Folder, context);
+            FreeSpaceText.Text = free is { } bytes
+                ? $"{FormatGb(bytes)} free on this drive."
+                : "The free space of this drive can't be read.";
+            var reason = WorkFolder.Check(Folder, context);
+            ReasonText.Text = reason ?? "";
+            UseButton.IsEnabled = reason is null;
+            var warnings = new List<string>();
+            if (free is not null && free.Value < WorkFolder.LowFreeSpaceBytes)
+                warnings.Add("This drive has less than 5 GB free. Studio can still use the folder, "
+                    + "but projects need room.");
+            var oneDriveFolder = context.OneDriveFolders.FirstOrDefault(
+                oneDrive => IsAtOrInside(Folder, oneDrive));
+            if (oneDriveFolder is not null)
+            {
+                if (reason is null)
+                    warnings.Add("This folder is in OneDrive, which locks and uploads large files "
+                        + "while Studio writes. You can still use it.");
+                else if (reason.Contains("is a link", StringComparison.Ordinal))
+                    warnings.Add($"OneDrive manages this folder, so Studio needs a folder outside "
+                        + $"OneDrive. Choose a folder that is not in \"{oneDriveFolder}\".");
+            }
+            WarningText.Text = string.Join(" ", warnings);
+        }
+        catch (Exception error) when (IsReadError(error)) { ShowReadProblem(error); }
+    }
+
+    private static bool IsReadError(Exception error) =>
+        error is IOException or UnauthorizedAccessException or InvalidDataException;
+
+    // An error while reading the computer is shown as the reason the folder can't be used.
+    private void ShowReadProblem(Exception error)
+    {
+        ReasonText.Text = "This folder can't be checked, because the computer couldn't be "
+            + $"read: {error.Message}";
+        UseButton.IsEnabled = false;
     }
 
     private string? ShowFolderPicker()
@@ -180,8 +222,6 @@ public partial class SetupWindow : Window
     {
         var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         var other = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-        return full.Equals(other, StringComparison.OrdinalIgnoreCase)
-            || full.StartsWith(other + Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase);
+        return PackLibrary.IsAtOrInside(full, other);
     }
 }

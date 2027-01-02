@@ -43,8 +43,8 @@ public partial class MapExportPanel : UserControl
     public ModStudioLayout? Layout { get; set; }
 
     // The one settings object the window hands to the map section, so a change works at
-    // once, without a restart.
-    internal ModStudioSettings Settings { get; set; } = new();
+    // once, without a restart. Until then it reads nothing.
+    internal ModStudioSettings Settings { get; set; } = ModStudioSettings.Unloaded();
 
     /// <summary>Saves the open project, and returns false when that failed.</summary>
     public Func<bool>? Save { get; set; }

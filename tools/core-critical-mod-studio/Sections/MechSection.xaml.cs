@@ -19,8 +19,8 @@ namespace CoreCriticalModStudio.Sections;
 public partial class MechSection : UserControl, IStudioSection
 {
     // The one per-machine settings object the window hands to every section, so a change in
-    // one section works in the others at once, without a restart.
-    internal ModStudioSettings Settings { get; set; } = new();
+    // one section works in the others at once, without a restart. Until then it reads nothing.
+    internal ModStudioSettings Settings { get; set; } = ModStudioSettings.Unloaded();
     private readonly List<ObjectRow>[] objects = [[], []];
     private readonly CancellationTokenSource lifetime = new();
     private ConversionRuns? conversions;

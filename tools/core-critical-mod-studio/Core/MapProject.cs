@@ -215,57 +215,59 @@ public sealed class MapProject : StudioProject
         var studioCandidate = JsonFieldWriter.CreateNew(
             new JsonObject { ["type"] = "map" }, "studio.json");
 
-        bool createdFolder = false;
         MapProject? opened = null;
         Exception? failure = null;
+        var writtenFiles = new List<CreatedFile>();
         using (var destPrefix = ProjectFileAccess.PinExistingPrefix(folder, hooks))
         {
             RequireFreshProjectFolder(folder, requireNewFolder, destPrefix);
             if (destPrefix.TargetExists
                 && !ProjectFileAccess.IsDirectoryEmpty(destPrefix.ExistingAncestor))
                 throw new IOException("Choose an empty folder for the new project.");
-            createdFolder = !destPrefix.TargetExists;
-            using var createdTarget = createdFolder
+            using (var createdTarget = !destPrefix.TargetExists
                 ? ProjectFileAccess.CreateAndPinRelativeDirectory(
                     destPrefix.ExistingAncestor, destPrefix.MissingSegments,
                     allowExistingIntermediate: true, allowExistingLeaf: false, hooks)
-                : null;
-            var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
-            if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
-                throw new IOException("Choose an empty folder for the new project.");
-            try
+                : null)
             {
-                ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
-                    pinnedTarget, "project.json", projectCandidate.Bytes,
-                    expectedContentMatcher: null, expectExisting: false, hooks);
-                ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
-                    pinnedTarget, "studio.json", studioCandidate.Bytes,
-                    expectedContentMatcher: null, expectExisting: false, hooks);
-                var kind = DetectPinned(pinnedTarget, hooks);
-                if (kind != ProjectKind.Map)
+                var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
+                if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
+                    throw new IOException("Choose an empty folder for the new project.");
+                try
                 {
-                    throw new InvalidDataException(
-                        $"Expected a map project, but found a "
-                        + $"{kind.ToString().ToLowerInvariant()} project.");
+                    ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                        pinnedTarget, "project.json", projectCandidate.Bytes,
+                        expectedContentMatcher: null, expectExisting: false, hooks);
+                    // Record each file only after its write succeeded, so the cleanup
+                    // removes only what this attempt really wrote.
+                    writtenFiles.Add(new CreatedFile("project.json", projectCandidate.Bytes));
+                    ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                        pinnedTarget, "studio.json", studioCandidate.Bytes,
+                        expectedContentMatcher: null, expectExisting: false, hooks);
+                    writtenFiles.Add(new CreatedFile("studio.json", studioCandidate.Bytes));
+                    var kind = DetectPinned(pinnedTarget, hooks);
+                    if (kind != ProjectKind.Map)
+                    {
+                        throw new InvalidDataException(
+                            $"Expected a map project, but found a "
+                            + $"{kind.ToString().ToLowerInvariant()} project.");
+                    }
+                    opened = OpenDetected(pinnedTarget, hooks);
+                    opened.openingNotes.AddRange(renameNotes);
                 }
-                opened = OpenDetected(pinnedTarget, hooks);
-                opened.openingNotes.AddRange(renameNotes);
+                catch (Exception error)
+                {
+                    failure = error;
+                }
             }
-            catch (Exception error)
+            if (failure is not null)
             {
-                failure = error;
+                // The ancestor pin is still held here, so the created path can't be
+                // swapped for a link while the cleanup runs; the pins on the created
+                // folders themselves are released.
+                RemoveFailedCreation(destPrefix, writtenFiles);
+                throw failure;
             }
-        }
-        if (failure is not null)
-        {
-            // The pins above block delete-sharing, so they are released now; remove only what
-            // this call wrote, leaving anything else alone.
-            RemoveFailedCreation(folder, createdFolder,
-            [
-                new CreatedFile("studio.json", studioCandidate.Bytes),
-                new CreatedFile("project.json", projectCandidate.Bytes)
-            ]);
-            throw failure;
         }
         return opened!;
     }

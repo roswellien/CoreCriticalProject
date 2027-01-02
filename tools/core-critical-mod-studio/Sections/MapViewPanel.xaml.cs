@@ -18,8 +18,8 @@ namespace CoreCriticalModStudio.Sections;
 public partial class MapViewPanel : UserControl
 {
     // The one settings object the window hands to the map section and its panels, so a
-    // change works at once, without a restart.
-    internal ModStudioSettings Settings { get; set; } = new();
+    // change works at once, without a restart. Until then it reads nothing.
+    internal ModStudioSettings Settings { get; set; } = ModStudioSettings.Unloaded();
     private CancellationTokenSource? loading;
     private MapBases.Base? shownBase;
     private bool isSelectingMode;
