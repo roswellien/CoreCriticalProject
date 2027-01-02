@@ -18,6 +18,7 @@ const DENVER = { latitude: "39.74", longitude: "-104.99", clientTcpRtt: 12 };
 const FRANKFURT = { latitude: "50.11", longitude: "8.68", clientTcpRtt: 9 };
 
 let database;
+let kept; // what Cloudflare's cache holds
 let env;
 
 // The part of D1's interface that the functions use, over a real SQLite database.
@@ -44,7 +45,7 @@ beforeEach(() => {
     sqlite.exec(SCHEMA);
     database = d1Over(sqlite);
     env = { SERVER_LIST_DB: database };
-    const kept = new Map();
+    kept = new Map();
     globalThis.caches = {
         default: {
             match: async (key) => kept.get(key.url)?.clone(),
@@ -69,9 +70,9 @@ function server(overrides = {}) {
     };
 }
 
-function report(body, { address = HOST, cf = DENVER } = {}) {
+function report(body, { address = HOST, cf = DENVER, type = "application/json" } = {}) {
     const text = typeof body === "string" ? body : JSON.stringify(body);
-    const headers = { "cf-connecting-ip": address };
+    const headers = { "cf-connecting-ip": address, "content-type": type };
     const request = new Request("https://corecritical.dev/api/servers", {
         method: "POST",
         headers,
@@ -83,7 +84,8 @@ function report(body, { address = HOST, cf = DENVER } = {}) {
 
 const message = (servers = [server()], secret = SECRET) => ({ format: 1, secret, servers });
 
-async function list(cf = DENVER) {
+async function list(cf = DENVER, isLater = true) {
+    if (isLater) kept.delete("https://server-list.invalid/list");
     const request = new Request("https://corecritical.dev/api/servers");
     request.cf = cf;
     const response = await onRequestGet({ request, env });
@@ -128,6 +130,90 @@ test("one visitor cannot collect many addresses", async () => {
     for (let visit = 0; visit < 30; visit++) assert.equal((await address(id)).status, 200);
     assert.equal((await address(id)).status, 429);
     assert.equal((await address(id, "198.51.100.8")).status, 200);
+    // Any other address of the same IPv6 network is the same visitor.
+    for (let visit = 0; visit < 30; visit++)
+        assert.equal((await address(id, `2001:db8:1:2::${visit + 1}`)).status, 200);
+    assert.equal((await address(id, "2001:db8:1:2:ffff::1")).status, 429);
+    assert.equal((await address(id, "2001:db8:1:3::1")).status, 200);
+});
+
+test("many visitors at once cost one look into the database", async () => {
+    await report(message());
+    const first = await list();
+    env = { SERVER_LIST_DB: { prepare: () => assert.fail("asked again") } };
+    assert.deepEqual(await list(DENVER, false), first);
+    const stored = await kept.get("https://server-list.invalid/list").text();
+    for (const hidden of [HOST, "10.0.0.3", "27930"]) assert.ok(!stored.includes(hidden), hidden);
+});
+
+test("another website's page cannot let a browser report servers", async () => {
+    for (const type of ["text/plain", "", "application/x-www-form-urlencoded"])
+        assert.equal((await report(message(), { type })).status, 415);
+    assert.equal(
+        (await report(message(), { type: "application/json; charset=utf-8" })).status,
+        200,
+    );
+});
+
+test("new machines of one address are tried a limited number of times", async () => {
+    const secretOf = (number) => String(number).padStart(64, "0");
+    for (let i = 0; i < 20; i++) await report(message([], secretOf(i)));
+    env = { SERVER_LIST_DB: { prepare: (sql) => countedOnly(sql) } };
+    assert.equal((await report(message([], secretOf(21)))).status, 429);
+});
+
+// Lets a report look for its own row, and nothing more.
+function countedOnly(sql) {
+    assert.match(sql, /^SELECT .* WHERE host_key = \?$/);
+    return database.prepare(sql);
+}
+
+test("several new machines at once all get their places, and no more than that", async () => {
+    const now = Date.now();
+    const secrets = Array.from({ length: 6 }, (_, i) => String(i).padStart(64, "0"));
+    const at = { address: HOST, place: NOWHERE };
+    const answers = await Promise.all(
+        secrets.map((secret) => saveHost(database, message([], secret), at, now)),
+    );
+    assert.deepEqual(answers.sort(), ["full", "full", "saved", "saved", "saved", "saved"]);
+});
+
+test("a machine cannot move to an address that has enough of them", async () => {
+    const now = Date.now();
+    const at = (address) => ({ address, place: NOWHERE });
+    const secretOf = (number) => String(number).padStart(64, "0");
+    for (let i = 0; i < 4; i++) await saveHost(database, message([], secretOf(i)), at(HOST), now);
+    await saveHost(database, message([], secretOf(4)), at("192.0.2.1"), now);
+    const moved = () => saveHost(database, message([], secretOf(4)), at(HOST), now + 60_000);
+    assert.equal(await moved(), "full");
+    // One of the others makes room. Providers do give a home a new address at times.
+    await saveHost(database, message([], secretOf(0)), at("192.0.2.2"), now + 60_000);
+    assert.equal(await moved(), "saved");
+});
+
+test("one address lists sixteen servers, however many machines it has", async () => {
+    const now = Date.now();
+    const at = { address: HOST, place: NOWHERE };
+    const servers = (count) =>
+        Array.from({ length: count }, (_, i) => server({ key: `s${i}`, port: 27930 + i }));
+    const other = "cd".repeat(32);
+    assert.equal(await saveHost(database, message(servers(10)), at, now), "saved");
+    assert.equal(await saveHost(database, message(servers(7), other), at, now), "full");
+    assert.equal(await saveHost(database, message(servers(6), other), at, now), "saved");
+    const more = message(servers(7), other);
+    assert.equal(await saveHost(database, more, at, now + 60_000), "full");
+    // The first machine has stopped reporting.
+    assert.equal(await saveHost(database, more, at, now + 200_000), "saved");
+});
+
+test("old machines are forgotten without new ones", async () => {
+    const now = 20_000 * 86_400_000;
+    const at = { address: HOST, place: NOWHERE };
+    await saveHost(database, message(), at, now);
+    await saveHost(database, message([], "cd".repeat(32)), at, now + 3_600_000);
+    await saveHost(database, message([], "cd".repeat(32)), at, now + 90_000_000);
+    const { results } = await database.prepare("SELECT host_key FROM server_hosts").all();
+    assert.equal(results.length, 1);
 });
 
 test("the address comes from the connection, and must be IPv4", async () => {

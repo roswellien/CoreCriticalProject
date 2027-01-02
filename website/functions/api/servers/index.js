@@ -11,8 +11,10 @@ import {
 } from "../../_lib/server-list/announcement.js";
 import { hostsHeardLately, saveHost } from "../../_lib/server-list/hosts.js";
 import { estimatePing, placeOf } from "../../_lib/server-list/ping.js";
+import { mayVisit, NEW_MACHINES } from "../../_lib/server-list/visit-limit.js";
 
 const REPORT_EVERY_SECONDS = 60;
+const LIST_IS_GOOD_FOR_SECONDS = 10;
 const unavailable = () => json({ error: "unavailable" }, 503);
 
 function publicServer(server, host, visitor) {
@@ -29,10 +31,26 @@ function publicServer(server, host, visitor) {
     };
 }
 
+// The machines with everything but their addresses. Kept in Cloudflare's cache for a moment, so
+// that many visitors at once cost the database no more than one. The answers themselves cannot be
+// kept, as the ping differs for each visitor.
+async function hostsToShow(env) {
+    const key = new Request("https://server-list.invalid/list");
+    const kept = await caches.default.match(key);
+    if (kept) return kept.json();
+    const hosts = (await hostsHeardLately(env.SERVER_LIST_DB)).map(({ place, servers }) => ({
+        place,
+        servers: servers.map(({ port, local_address, ...shown }) => shown),
+    }));
+    const headers = { "cache-control": `max-age=${LIST_IS_GOOD_FOR_SECONDS}` };
+    await caches.default.put(key, new Response(JSON.stringify(hosts), { headers }));
+    return hosts;
+}
+
 export async function onRequestGet({ request, env }) {
     if (!env.SERVER_LIST_DB) return unavailable();
     try {
-        const hosts = await hostsHeardLately(env.SERVER_LIST_DB);
+        const hosts = await hostsToShow(env);
         const visitor = placeOf(request);
         const servers = hosts.flatMap((host) =>
             host.servers.map((server) => publicServer(server, host, visitor)),
@@ -75,6 +93,9 @@ export async function onRequestPost({ request, env }) {
     // The game speaks IPv4 only, so an IPv6 address would be of no use to the players.
     if (!isIpv4(address)) return json({ error: "needs_ipv4" }, 400);
     if (isBlocked(address, env)) return json({ error: "blocked" }, 403);
+    // A page on another website could otherwise let its visitors' browsers report servers.
+    const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/json") return json({ error: "invalid", what: "content-type" }, 415);
 
     let announcement;
     try {
@@ -88,7 +109,9 @@ export async function onRequestPost({ request, env }) {
 
     try {
         const connection = { address, place: placeOf(request) };
-        const outcome = await saveHost(env.SERVER_LIST_DB, announcement, connection);
+        const mayAdd = () => mayVisit(caches.default, NEW_MACHINES, address);
+        const now = Date.now();
+        const outcome = await saveHost(env.SERVER_LIST_DB, announcement, connection, now, mayAdd);
         if (outcome === "saved") return json({ report_again_seconds: REPORT_EVERY_SECONDS });
         return json({ error: outcome }, 429, { "retry-after": String(REPORT_EVERY_SECONDS) });
     } catch (error) {

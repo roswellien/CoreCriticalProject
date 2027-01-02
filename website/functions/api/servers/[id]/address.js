@@ -3,14 +3,15 @@
 
 import { json } from "../../../_lib/http.js";
 import { hostsHeardLately } from "../../../_lib/server-list/hosts.js";
-import { mayVisit } from "../../../_lib/server-list/visit-limit.js";
+import { ADDRESS_LOOKUPS, mayVisit } from "../../../_lib/server-list/visit-limit.js";
 
 export async function onRequestPost({ request, env, params }) {
     if (!env.SERVER_LIST_DB) return json({ error: "unavailable" }, 503);
     if (!/^[0-9a-f]{32}$/.test(params.id)) return json({ error: "unknown" }, 404);
     const visitor = request.headers.get("cf-connecting-ip") ?? "";
     try {
-        if (!(await mayVisit(caches.default, visitor))) return json({ error: "too_many" }, 429);
+        if (!(await mayVisit(caches.default, ADDRESS_LOOKUPS, visitor)))
+            return json({ error: "too_many" }, 429);
         for (const host of await hostsHeardLately(env.SERVER_LIST_DB)) {
             const server = host.servers.find((one) => one.id === params.id);
             if (!server) continue;

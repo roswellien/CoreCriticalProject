@@ -1,16 +1,24 @@
-// Limits how many addresses one visitor can ask for. The counter lives in Cloudflare's cache:
-// nothing about visitors reaches the database, and refusing costs no database write. It counts
-// per data centre and two requests at once may count as one, which is good enough here: it
-// makes collecting all addresses slow, and no single address is a secret.
+// Limits how often one visitor can ask for something. The counters live in Cloudflare's cache:
+// nothing about visitors reaches the database, and refusing costs no database access. They count
+// per data centre and two requests at once may count as one, which is good enough here.
 
-const MOST_VISITS = 30;
+import { normalizeClientNetwork } from "../player-reports/archive.js";
+
 const WINDOW_SECONDS = 600;
 
-export async function mayVisit(cache, address) {
-    const key = new Request(`https://server-list.invalid/visits/${address}`);
+// Looking up addresses: slow enough that nobody collects them all quickly. No single address is
+// a secret.
+export const ADDRESS_LOOKUPS = { name: "visits", most: 30 };
+// New machines in the list. Each try reads the whole table, and the free plan limits that.
+export const NEW_MACHINES = { name: "machines", most: 20 };
+
+export async function mayVisit(cache, limit, address) {
+    // One IPv6 connection has a whole network of addresses to choose from.
+    const network = encodeURIComponent(normalizeClientNetwork(address) ?? "unknown");
+    const key = new Request(`https://server-list.invalid/${limit.name}/${network}`);
     const counter = await cache.match(key);
     const visits = counter ? Number(await counter.text()) : 0;
-    if (visits >= MOST_VISITS) return false;
+    if (visits >= limit.most) return false;
     const headers = { "cache-control": `max-age=${WINDOW_SECONDS}` };
     await cache.put(key, new Response(String(visits + 1), { headers }));
     return true;
