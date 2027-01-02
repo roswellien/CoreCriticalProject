@@ -561,8 +561,10 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
             draw.model = std::move(owned_instance);
         }
     }
+    // Bit 16 asks for the player's texture filtering and the smaller texture copies
+    // (Renderer::sampler). Without it distant ground is read at full size and flickers.
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
-                   unsigned(material.address_v) << 8;
+                   unsigned(material.address_v) << 8 | 0x10000U;
     draw.key = {
         std::uint8_t(material.transparent),    5, 6, 1, 7, std::uint8_t(!material.transparent),
         std::uint8_t(range.two_sided ? 1 : 3), 0};
@@ -655,7 +657,6 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                 if (words[p + abi::reserved_indices] != raw.count)
                     throw std::logic_error("Native alpha draw does not match its reserved indices");
                 raw.key.cull = 1;
-                raw.sampler |= 0x10000U;
                 raw.push.target[2] = 0;
                 raw.push.mode[3] = 0;
                 raw.push.mode[0] &= ~16u;

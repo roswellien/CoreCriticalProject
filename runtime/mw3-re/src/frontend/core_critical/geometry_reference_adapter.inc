@@ -60,8 +60,9 @@ void emit_reference_geometry(
     apply_native_geometry_admission(draw, admissions[range_index]);
     if (draw.height_binding)
       draw.surface_eye = surface_eye;
+    // Bit 16: the same filtering as the graphics card path (geometry_frame_adapter.inc).
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
-                   unsigned(material.address_v) << 8;
+                   unsigned(material.address_v) << 8 | 0x10000U;
     // Native flush_transparent draws fractional-opacity polygons without
     // writing depth. Only prepared reference draws reach this with opacity < 1.
     draw.key = {context.opacity < 1.f, 5, 6, 1, 7, context.opacity >= 1.f,
