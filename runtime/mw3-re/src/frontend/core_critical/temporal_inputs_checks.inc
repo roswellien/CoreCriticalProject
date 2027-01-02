@@ -318,8 +318,13 @@ void check_temporal_controls() {
   sdlfe::benchmark::Run benchmark({}, 0, 64, 64, benchmark_output, {});
   sdlfe::CoreCriticalAssets scored;
   scored.benchmark_run = &benchmark;
+  // A scored benchmark refuses the validation layer, which these checks run with.
+  const char *validation = std::getenv("MW34_VK_VALIDATION");
+  const std::string saved_validation = validation ? validation : "0";
+  local_light_test_env("MW34_VK_VALIDATION", "0");
   const auto bench = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_dxgi, {}, scored);
+  local_light_test_env("MW34_VK_VALIDATION", saved_validation.c_str());
   require(!bench.temporal_inputs && !bench.temporal_jitter &&
               bench.temporal_dump_frames.empty() && bench.temporal_dump_dir.empty(),
           "benchmark run must force temporal inputs, jitter, and dump controls off");
@@ -492,6 +497,402 @@ struct ScopedCommandBaselineProbe {
 };
 #endif
 
+// Helpers for the reactive-mask and upscaler-input checks (#1199). The scenes
+// are authored by hand, so every expected value below can be worked out on paper.
+struct EffectQuad {
+  std::array<float, 4> rect; // left, top, right, bottom in guest pixels
+  float depth;               // near / z: larger is nearer
+  std::uint32_t color;       // 0xAARRGGBB
+  // Surface ABI blend factors (D3DBLEND); source 0 means not blended.
+  std::uint8_t source{}, destination{};
+  bool writes_depth{};
+  bool static_scenery{};
+  std::uint32_t flags{}; // push.mode[0]
+  bool textured{};
+  float first_u{}; // rain shapes are told apart by where u starts
+};
+
+mw34::vkscene::Scene effect_scene(int width, int height) {
+  mw34::vkscene::Scene scene{};
+  scene.width = width;
+  scene.height = height;
+  scene.has_depth = true;
+  mw34::vkscene::Clear clear{};
+  clear.flags = 3;
+  clear.color[3] = 1.f;
+  clear.rects.push_back({{0, 0}, {unsigned(width), unsigned(height)}});
+  scene.clears.push_back(clear);
+  scene.order.push_back({true, 0});
+  return scene;
+}
+
+mw34::vkscene::Draw &add_effect_quad(mw34::vkscene::Scene &scene,
+                                     const platform::DrawnCamera &camera, const EffectQuad &quad) {
+  const auto corner = [&](bool right, bool bottom) {
+    return platform::TLVertex{quad.rect[right ? 2 : 0],
+                              quad.rect[bottom ? 3 : 1],
+                              quad.depth,
+                              1.f,
+                              quad.color,
+                              0,
+                              quad.first_u + (right ? 1.f : 0.f),
+                              bottom ? 1.f : 0.f};
+  };
+  const platform::TLVertex vertices[6]{corner(false, false), corner(true, false),
+                                       corner(true, true),   corner(false, false),
+                                       corner(true, true),   corner(false, true)};
+  mw34::vkscene::Draw draw{};
+  draw.first = unsigned(scene.vertices.size() / sizeof(platform::TLVertex));
+  draw.count = 6;
+  draw.texture = quad.textured ? 0 : -1;
+  const bool blended = quad.source != 0;
+  draw.key = {std::uint8_t(blended), quad.source, quad.destination, 1, 7, quad.writes_depth, 1, 0};
+  draw.push.target[0] = float(scene.width);
+  draw.push.target[1] = float(scene.height);
+  constexpr std::uint32_t kSelectDiffuse = 2u;
+  constexpr std::uint32_t kTextureTimesDiffuse = 4u | (2u << 8);
+  draw.push.mode[0] = quad.flags | (quad.textured ? 4u : 0u);
+  draw.push.mode[1] = draw.push.mode[2] = quad.textured ? kTextureTimesDiffuse : kSelectDiffuse;
+  draw.scissor = {{0, 0}, {scene.width, scene.height}};
+  draw.producer_view = camera.view;
+  draw.static_scenery = quad.static_scenery;
+  const auto *bytes = reinterpret_cast<const unsigned char *>(vertices);
+  scene.vertices.insert(scene.vertices.end(), bytes, bytes + sizeof(vertices));
+  scene.order.push_back({false, unsigned(scene.draws.size())});
+  scene.draws.push_back(draw);
+  return scene.draws.back();
+}
+
+using EffectReadback =
+    decltype(std::declval<mw34::vkscene::Renderer &>().temporal_inputs_readback_for_test());
+
+EffectReadback render_effect_frame(mw34::vkscene::Renderer &renderer,
+                                   mw34::temporal::DrawnFrame &frame,
+                                   mw34::vkscene::Scene &scene,
+                                   std::initializer_list<platform::DrawnCamera> cameras) {
+  frame.begin(42, 1);
+  for (const auto &camera : cameras)
+    frame.observe(camera);
+  renderer.begin_gameplay_world(frame.active());
+  renderer.render(scene, false, false);
+  renderer.end_gameplay_world();
+  renderer.complete_drawn_camera_frame(frame.prepare());
+  frame.commit();
+  return renderer.temporal_inputs_readback_for_test();
+}
+
+bool effect_byte_matches(std::uint8_t actual, int expected) {
+  return std::abs(int(actual) - expected) <= 1;
+}
+
+bool effect_motion_matches(const std::array<float, 2> &actual, const RayPlaneOracle &expected) {
+  return expected.valid && std::abs(double(actual[0]) - expected.expected_dx) < 2e-2 &&
+         std::abs(double(actual[1]) - expected.expected_dy) < 2e-2;
+}
+
+// Blended draws over a plane that moves on screen: the plane keeps its motion and
+// the effects show up in the reactive mask instead.
+void check_temporal_effect_masks(unsigned scale_percent, bool jitter) {
+  constexpr int kWidth = 96, kHeight = 64;
+  constexpr float kPlaneDepth = .05f; // near 1, so 20 units away
+  constexpr float kBoxDepth = .2f;    // 5 units away
+  constexpr int kCapped = 230;        // 0.9
+  constexpr std::uint8_t kZero = 1, kOne = 2, kSourceColor = 3, kSourceAlpha = 5, kInvAlpha = 6,
+                         kDestColor = 9, kSubtract = mw34::vkscene::kReverseSubtractBlend;
+  auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+  config.temporal_inputs = true;
+  config.temporal_jitter = jitter;
+  config.world_scale_percent = scale_percent;
+  mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {1, 1, 1, false}, false, {}, false, config);
+  const platform::ProducerRect full{0, 0, kWidth, kHeight};
+  const auto before = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, full);
+  const auto after = temporal_camera_fixture(0, {2.f, .5f, 0.f}, 0.f, kWidth, kHeight, full);
+
+  auto scene = effect_scene(kWidth, kHeight);
+  // Uniform texture: half transparent, so that only the texture can give 0.25.
+  scene.textures.push_back(mw34::vkscene::TextureRef{1, 1, 2, 2, mw34::vkscene::TexFormat::rgba8888,
+                                                     {}, {0x80ffffffu, 0x80ffffffu, 0x80ffffffu,
+                                                          0x80ffffffu}});
+  add_effect_quad(scene, after,
+                  {{0, 0, kWidth, kHeight}, kPlaneDepth, 0xff306090u, 0, 0, true, true});
+
+  // One effect (or stack) per 16-pixel cell, sampled in the middle of the cell.
+  struct Cell {
+    const char *name;
+    int expected;
+    std::vector<EffectQuad> quads; // rect is filled in from the cell
+  };
+  const auto effect = [](std::uint32_t color, std::uint8_t source, std::uint8_t destination,
+                         std::uint32_t flags = 0, bool textured = false) {
+    return EffectQuad{{}, kBoxDepth, color, source, destination, false, false, flags, textured};
+  };
+  const auto quarter = effect(0x40ffffffu, kSourceAlpha, kInvAlpha);
+  const auto half = effect(0x80ffffffu, kSourceAlpha, kInvAlpha);
+  auto occluded = half;
+  occluded.depth = .03f;
+  const auto rain = [&](float first_u) {
+    auto shape = effect(0x60ffffffu, kOne, kOne, mw34::world_rain::kRainFlag);
+    shape.first_u = first_u;
+    return shape;
+  };
+  const std::vector<Cell> cells{
+      {"no effect", 0, {}},
+      {"50% alpha", 128, {half}},
+      {"0.25 then 0.5", 128, {quarter, half}},
+      {"0.5 then 0.25", 128, {half, quarter}},
+      // The alpha bytes differ from every expected value, so reading alpha shows.
+      {"additive", 0xa0, {effect(0x2010a040u, kOne, kOne)}},
+      {"brighten", 0x90, {effect(0x20109040u, kDestColor, kOne)}},
+      {"subtract", 0x70, {effect(0x20102070u, kSubtract, kOne)}},
+      {"multiply", 255 - 0x50, {effect(0x20c050ffu, kZero, kSourceColor)}},
+      {"opaque alpha is capped", kCapped, {effect(0xffffffffu, kSourceAlpha, kInvAlpha)}},
+      {"occluded effect", 0, {occluded}},
+      {"textured alpha", 64, {effect(0x80ffffffu, kSourceAlpha, kInvAlpha, 0, true)}},
+      {"rain streak", 0x60, {rain(0.f)}},
+      {"rain streak cluster", 0x60, {rain(4.f)}},
+      // Covers the ground but shows only small impacts, so it is left unmarked.
+      {"rain ground patch", 0, {rain(6.f)}},
+      {"lightning bolt", 0x60, {rain(8.f)}},
+      {"missile exhaust", 0x50,
+       {effect(0x50ffffffu, kOne, kOne, mw34::missile_exhaust::kExhaustFlag)}},
+  };
+  constexpr int kCell = 16, kColumns = kWidth / kCell;
+  const auto cell_rect = [](std::size_t cell) {
+    const float left = float(int(cell) % kColumns * kCell);
+    const float top = float(int(cell) / kColumns * kCell);
+    return std::array<float, 4>{left, top, left + kCell, top + kCell};
+  };
+  for (std::size_t cell = 0; cell < cells.size(); ++cell)
+    for (auto quad : cells[cell].quads) {
+      quad.rect = cell_rect(cell);
+      add_effect_quad(scene, after, quad);
+    }
+
+  // The bottom row: a scissored effect, a colour clear over an effect, a blended
+  // draw that owns the depth, an opaque moving box without an object history, and a
+  // projected shadow: a multiplying pass that repeats the ground's depth and writes it.
+  const std::size_t scissor_cell = 18, cleared_cell = 19, blended_owner_cell = 20, box_cell = 21,
+                    shadow_cell = 22;
+  static_assert(kColumns * 3 == 18, "the bottom row starts at cell 18");
+  require(cells.size() <= scissor_cell, "the effect cells reached the bottom row");
+  add_effect_quad(scene, after, {cell_rect(shadow_cell), kPlaneDepth, 0xffc050ffu, kZero,
+                                 kSourceColor, true, false});
+  auto scissored = half;
+  scissored.rect = cell_rect(scissor_cell);
+  add_effect_quad(scene, after, scissored).scissor = {{0, 48}, {8, 16}};
+  auto blended_owner = quarter;
+  blended_owner.rect = cell_rect(blended_owner_cell);
+  blended_owner.writes_depth = blended_owner.static_scenery = true;
+  add_effect_quad(scene, after, blended_owner);
+  add_effect_quad(scene, after, {cell_rect(box_cell), kBoxDepth, 0xffff2020u, 0, 0, true, false});
+  auto cleared = half;
+  cleared.rect = cell_rect(cleared_cell);
+  add_effect_quad(scene, after, cleared);
+  mw34::vkscene::Clear color_clear{};
+  color_clear.flags = 1;
+  color_clear.color[3] = 1.f;
+  color_clear.rects.push_back({{16, 48}, {16, 16}});
+  scene.clears.push_back(color_clear);
+  scene.order.push_back({true, 1});
+
+  const auto untouched = renderer.temporal_inputs_readback_for_test();
+  require(untouched.reset_required[0] && untouched.reset_required[1],
+          "a renderer without any frame did not ask for a reset");
+  mw34::temporal::DrawnFrame frame;
+  const auto first = render_effect_frame(renderer, frame, scene, {before});
+  const std::size_t pixel_count = std::size_t(first.width) * first.height;
+  for (std::size_t i = 0; i < pixel_count; ++i)
+    require(first.fsr_motion[i] == std::array<float, 2>{} && first.fsr_reactive[i] == kCapped &&
+                first.fallback_reason[i] == 5 && first.validity[i] == 0,
+            "a frame without a camera pair did not resolve to labelled zero motion");
+  require(first.reset_required[0], "a frame without a camera pair did not ask for a reset");
+
+  const auto planes = render_effect_frame(renderer, frame, scene, {after});
+  require(!planes.reset_required[0] && planes.reset_required[1],
+          "reset_required did not follow the camera pair of each view");
+  const auto phase_jitter = renderer.camera_history.pairs().begin()->second.current->jitter;
+  const auto pixel_at = [&](float x, float y) {
+    return std::array<unsigned, 2>{unsigned(x * float(planes.width) / kWidth),
+                                   unsigned(y * float(planes.height) / kHeight)};
+  };
+  const auto index_of = [&](const std::array<unsigned, 2> &pixel) {
+    return std::size_t(pixel[1]) * planes.width + pixel[0];
+  };
+  const auto oracle = [&](const std::array<unsigned, 2> &pixel, double world_z) {
+    return ray_plane_oracle(before, after, pixel[0], pixel[1], planes.width, planes.height,
+                            phase_jitter, world_z);
+  };
+  const auto center_of = [&](std::size_t cell) {
+    const auto rect = cell_rect(cell);
+    return pixel_at(rect[0] + kCell / 2, rect[1] + kCell / 2);
+  };
+  const auto require_plane_motion = [&](const std::array<unsigned, 2> &pixel, const char *name) {
+    const auto at = index_of(pixel);
+    const auto expected = oracle(pixel, 20.0);
+    const bool trusted = planes.validity[at] == 255 && planes.fallback_reason[at] == 0;
+    if (!trusted || !effect_motion_matches(planes.motion[at], expected) ||
+        planes.fsr_motion[at] != planes.motion[at])
+      throw std::runtime_error(std::string("plane under an effect lost its motion: ") + name);
+  };
+
+  for (std::size_t cell = 0; cell < cells.size(); ++cell) {
+    const auto pixel = center_of(cell);
+    const auto at = index_of(pixel);
+    if (!effect_byte_matches(planes.reactive[at], cells[cell].expected))
+      throw std::runtime_error(std::string("reactive coverage mismatch: ") + cells[cell].name +
+                               " gave " + std::to_string(planes.reactive[at]) + ", expected " +
+                               std::to_string(cells[cell].expected));
+    require_plane_motion(pixel, cells[cell].name);
+    require(planes.fsr_reactive[at] == planes.reactive[at],
+            "the resolve changed the reactive value of a trusted pixel");
+  }
+
+  const auto inside_scissor = pixel_at(4, 56), outside_scissor = pixel_at(12, 56);
+  require(effect_byte_matches(planes.reactive[index_of(inside_scissor)], 128) &&
+              planes.reactive[index_of(outside_scissor)] == 0,
+          "the reactive replay ignored the draw's scissor");
+  require_plane_motion(outside_scissor, "outside the scissor");
+  require(planes.reactive[index_of(center_of(cleared_cell))] == 0,
+          "a colour clear left the effect it erased in the reactive mask");
+
+  // Untrusted surfaces: nothing is claimed in the diagnostic planes, and the
+  // upscaler gets the camera's motion at that depth with the strongest marking.
+  struct Untrusted {
+    std::size_t cell;
+    double world_z;
+  };
+  // The shadow is a known gap: it hides the ground's trusted motion although the
+  // ground is still what is seen.
+  for (const auto [cell, world_z] : {Untrusted{blended_owner_cell, 5.0}, Untrusted{box_cell, 5.0},
+                                     Untrusted{shadow_cell, 20.0}}) {
+    const auto pixel = center_of(cell);
+    const auto at = index_of(pixel);
+    require(planes.validity[at] == 0 && planes.motion[at] == std::array<float, 2>{},
+            "a surface without trusted motion was reported as valid");
+    require(effect_motion_matches(planes.fsr_motion[at], oracle(pixel, world_z)),
+            "fallback motion is not the camera motion at the surface's depth");
+    require(std::abs(planes.fsr_motion[at][0]) > 1.f && planes.fsr_reactive[at] == kCapped &&
+                planes.fallback_reason[at] == 1,
+            "fallback motion is not labelled and marked as reactive");
+  }
+}
+
+// A zoom surface without trusted motion must fall back to the zoom camera.
+void check_temporal_zoom_fallback() {
+  constexpr int kWidth = 96, kHeight = 64;
+  auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+  config.temporal_inputs = true;
+  config.temporal_jitter = false;
+  mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {1, 1, 1, false}, false, {}, false, config);
+  const platform::ProducerRect full{0, 0, kWidth, kHeight};
+  const platform::ProducerRect zoom_rect{kWidth / 2, 0, kWidth / 2, kHeight / 2};
+  // The two cameras move in opposite directions, so the wrong one is obvious.
+  const auto main_before = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, full);
+  const auto main_after = temporal_camera_fixture(0, {2.f, 0.f, 0.f}, 0.f, kWidth, kHeight, full);
+  const auto zoom_before =
+      temporal_camera_fixture(1, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+  const auto zoom_after =
+      temporal_camera_fixture(1, {-3.f, 0.f, 0.f}, 0.f, kWidth, kHeight, zoom_rect);
+
+  auto scene = effect_scene(kWidth, kHeight);
+  add_effect_quad(scene, main_after,
+                  {{0, 0, kWidth, kHeight}, .05f, 0xff306090u, 0, 0, true, true});
+  add_effect_quad(scene, main_after, {{8, 40, 24, 56}, .2f, 0xffff2020u, 0, 0, true, false});
+  mw34::vkscene::Clear zoom_depth{};
+  zoom_depth.flags = 2;
+  zoom_depth.rects.push_back({{kWidth / 2, 0}, {kWidth / 2, kHeight / 2}});
+  scene.clears.push_back(zoom_depth);
+  scene.order.push_back({true, 1});
+  add_effect_quad(scene, zoom_after,
+                  {{kWidth / 2, 0, kWidth, kHeight / 2}, .05f, 0xff906030u, 0, 0, true, true});
+  add_effect_quad(scene, zoom_after, {{64, 8, 80, 24}, .2f, 0xffff2020u, 0, 0, true, false});
+  add_effect_quad(scene, zoom_after, {{80, 8, 96, 24}, .2f, 0x80ffffffu, 5, 6, false, false});
+
+  mw34::temporal::DrawnFrame frame;
+  render_effect_frame(renderer, frame, scene, {main_before, zoom_before});
+  const auto planes = render_effect_frame(renderer, frame, scene, {main_after, zoom_after});
+  require(!planes.reset_required[0] && !planes.reset_required[1],
+          "a view with a camera pair asked for a reset");
+  const auto index_of = [](unsigned x, unsigned y) { return std::size_t(y) * kWidth + x; };
+  const auto main_box = index_of(16, 48), zoom_box = index_of(72, 16);
+  const auto zoom_effect = index_of(88, 16);
+  for (const auto box : {main_box, zoom_box})
+    require(planes.validity[box] == 0 && planes.motion[box] == std::array<float, 2>{} &&
+                planes.fsr_reactive[box] == 230 && planes.fallback_reason[box] == 1,
+            "an untrusted box was not labelled as a fallback");
+  require(effect_motion_matches(planes.fsr_motion[main_box],
+                                ray_plane_oracle(main_before, main_after, 16, 48, kWidth, kHeight,
+                                                 {}, 5.0)),
+          "main-view fallback motion did not use the main camera");
+  require(effect_motion_matches(planes.fsr_motion[zoom_box],
+                                ray_plane_oracle(zoom_before, zoom_after, 72, 16, kWidth, kHeight,
+                                                 {}, 5.0)),
+          "zoom-view fallback motion did not use the zoom camera");
+  require(planes.validity[zoom_effect] == 255 &&
+              effect_byte_matches(planes.reactive[zoom_effect], 128) &&
+              effect_motion_matches(planes.fsr_motion[zoom_effect],
+                                    ray_plane_oracle(zoom_before, zoom_after, 88, 16, kWidth,
+                                                     kHeight, {}, 20.0)),
+          "an effect over the zoom view hid the motion of the plane behind it");
+}
+
+// The upscaler's motion pass needs more storage images than Vulkan guarantees, so a
+// device without them must be refused by name and not by an invalid pipeline layout.
+void check_temporal_storage_image_limit() {
+  constexpr int kWidth = 96, kHeight = 64;
+  struct LimitReset {
+    ~LimitReset() { mw34::vkscene::storage_image_limit_for_test.store(0); }
+  } limit_reset;
+  auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+  config.temporal_jitter = false;
+  const platform::ProducerRect full{0, 0, kWidth, kHeight};
+  const auto camera = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, full);
+  mw34::vkscene::Scene scene{};
+  scene.width = kWidth;
+  scene.height = kHeight;
+  scene.has_depth = true;
+  mw34::vkscene::Clear clear{};
+  clear.flags = 3;
+  clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+  scene.clears.push_back(clear);
+  scene.order.push_back({true, 0});
+  // The temporal stage is set up by the first world frame, so each case draws one.
+  const auto failure_with_limit = [&](std::uint32_t limit, bool temporal_inputs) {
+    mw34::vkscene::storage_image_limit_for_test.store(limit);
+    config.temporal_inputs = temporal_inputs;
+    try {
+      mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                       {1, 1, 1, false}, false, {}, false, config);
+      mw34::temporal::DrawnFrame frame;
+      frame.begin(42, 1);
+      frame.observe(camera);
+      renderer.begin_gameplay_world(frame.active());
+      renderer.render(scene, false, false);
+      renderer.end_gameplay_world();
+    } catch (const std::runtime_error &error) {
+      return std::string(error.what());
+    }
+    return std::string();
+  };
+  require(failure_with_limit(4, true).find("5 compute storage images") != std::string::npos,
+          "a device with four storage images was not refused");
+  require(failure_with_limit(5, true).empty(), "a device with five storage images was refused");
+  require(failure_with_limit(4, false).empty(),
+          "the storage image limit was applied with temporal inputs off");
+}
+
+void check_temporal_effect_inputs() {
+  check_temporal_storage_image_limit();
+  check_temporal_effect_masks(100, false);
+  check_temporal_effect_masks(100, true);
+  check_temporal_effect_masks(75, true);
+  std::fprintf(stderr, "temporal-inputs: reactive coverage and labelled fallback passed\n");
+  check_temporal_zoom_fallback();
+  std::fprintf(stderr, "temporal-inputs: zoom-camera fallback passed\n");
+}
+
 void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
 #ifdef MW3_PACKAGE_BUILD
   check_temporal_controls();
@@ -510,6 +911,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
   constexpr int kWidth = 96;
   constexpr int kHeight = 64;
   require(SDL_SetWindowSize(window, kWidth, kHeight) && SDL_SyncWindow(window), SDL_GetError());
+  check_temporal_effect_inputs();
 
   // Exercise a real depth write outside the ownership replay. Such unsupported
   // coverage must never inherit a stale static owner, even with a valid pair.
@@ -1489,7 +1891,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                                        {}, {1, 1, 1, false}, false, {}, false, off_cfg);
     const auto off_cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f,
                                                  kWidth, kHeight, {0, 0, kWidth, kHeight});
-    const platform::TLVertex two_quads[12]{
+    // Two opaque quads, and a blended one that the reactive pass would replay.
+    const platform::TLVertex off_vertices[18]{
         {4.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
         {44.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
         {44.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
@@ -1502,6 +1905,12 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         {48.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
         {92.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
         {48.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+        {4.f, 58.f, .25f, 1.f, 0x80ffffffu, 0, 0.f, 0.f},
+        {44.f, 58.f, .25f, 1.f, 0x80ffffffu, 0, 1.f, 0.f},
+        {44.f, 63.f, .25f, 1.f, 0x80ffffffu, 0, 1.f, 1.f},
+        {4.f, 58.f, .25f, 1.f, 0x80ffffffu, 0, 0.f, 0.f},
+        {44.f, 63.f, .25f, 1.f, 0x80ffffffu, 0, 1.f, 1.f},
+        {4.f, 63.f, .25f, 1.f, 0x80ffffffu, 0, 0.f, 1.f},
     };
     mw34::vkscene::Scene off_scene{};
     off_scene.width = kWidth;
@@ -1513,8 +1922,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     off_clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
     off_scene.clears.push_back(off_clear);
     off_scene.order.push_back({true, 0});
-    off_scene.vertices.resize(sizeof(two_quads));
-    std::memcpy(off_scene.vertices.data(), two_quads, sizeof(two_quads));
+    off_scene.vertices.resize(sizeof(off_vertices));
+    std::memcpy(off_scene.vertices.data(), off_vertices, sizeof(off_vertices));
     mw34::vkscene::Draw off_d0{};
     off_d0.first = 0;
     off_d0.count = 6;
@@ -1529,9 +1938,16 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     mw34::vkscene::Draw off_d1 = off_d0;
     off_d1.first = 6;
     off_d1.static_scenery = false;
-    off_scene.draws = {off_d0, off_d1};
+    mw34::vkscene::Draw off_blended = off_d1;
+    off_blended.first = 12;
+    off_blended.key.blend = 1;
+    off_blended.key.src = 5; // source alpha over inverse source alpha
+    off_blended.key.dst = 6;
+    off_blended.key.zwrite = 0;
+    off_scene.draws = {off_d0, off_d1, off_blended};
     off_scene.order.push_back({false, 0});
     off_scene.order.push_back({false, 1});
+    off_scene.order.push_back({false, 2});
 
     mw34::temporal::DrawnFrame off_frame;
     // Frame 1: warm up device, targets, initial layout transitions, and pipeline cache.
@@ -1566,9 +1982,11 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                 actual.last_viewport.height == float(kHeight) &&
                 actual.last_viewport.minDepth == 0.f && actual.last_viewport.maxDepth == 1.f,
             "temporal-off steady-state frame emitted extra or shifted viewport commands");
-    require(actual.set_scissor == 1u && actual.bind_graphics_pipeline == 1u &&
+    // The opaque quads are combined into one draw; the blended one needs its own. Each
+    // submitted draw binds its pipeline and sets its scissor.
+    require(actual.set_scissor == 2u && actual.bind_graphics_pipeline == 2u &&
                 actual.bind_compute_pipeline == 0u && actual.clear_attachments == 1u &&
-                actual.draw == 1u && actual.draw_vertex_sum == 12u,
+                actual.draw == 2u && actual.draw_vertex_sum == 18u,
             "temporal-off steady-state frame altered pipeline/draw/combine command counts");
     require(actual.dispatch == 0u && actual.pipeline_barrier == 2u &&
                 actual.copy_image_to_buffer == 0u && actual.copy_buffer_to_image == 0u &&
@@ -1831,9 +2249,10 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       require(checked >= 20, "temporal oracle checked too few pixels");
     }
 
-    // Frame 3: moving/unknown depth-writing AND non-depth-writing/effect
-    // occluders in front invalidate their footprint; moving/unknown draws
-    // behind static foreground fail depth test and leave static pixels valid.
+    // Frame 3: moving/unknown depth-writing occluders in front invalidate their
+    // footprint. Effects in front that write no depth leave the surface behind
+    // them valid and mark it as reactive. Draws behind static foreground fail
+    // the depth test and change nothing.
     {
       const auto cam3 = temporal_camera_fixture(0, {3.0f, 0.25f, 1.25f}, 0.08f, kWidth, kHeight,
                                                 {0, 0, kWidth, kHeight});
@@ -1875,9 +2294,28 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         // (a) Farther than static foreground (depth 0.03 < 0.1) -> occluded, must NOT wipe static!
         rect_quad(68.f, 38.f, 90.f, 58.f, 0.03f, 0x80ff8000u, effect_state);
         // (b) Nearer than static background at bottom-left [6..26, 38..58] (depth 0.25 > 0.05)
-        //     -> visible foreground effect, must invalidate its footprint without altering depth
-        //     or wiping surrounding static pixels.
+        //     -> visible foreground effect, marks its footprint as reactive and leaves the
+        //     depth and motion of the plane behind it alone.
         rect_quad(6.f, 38.f, 26.f, 58.f, 0.25f, 0x80ffff00u, effect_state);
+        // (c) The other blend modes, along the top edge, without depth writes. They check
+        //     that the renderer's blend factors select the intended coverage.
+        platform::DrawState light_state = effect_state;
+        light_state.additive = true;
+        rect_quad(28.f, 2.f, 36.f, 14.f, 0.25f, 0x20a04010u, light_state);
+        light_state.additive = false;
+        light_state.subtract = true;
+        rect_quad(36.f, 2.f, 44.f, 14.f, 0.25f, 0x20104070u, light_state);
+        light_state.subtract = false;
+        light_state.brighten = true;
+        rect_quad(44.f, 2.f, 52.f, 14.f, 0.25f, 0x20109040u, light_state);
+        platform::DrawState shadow_state = effect_state;
+        shadow_state.multiply = true;
+        rect_quad(52.f, 2.f, 60.f, 14.f, 0.25f, 0x20c050ffu, shadow_state);
+        // (d) The game's only multiplying draws are projected shadows. They repeat the
+        //     ground polygon at its own depth and leave depth writes on.
+        rect_quad(68.f, 20.f, 90.f, 34.f, 0.1f, 0xff40a0c0u, static_fg);
+        shadow_state.depth_write = true;
+        rect_quad(79.f, 20.f, 90.f, 34.f, 0.1f, 0xffc050ffu, shadow_state);
         renderer->restore_producer_view(token);
       }
       renderer->end_scene();
@@ -1905,18 +2343,35 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       const std::size_t br_idx = sample_at(79.f / float(kWidth), 48.f / float(kHeight));
       require(rb3.validity[br_idx] == 255 && std::abs(rb3.depth[br_idx] - 0.1f) < 1e-4f,
               "occluded farther unknown non-depth-writing draw wrongly invalidated static foreground");
-      // Bottom-left: nearer unknown non-depth-writing effect draw -> footprint invalid, depth
-      // remains the underlying plane, whose camera depth changes with the pose.
+      require(rb3.reactive[br_idx] == 0, "occluded effect marked the static foreground reactive");
+      // Bottom-left: nearer non-depth-writing effect draw -> depth and motion remain those of
+      // the underlying plane, whose camera depth changes with the pose.
       const std::size_t bl_idx = sample_at(16.f / float(kWidth), 48.f / float(kHeight));
-      require(rb3.validity[bl_idx] == 0 && rb3.motion[bl_idx][0] == 0.f &&
-                  rb3.motion[bl_idx][1] == 0.f,
-              "nearer unknown non-depth-writing draw did not invalidate its visible footprint");
+      require(effect_byte_matches(rb3.reactive[bl_idx], 128),
+              "nearer non-depth-writing effect did not mark its footprint reactive");
       const auto underlying_plane = ray_plane_oracle(
           cam2, cam3, unsigned(bl_idx % expected_iw), unsigned(bl_idx / expected_iw),
           expected_iw, expected_ih, mw34::temporal::halton_jitter(2, expected_phase_count), 20.0);
       require(underlying_plane.valid &&
                   std::abs(double(rb3.depth[bl_idx]) - underlying_plane.expected_depth) < 2e-4,
               "non-depth-writing effect draw unexpectedly overwrote temporal depth");
+      require(rb3.validity[bl_idx] == 255 &&
+                  effect_motion_matches(rb3.motion[bl_idx], underlying_plane),
+              "non-depth-writing effect hid the motion of the surface behind it");
+      const auto reactive_at = [&](float x, float y) {
+        return rb3.reactive[sample_at(x / float(kWidth), y / float(kHeight))];
+      };
+      require(effect_byte_matches(reactive_at(32.f, 8.f), 0xa0) &&
+                  effect_byte_matches(reactive_at(40.f, 8.f), 0x70) &&
+                  effect_byte_matches(reactive_at(48.f, 8.f), 0x90) &&
+                  effect_byte_matches(reactive_at(56.f, 8.f), 255 - 0x50),
+              "a blend state selected the wrong reactive coverage");
+      const std::size_t lit_ground = sample_at(73.f / float(kWidth), 27.f / float(kHeight));
+      const std::size_t shadowed_ground = sample_at(85.f / float(kWidth), 27.f / float(kHeight));
+      require(rb3.validity[lit_ground] == 255 && rb3.fsr_reactive[lit_ground] == 0 &&
+                  rb3.validity[shadowed_ground] == 0 && rb3.fsr_reactive[shadowed_ground] == 230 &&
+                  rb3.fallback_reason[shadowed_ground] == 1,
+              "a depth-writing projected shadow was not resolved as an untrusted surface");
       // Top-right: untouched static background outside all unknown footprints -> stays valid!
       const std::size_t tr_idx = sample_at(79.f / float(kWidth), 14.f / float(kHeight));
       require(rb3.validity[tr_idx] == 255,
@@ -2457,7 +2912,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     std::fprintf(stderr, "temporal-inputs: native classification, morph LoD, and crater retirement passed\n");
   }
 
-  // 5. Diagnostic temporal dump: requested frames write all 9 files per active
+  // 5. Diagnostic temporal dump: requested frames write all 15 files per active
   // view (main/zoom) with per-view owner filtering, exact raw float sizes,
   // PNG signatures, and JSON headers; unrequested frames and stale views are
   // omitted; history-invalid frames dump zero validity/motion; IO failures
@@ -2556,7 +3011,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                               const char *expect_reset) {
       const std::string stem =
           "temporal-" + std::to_string(frame_num) + "-" + std::string(view_name) + "-";
-      for (const char *plane : {"validity", "motion", "depth"}) {
+      for (const char *plane : {"validity", "motion", "depth", "reactive", "fsr_motion"}) {
         check_png_sig(dump_dir.path / (stem + plane + ".png"));
         const std::string json = read_text(dump_dir.path / (stem + plane + ".json"));
         require(json.find("\"frame\": " + std::to_string(frame_num)) != std::string::npos,
@@ -2579,11 +3034,17 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         require(json.find(std::string("\"reset_reason\": \"") + expect_reset + "\"") !=
                     std::string::npos,
                 "temporal dump json reset_reason mismatch");
-        if (std::strcmp(plane, "validity") == 0) {
+        const std::string expected_reset_flag =
+            std::string("\"reset_required\": ") + (expect_valid ? "false" : "true");
+        require(json.find(expected_reset_flag) != std::string::npos &&
+                    json.find("\"unknown_owner\": ") != std::string::npos,
+                "temporal dump json is missing the reset flag or the fallback counts");
+        const std::string plane_name(plane);
+        if (plane_name == "validity" || plane_name == "reactive") {
           require(json.find("\"format\": \"R32_SFLOAT\"") != std::string::npos &&
                       json.find("\"source_format\": \"VK_FORMAT_R8_UNORM\"") != std::string::npos,
                   "temporal dump validity json format mismatch");
-        } else if (std::strcmp(plane, "motion") == 0) {
+        } else if (plane_name == "motion" || plane_name == "fsr_motion") {
           require(json.find("\"format\": \"RG32_SFLOAT\"") != std::string::npos &&
                       json.find("\"source_format\": \"VK_FORMAT_R32G32_SFLOAT\"") !=
                           std::string::npos &&
@@ -2605,6 +3066,11 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       require(std::filesystem::file_size(dump_dir.path / (stem + "depth.bin")) ==
                   kPixels * sizeof(float),
               "temporal dump depth.bin byte size mismatch");
+      require(std::filesystem::file_size(dump_dir.path / (stem + "reactive.bin")) ==
+                      kPixels * sizeof(float) &&
+                  std::filesystem::file_size(dump_dir.path / (stem + "fsr_motion.bin")) ==
+                      kPixels * 2u * sizeof(float),
+              "temporal dump upscaler input byte size mismatch");
     };
 
     check_view_set(1, "main", false, "transition");
@@ -2617,6 +3083,16 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       const auto bytes = read_bytes(dump_dir.path / (std::string("temporal-5-main-") + plane + ".bin"));
       require(std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0; }),
               "uncaptured requested dump exposed stale depth/motion/validity");
+    }
+
+    // Every pixel of an uncaptured frame is a labelled fallback without motion.
+    {
+      const auto motion = read_bytes(dump_dir.path / "temporal-5-main-fsr_motion.bin");
+      require(std::all_of(motion.begin(), motion.end(), [](auto byte) { return byte == 0; }),
+              "uncaptured requested dump exposed stale upscaler motion");
+      const std::string json = read_text(dump_dir.path / "temporal-5-main-reactive.json");
+      require(json.find("\"no_camera_pair\": " + std::to_string(kPixels)) != std::string::npos,
+              "uncaptured requested dump did not count its fallback pixels");
     }
 
     // Frame 1 (invalid history): validity and motion binaries must be all zero.
@@ -2667,11 +3143,18 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       require(zoom_mot[zoom_idx][0] < -1.0f && zoom_mot[main_idx][0] == 0.0f &&
                   zoom_mot[main_idx][1] == 0.0f,
               "zoom dump motion did not isolate zoom owner role");
+      const auto main_fsr = load_rg32("temporal-2-main-fsr_motion.bin");
+      const auto zoom_fsr = load_rg32("temporal-2-zoom-fsr_motion.bin");
+      require(main_fsr[main_idx] == main_mot[main_idx] &&
+                  zoom_fsr[zoom_idx] == zoom_mot[zoom_idx] &&
+                  main_fsr[zoom_idx] == std::array<float, 2>{} &&
+                  zoom_fsr[main_idx] == std::array<float, 2>{},
+              "dumped upscaler motion did not follow the owner role");
       require(main_dep == zoom_dep && main_dep[main_idx] > 0.01f && main_dep[zoom_idx] > 0.01f,
               "main and zoom depth dumps did not match shared composited depth");
     }
 
-    // No unrequested frame (frame 3) and no stale zoom on frame 4; exact file count 6*9 = 54.
+    // No unrequested frame (frame 3) and no stale zoom on frame 4; exact file count 6*15 = 90.
     require(!std::filesystem::exists(dump_dir.path / "temporal-3-main-validity.bin") &&
                 !std::filesystem::exists(dump_dir.path / "temporal-3-zoom-validity.bin"),
             "unrequested frame 3 produced temporal dump files");
@@ -2683,7 +3166,7 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
       (void)entry;
       ++file_count;
     }
-    require(file_count == 54u, "unexpected file count in temporal dump output directory");
+    require(file_count == 90u, "unexpected file count in temporal dump output directory");
 
     // Dump IO failure (output dir path points to an existing regular file) must fail visibly.
     {
@@ -2760,11 +3243,11 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   const auto want_case = [&](std::string_view name) {
     return selected_case.empty() || selected_case == "all" || selected_case == name;
   };
-  constexpr std::array<std::string_view, 15> kKnownCases{
+  constexpr std::array<std::string_view, 16> kKnownCases{
       "all",            "off",        "rigid_motion", "camera_object",
       "occlusion",      "reuse",      "source_rev",   "appearance",
       "geometry_swap",  "model_ptr_swap", "reset",    "zoom",
-      "skinned",        "diagnostics", "pom"};
+      "skinned",        "diagnostics", "pom",         "blended_model"};
   require(selected_case.empty() ||
               std::find(kKnownCases.begin(), kKnownCases.end(), selected_case) != kKnownCases.end(),
           "Unknown MW3_TEST_TEMPORAL_P3A_CASE selector");
@@ -2916,6 +3399,75 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   mat_solid.color = 0xff40a0e0u;
   mat_solid.texture = -1;
   cc::geometry::Fog no_fog{};
+
+  // Case "blended_model": a fading prepared GPU model over static scenery leaves the
+  // scenery's motion valid and marks itself with its opacity, lit or unlit.
+  if (want_case("blended_model")) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+    const auto cam_before =
+        temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto cam_after =
+        temporal_camera_fixture(0, {2.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto m2w = make_m2w({1.f, 0.f, 15.f}, 0.f);
+    platform::prepared::Batch batch{};
+    batch.color = 0xffffffffu;
+    batch.vertices = {
+        {-3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f}, {3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+        {3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f}, {-3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f}, {-3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 1.f},
+    };
+    platform::prepared::Image image{};
+    image.width = image.height = 2;
+    image.pixels.assign(4, 0x07e0u);
+    for (const char *lighting : {"flat", "normal"}) {
+      sdlfe::CoreCriticalAssets assets{};
+      assets.geometry = "partial";
+      assets.lighting = lighting;
+      auto renderer = make_check_renderer(window, backend, {}, assets);
+      renderer->set_viewport(0, 0, kWidth, kHeight);
+      for (const auto &cam : {cam_before, cam_after}) {
+        const auto m2c = compose_m2c(m2w, cam);
+        std::array<float, 12> w2c{};
+        for (unsigned i = 0; i < 12; ++i)
+          w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+        auto context =
+            make_model_context(cam, m2w, m2c, w2c, prepared_node, 303, 3, 1, 0x1003, true);
+        context.opacity = 128.f / 255.f;
+        cc_mw3_re::PreparedBatchDraw model{};
+        model.batch = &batch;
+        model.texture = &image;
+        model.world = {1, 0, 0, m2w[9], 0, 1, 0, m2w[10], 0, 0, 1, m2w[11], 0, 0, 0, 1};
+        model.camera = {1, 0, 0, m2c[9], 0, 1, 0, m2c[10], 0, 0, 1, m2c[11], 0, 0, 0, 1};
+        renderer->begin_drawn_frame(42, 1);
+        renderer->capture_drawn_camera(cam);
+        renderer->begin_gameplay_world();
+        renderer->clear(true, 0, 0, 0);
+        renderer->begin_scene();
+        draw_world_plane(*renderer, cam, 20.0, 0xff306090u, true);
+        auto token = renderer->exchange_producer_view(cam.view);
+        cc_mw3_re::testing::emit_prepared_batch_for_test(*renderer, model, context);
+        renderer->restore_producer_view(token);
+        renderer->end_scene();
+        renderer->end_gameplay_world();
+        renderer->end_drawn_frame(true);
+      }
+      const auto planes = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+      const unsigned model_x = kWidth / 2 - 4, row = kHeight / 2;
+      const auto on_model = std::size_t(row) * kWidth + model_x;
+      const auto beside_model = std::size_t(row) * kWidth + 4;
+      require(effect_byte_matches(planes.reactive[on_model], 128) &&
+                  planes.reactive[beside_model] == 0,
+              "a fading GPU model did not mark its own pixels with its opacity");
+      const auto expected = ray_plane_oracle(cam_before, cam_after, model_x, row, kWidth, kHeight,
+                                             {}, 20.0);
+      require(planes.validity[on_model] == 255 &&
+                  effect_motion_matches(planes.motion[on_model], expected),
+              "a fading GPU model hid the motion of the scenery behind it");
+    }
+    std::fprintf(stderr, "temporal-inputs: blended GPU model coverage (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
 
   // Case "off": Temporal OFF -> zero temporal allocation and byte-identical
   // output comparing temporal metadata present vs absent on identical ordinary

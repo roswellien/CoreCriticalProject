@@ -2,7 +2,9 @@
 // - Render-only Halton(2,3) per-view jitter state (main and zoom views)
 // - Internal-resolution sampled depth capture (R32_SFLOAT, reversed near/z)
 // - Depth-tested static-scenery ownership mask pass (R8_UNORM)
-// - Camera-only motion vector (RG32_SFLOAT) and validity (R8_UNORM) compute pass
+// - Reactive pass (R8_UNORM): how much of each pixel's colour came from blended draws
+// - Motion vector (RG32_SFLOAT) and validity (R8_UNORM) compute pass, which also
+//   resolves the FSR motion and reactive inputs with labelled fallbacks
 //
 // Zero allocations, pipelines, or commands are created when
 // bridge_config.temporal_inputs is false.
@@ -28,6 +30,33 @@ VkShaderModule temporal_model_vert_{};
 VkShaderModule temporal_object_mask_frag_{};
 VkRenderPass temporal_mask_render_pass_{};
 std::map<std::uint64_t, VkPipeline> temporal_mask_pipelines_;
+
+// What a blended draw's coverage is measured from. The values are the
+// kReactiveMode specialization constant in temporal_mask.frag.
+enum class TemporalReactiveMode : std::uint32_t {
+  none = 0,        // ownership pass, not a reactive draw
+  alpha = 1,       // source-alpha blending
+  light = 2,       // added, brightening or subtracted light
+  multiply = 3,    // darkens what is behind it
+  procedural = 4,  // the colour shader draws the shape; this pass uses vertex alpha
+};
+
+// Reactive replay target: coverage of the blended draws, combined with MAX.
+VkRenderPass temporal_reactive_render_pass_{};
+VkFramebuffer temporal_reactive_framebuffer_{};
+Image temporal_reactive_{};
+VkImageLayout temporal_reactive_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+
+// Resolved FSR inputs, written by temporal_motion.comp. fallback_reason says why
+// a pixel has no trusted motion (0 = real motion); see the shader for the codes.
+Image temporal_fsr_motion_{};
+Image temporal_fsr_reactive_{};
+Image temporal_fallback_reason_{};
+VkImageLayout temporal_fsr_motion_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+VkImageLayout temporal_fsr_reactive_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+VkImageLayout temporal_fallback_reason_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
+// Per view role: no usable camera pair this frame, so an upscaler must reset.
+std::array<bool, 2> temporal_reset_required_{true, true};
 
 struct TemporalObjectUniform {
   std::array<float, 4> prev_world0{};
@@ -330,7 +359,7 @@ void init_temporal() {
     throw std::runtime_error("Temporal inputs require sampled R32_SFLOAT depth");
   constexpr VkFormatFeatureFlags mask_need =
       VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-      VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+      VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
   if ((mask_props.optimalTilingFeatures & mask_need) != mask_need)
     throw std::runtime_error("Temporal inputs require R8_UNORM attachment/sampled/storage support");
   constexpr VkFormatFeatureFlags prev_pos_need =
@@ -364,6 +393,14 @@ void init_temporal() {
     VkPhysicalDeviceProperties temporal_props{};
     f.vkGetPhysicalDeviceProperties(gpu, &temporal_props);
     temporal_object_validity_max_range_ = temporal_props.limits.maxStorageBufferRange;
+    // temporal_motion.comp writes five images. Vulkan only guarantees four per stage.
+    constexpr std::uint32_t kMotionStorageImages = 5;
+    const std::uint32_t limit_for_test = storage_image_limit_for_test.load();
+    const std::uint32_t storage_image_limit =
+        limit_for_test ? limit_for_test
+                       : temporal_props.limits.maxPerStageDescriptorStorageImages;
+    if (storage_image_limit < kMotionStorageImages)
+      throw std::runtime_error("Temporal inputs require at least 5 compute storage images");
     if (use_native_geometry) {
       if (temporal_props.limits.maxPerStageDescriptorStorageBuffers < 3)
         throw std::runtime_error(
@@ -441,9 +478,22 @@ void init_temporal() {
       rpi.pSubpasses = &sp;
       check(f.vkCreateRenderPass(device, &rpi, nullptr, &temporal_mask_render_pass_),
             "temporal mask render pass");
+      // A single MAX-blended colour target avoids requiring independentBlend.
+      std::array<VkAttachmentDescription, 2> reactive_at{at[0], at[2]};
+      reactive_at[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+      reactive_at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+      const VkAttachmentReference reactive_cr{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+      const VkAttachmentReference reactive_dr{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+      sp.colorAttachmentCount = 1;
+      sp.pColorAttachments = &reactive_cr;
+      sp.pDepthStencilAttachment = &reactive_dr;
+      rpi.attachmentCount = unsigned(reactive_at.size());
+      rpi.pAttachments = reactive_at.data();
+      check(f.vkCreateRenderPass(device, &rpi, nullptr, &temporal_reactive_render_pass_),
+            "temporal reactive render pass");
     }
     {
-      const std::array<VkDescriptorSetLayoutBinding, 8> bindings{{
+      const std::array<VkDescriptorSetLayoutBinding, 12> bindings{{
           {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -452,6 +502,10 @@ void init_temporal() {
           {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
           {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       }};
       VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
       sl.bindingCount = unsigned(bindings.size());
@@ -483,8 +537,8 @@ void init_temporal() {
       check(r, "temporal motion compute pipeline");
 
       const std::array<VkDescriptorPoolSize, 4> pool_sizes{{
-          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
-          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5},
+          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMotionStorageImages},
           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
       }};
@@ -514,11 +568,21 @@ void destroy_temporal_targets() noexcept {
   if (temporal_mask_framebuffer_)
     f.vkDestroyFramebuffer(device, std::exchange(temporal_mask_framebuffer_, VK_NULL_HANDLE),
                            nullptr);
+  if (temporal_reactive_framebuffer_)
+    f.vkDestroyFramebuffer(device, std::exchange(temporal_reactive_framebuffer_, VK_NULL_HANDLE),
+                           nullptr);
   for (Image *img : {&temporal_depth_, &temporal_owner_mask_, &temporal_prev_pos_,
-                     &temporal_owner_depth_, &temporal_motion_, &temporal_validity_})
+                     &temporal_owner_depth_, &temporal_motion_, &temporal_validity_,
+                     &temporal_reactive_, &temporal_fsr_motion_, &temporal_fsr_reactive_,
+                     &temporal_fallback_reason_})
     destroy_range_image(*img);
   destroy_buffer(temporal_depth_transfer_);
   temporal_extent_ = {};
+  temporal_reactive_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_fsr_motion_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_fsr_reactive_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_fallback_reason_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  temporal_reset_required_ = {true, true};
   temporal_depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   temporal_prev_pos_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -555,6 +619,9 @@ void destroy_temporal() noexcept {
   for (auto &[key, p] : temporal_mask_pipelines_)
     f.vkDestroyPipeline(device, p, nullptr);
   temporal_mask_pipelines_.clear();
+  if (temporal_reactive_render_pass_)
+    f.vkDestroyRenderPass(device, std::exchange(temporal_reactive_render_pass_, VK_NULL_HANDLE),
+                          nullptr);
   if (temporal_mask_render_pass_)
     f.vkDestroyRenderPass(device, std::exchange(temporal_mask_render_pass_, VK_NULL_HANDLE),
                           nullptr);
@@ -625,6 +692,16 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
           VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
+    image(temporal_reactive_.image, temporal_reactive_.memory, temporal_reactive_.view, w, h,
+          VK_FORMAT_R8_UNORM, owner_mask_usage, VK_IMAGE_ASPECT_COLOR_BIT,
+          1, nullptr, TargetFaultKind::none, false);
+    for (auto [img, format] : {std::pair{&temporal_fsr_motion_, VK_FORMAT_R32G32_SFLOAT},
+                               std::pair{&temporal_fsr_reactive_, VK_FORMAT_R8_UNORM},
+                               std::pair{&temporal_fallback_reason_, VK_FORMAT_R8_UNORM}})
+      image(img->image, img->memory, img->view, w, h, format,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
     const VkImageView views[]{temporal_owner_mask_.view, temporal_prev_pos_.view,
                               temporal_owner_depth_.view};
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -636,6 +713,12 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
     fi.layers = 1;
     check(f.vkCreateFramebuffer(device, &fi, nullptr, &temporal_mask_framebuffer_),
           "temporal mask framebuffer");
+    const VkImageView reactive_views[]{temporal_reactive_.view, temporal_owner_depth_.view};
+    fi.renderPass = temporal_reactive_render_pass_;
+    fi.attachmentCount = 2;
+    fi.pAttachments = reactive_views;
+    check(f.vkCreateFramebuffer(device, &fi, nullptr, &temporal_reactive_framebuffer_),
+          "temporal reactive framebuffer");
     ensure(temporal_motion_ubo_, sizeof(mw34::temporal::TemporalMotionUniform),
            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     ensure(temporal_object_validity_ssbo_, sizeof(std::uint32_t),
@@ -661,8 +744,8 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
                                           sizeof(mw34::temporal::TemporalMotionUniform)};
     const VkDescriptorBufferInfo object_valid_info{temporal_object_validity_ssbo_.buffer, 0,
                                                 temporal_object_validity_ssbo_.size};
-    std::array<VkWriteDescriptorSet, 8> writes{};
-    for (unsigned b = 0; b < 8; ++b) {
+    std::array<VkWriteDescriptorSet, 12> writes{};
+    for (unsigned b = 0; b < writes.size(); ++b) {
       writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[b].dstSet = temporal_motion_set_;
       writes[b].dstBinding = b;
@@ -684,6 +767,21 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
     writes[6].pImageInfo = &prev_pos_info;
     writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[7].pBufferInfo = &object_valid_info;
+    const VkDescriptorImageInfo reactive_info{nearest_clamp, temporal_reactive_.view,
+                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo fsr_motion_info{VK_NULL_HANDLE, temporal_fsr_motion_.view,
+                                                VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo fsr_reactive_info{VK_NULL_HANDLE, temporal_fsr_reactive_.view,
+                                                  VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo fallback_info{VK_NULL_HANDLE, temporal_fallback_reason_.view,
+                                              VK_IMAGE_LAYOUT_GENERAL};
+    writes[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[8].pImageInfo = &reactive_info;
+    for (unsigned b = 9; b < 12; ++b)
+      writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[9].pImageInfo = &fsr_motion_info;
+    writes[10].pImageInfo = &fsr_reactive_info;
+    writes[11].pImageInfo = &fallback_info;
     f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
     temporal_extent_ = {w, h};
     temporal_motion_descriptor_valid_ = true;
@@ -696,7 +794,9 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
 
 VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, bool lit,
                                   bool native_geometry, bool clockwise_front, unsigned owner_mode,
-                                  bool native_alpha = false) {
+                                  bool native_alpha = false,
+                                  TemporalReactiveMode reactive_mode = TemporalReactiveMode::none) {
+    const bool reactive = reactive_mode != TemporalReactiveMode::none;
   const bool object_motion = owner_mode == 3u || owner_mode == 4u;
   // Unlit gpu_vertices draws have no valid sunSet at set 1, so route them
   // through temporal_model_vert_ with a zeroed rigid TemporalObjectUniform
@@ -709,7 +809,8 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
       (std::uint64_t(k.points) << 32) | (model ? (1ULL << 40) : 0ULL) |
       (world ? (1ULL << 41) : 0ULL) | (lit ? (1ULL << 42) : 0ULL) |
       (native_geometry ? (1ULL << 43) : 0ULL) | (clockwise_front ? (1ULL << 44) : 0ULL) |
-        (std::uint64_t(owner_mode & 7U) << 45) | (native_alpha ? (1ULL << 48) : 0ULL);
+        (std::uint64_t(owner_mode & 7U) << 45) | (native_alpha ? (1ULL << 48) : 0ULL) |
+        (std::uint64_t(reactive_mode) << 49);
   auto it = temporal_mask_pipelines_.find(key);
   if (it != temporal_mask_pipelines_.end())
     return it->second;
@@ -718,9 +819,18 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
                           : owner_mode == 2u ? 1.0f
                           : owner_mode == 3u ? (64.0f / 255.0f)
                           : owner_mode == 4u ? (192.0f / 255.0f)
+                            : owner_mode == 5u ? (32.0f / 255.0f)
                                              : 0.0f;
-  VkSpecializationMapEntry spec_entry{0, 0, sizeof(float)};
-  VkSpecializationInfo spec_info{1, &spec_entry, sizeof(float), &owner_val};
+    struct Specialization {
+        float owner_value;
+        std::uint32_t reactive_mode;
+    };
+    const Specialization values{owner_val, std::uint32_t(reactive_mode)};
+    const std::array<VkSpecializationMapEntry, 2> spec_entries{
+        {{0, offsetof(Specialization, owner_value), sizeof(values.owner_value)},
+         {1, offsetof(Specialization, reactive_mode), sizeof(values.reactive_mode)}}};
+    const VkSpecializationInfo spec_info{unsigned(spec_entries.size()), spec_entries.data(),
+                                         sizeof(values), &values};
 
   std::array<VkPipelineShaderStageCreateInfo, 2> st{};
   st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -815,7 +925,7 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
   VkPipelineDepthStencilStateCreateInfo ds{
       VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
   ds.depthTestEnable = k.zenable;
-  ds.depthWriteEnable = k.zenable && k.zwrite;
+    ds.depthWriteEnable = !reactive && k.zenable && k.zwrite;
   ds.depthCompareOp =
       (k.zfunc >= 1 && k.zfunc <= 8) ? VkCompareOp(k.zfunc - 1) : VK_COMPARE_OP_ALWAYS;
   // All attachment blend states must match because independentBlend is not
@@ -824,11 +934,16 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
   for (auto &attachment : cb) {
     attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    attachment.blendEnable = VK_FALSE;
+        // Overlapping effects keep the strongest coverage; adding them up
+        // would mark a stack of faint sprites as fully reactive.
+        attachment.blendEnable = reactive;
+        attachment.srcColorBlendFactor = attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.srcAlphaBlendFactor = attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.colorBlendOp = attachment.alphaBlendOp = VK_BLEND_OP_MAX;
   }
   VkPipelineColorBlendStateCreateInfo bs{
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  bs.attachmentCount = unsigned(cb.size());
+    bs.attachmentCount = reactive ? 1u : unsigned(cb.size());
   bs.pAttachments = cb.data();
   const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
   VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -848,7 +963,7 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
   pi.pDynamicState = &dy;
     pi.layout = use_temporal_model_vert ? temporal_object_layout_
                   : ((model || lit) ? modelLayout : pipelineLayout);
-  pi.renderPass = temporal_mask_render_pass_;
+    pi.renderPass = reactive ? temporal_reactive_render_pass_ : temporal_mask_render_pass_;
   VkPipeline p{};
   check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr, &p),
         "temporal mask pipeline");
@@ -856,15 +971,41 @@ VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, 
 }
 
 unsigned temporal_owner_mode_for_draw(const Draw &d) const noexcept {
-  if (!d.static_scenery || !d.key.zenable || !d.key.zwrite || d.depth_only || d.native_sky ||
-      d.sky == 1 || d.sky == 2 || d.prepared_model || d.height_binding || d.wet_pass ||
-      d.canopy_glass || d.effects_color || d.detail_role || !d.producer_view.present)
+  if (d.key.blend || !d.static_scenery || !d.key.zenable || !d.key.zwrite || d.depth_only ||
+      d.native_sky || d.sky == 1 || d.sky == 2 || d.prepared_model || d.height_binding ||
+      d.wet_pass || d.canopy_glass || d.effects_color || d.detail_role || !d.producer_view.present)
     return 0u;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
     return 1u;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
     return 2u;
   return 0u;
+}
+
+// Blended draws the reactive pass replays, and how their coverage is measured.
+TemporalReactiveMode temporal_reactive_mode_for_draw(const Draw &d) const noexcept {
+  const bool sky = d.native_sky || d.sky == 1 || d.sky == 2;
+  if (!d.key.blend || d.depth_only || sky)
+    return TemporalReactiveMode::none;
+  // These passes cover the whole screen and compute their own coverage from
+  // copies of the scene. Their vertex alpha would mark every pixel, which would
+  // switch temporal accumulation off whenever it rains. Left unmarked for now.
+  if (d.wet_pass || d.effects_color || d.canopy_glass)
+    return TemporalReactiveMode::none;
+  // On model draws bit 8 (the rain flag) means cockpit opacity instead.
+  constexpr std::uint32_t kProceduralFlags =
+      mw34::missile_exhaust::kExhaustFlag | mw34::world_rain::kRainFlag;
+  if (!d.model && (d.push.mode[0] & kProceduralFlags) != 0u)
+    return TemporalReactiveMode::procedural;
+  // D3DBLEND factors, as frame_renderer.cpp's append_draw sets them.
+  constexpr std::uint8_t kBlendZero = 1, kBlendOne = 2, kBlendSourceColor = 3,
+                         kBlendDestinationColor = 9;
+  if (d.key.src == kBlendZero && d.key.dst == kBlendSourceColor)
+    return TemporalReactiveMode::multiply;
+  if (d.key.src == kBlendOne || d.key.src == kBlendDestinationColor ||
+      d.key.src == kReverseSubtractBlend)
+    return TemporalReactiveMode::light;
+  return TemporalReactiveMode::alpha;
 }
 
 void ensure_temporal_object_pool(unsigned needed_sets) {
@@ -1194,26 +1335,13 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
   return prep;
 }
 
-void record_temporal_mask_pass(const Scene &s,
-                               const std::vector<VkDescriptorSet> &drawSets,
-                               const std::vector<VkDescriptorSet> &drawNormalSets,
-                               const std::vector<VkDescriptorSet> &skin_sets,
-                               VkDescriptorSet sunSet,
-                               const std::vector<unsigned> &visibility_flags,
-                               const TemporalObjectPrep &temporal_objects,
-                               bool readback_out) {
-  if (!bridge_config.temporal_inputs || !temporal_mask_framebuffer_ ||
-      rw != temporal_extent_.width || rh != temporal_extent_.height)
-    return;
-
-  const bool first_this_frame = !temporal_mask_initialized_this_frame_;
+void transition_temporal_owner_targets(bool first_this_frame) {
   const VkImageLayout prev_mask_layout =
       first_this_frame ? temporal_owner_mask_layout_ : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   const VkImageLayout prev_pos_layout =
       first_this_frame ? temporal_prev_pos_layout_ : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   const VkImageLayout prev_depth_layout =
-      first_this_frame ? temporal_owner_depth_layout_
-                       : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      temporal_owner_depth_layout_;
   barrier(temporal_owner_mask_.image, prev_mask_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           prev_mask_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_ACCESS_SHADER_READ_BIT
@@ -1244,6 +1372,11 @@ void record_temporal_mask_pass(const Scene &s,
           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
           prev_depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_ACCESS_SHADER_READ_BIT
+              : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+              // The reactive pass only tests this depth, but its store op still
+              // counts as a write.
+              ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
               : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
               ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
               : 0,
@@ -1251,7 +1384,8 @@ void record_temporal_mask_pass(const Scene &s,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
           prev_depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-              : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+              : (prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                 prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
               ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)
               : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1260,22 +1394,75 @@ void record_temporal_mask_pass(const Scene &s,
   temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   temporal_prev_pos_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+}
+
+// The last use of the reactive image that a barrier out of its layout must wait for.
+struct TemporalBarrierSource {
+  VkAccessFlags access{};
+  VkPipelineStageFlags stage{VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT};
+};
+
+TemporalBarrierSource temporal_reactive_barrier_source() const noexcept {
+  if (temporal_reactive_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    return {VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
+  if (temporal_reactive_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    return {VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+  return {};
+}
+
+void transition_temporal_reactive_targets() {
+  const TemporalBarrierSource source = temporal_reactive_barrier_source();
+  barrier(temporal_reactive_.image, temporal_reactive_layout_,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, source.access,
+          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          source.stage, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT);
+  temporal_reactive_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  // The ownership replay has just written this depth; the effects only test it.
+  barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
+          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT);
+  temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+}
+
+// Replays the scene's world draws once: for ownership, or (reactive) only the
+// blended ones for their coverage, tested against the finished owner depth.
+void replay_temporal_draws(const Scene &s,
+                           const std::vector<VkDescriptorSet> &drawSets,
+                           const std::vector<VkDescriptorSet> &drawNormalSets,
+                           const std::vector<VkDescriptorSet> &skin_sets,
+                           VkDescriptorSet sunSet,
+                           const std::vector<unsigned> &visibility_flags,
+                           const TemporalObjectPrep &temporal_objects,
+                           bool readback_out, bool reactive) {
+  const bool first_this_frame = !temporal_mask_initialized_this_frame_;
+  if (reactive)
+    transition_temporal_reactive_targets();
+  else
+    transition_temporal_owner_targets(first_this_frame);
 
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-  rb.renderPass = temporal_mask_render_pass_;
-  rb.framebuffer = temporal_mask_framebuffer_;
+  rb.renderPass = reactive ? temporal_reactive_render_pass_ : temporal_mask_render_pass_;
+  rb.framebuffer = reactive ? temporal_reactive_framebuffer_ : temporal_mask_framebuffer_;
   rb.renderArea = {{0, 0}, {rw, rh}};
   f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
 
-  if (first_this_frame && !(leading_full_clear(s) & 2u)) {
+  if (reactive && first_this_frame) {
+    const VkClearAttachment clear{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+    const VkClearRect full{{{0, 0}, {rw, rh}}, 0, 1};
+    f.vkCmdClearAttachments(cmd, 1, &clear, 1, &full);
+  }
+  if (!reactive && first_this_frame && !(leading_full_clear(s) & 2u)) {
     const VkClearAttachment clears[]{{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}},
                                      {VK_IMAGE_ASPECT_COLOR_BIT, 1, {}},
                                      {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
     const VkClearRect full{{{0, 0}, {rw, rh}}, 0, 1};
     f.vkCmdClearAttachments(cmd, 3, clears, 1, &full);
   }
-  temporal_mask_initialized_this_frame_ = true;
-
   std::array<float, 2> current_jitter{0.f, 0.f};
   VkViewport vp{0, 0, float(rw), float(rh), 0, 1};
   f.vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1289,6 +1476,19 @@ void record_temporal_mask_pass(const Scene &s,
       const auto &c = s.clears[o.index];
       const bool clear_color = (c.flags & 1u) != 0u;
       const bool clear_depth = (c.flags & 2u) != 0u && s.has_depth;
+      if (reactive) {
+        // Cleared colour no longer shows the effects drawn before it.
+        if (clear_color) {
+          const VkClearAttachment clear{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+          std::vector<VkClearRect> rects;
+          rects.reserve(c.rects.size());
+          for (const auto &r : c.rects)
+            rects.push_back({scaled(r), 0, 1});
+          if (!rects.empty())
+            f.vkCmdClearAttachments(cmd, 1, &clear, unsigned(rects.size()), rects.data());
+        }
+        continue;
+      }
       if (clear_color || clear_depth) {
         VkClearAttachment at[3]{};
         unsigned at_count = 2u;
@@ -1315,12 +1515,16 @@ void record_temporal_mask_pass(const Scene &s,
       continue;
     if (model_skipped_this_frame(d))
       continue;
-    // Depth-writing draws update both owner mask and owner depth. Non-depth-
-    // writing color-contributing draws (blended/additive/effects) still test
-    // against owner depth with depth writes disabled and owner_mode=0 so
-    // visible foreground unknown/effect coverage conservatively invalidates
-    // its rasterized footprint without clearing the view or wiping occluded
-    // static foreground pixels.
+    // Ownership describes the surface that owns the depth. A blended draw that
+    // writes no depth leaves that surface, and its motion, in place; the
+    // reactive replay marks it instead.
+    const bool writes_depth = d.key.zenable && d.key.zwrite;
+    if (!reactive && d.key.blend && !writes_depth)
+      continue;
+    const TemporalReactiveMode reactive_mode =
+        reactive ? temporal_reactive_mode_for_draw(d) : TemporalReactiveMode::none;
+    if (reactive && reactive_mode == TemporalReactiveMode::none)
+      continue;
     if (d.depth_only && (!d.key.zenable || !d.key.zwrite))
       continue;
 
@@ -1334,14 +1538,26 @@ void record_temporal_mask_pass(const Scene &s,
 
     const bool model = bool(d.model);
     const bool world = d.model && d.model->world;
+    // nativeTransparentVert is not handled here: blended models that the game draws on
+    // the GPU use native_alpha instead.
     const bool native_geometry = d.model && d.model->gpu_vertices;
     const bool lit = !s.hud && sun_lit(d);
     const unsigned object_mode =
         o.index < temporal_objects.owner_mode.size() ? temporal_objects.owner_mode[o.index] : 0u;
-    const bool object_motion = object_mode == 3u || object_mode == 4u;
+    const bool object_motion = !reactive && (object_mode == 3u || object_mode == 4u);
     const bool use_temporal_model_vert =
         object_motion || (native_geometry && !lit && !world && temporal_model_vert_ != VK_NULL_HANDLE);
-    const unsigned owner_mode = object_motion ? object_mode : temporal_owner_mode_for_draw(d);
+    unsigned owner_mode = 0u;
+    if (object_motion)
+      owner_mode = object_mode;
+    else if (!reactive)
+      owner_mode = temporal_owner_mode_for_draw(d);
+    // An untrusted zoom surface still records its view, so that its labelled
+    // fallback motion comes from the zoom camera and not the main one.
+    const bool untrusted_zoom = !reactive && owner_mode == 0u && d.producer_view.present &&
+                                d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom;
+    if (untrusted_zoom)
+      owner_mode = 5u;
     const VkPipelineLayout layout =
         use_temporal_model_vert ? temporal_object_layout_
                                 : ((model || lit) ? modelLayout : pipelineLayout);
@@ -1354,7 +1570,8 @@ void record_temporal_mask_pass(const Scene &s,
     // against any future fragment-depth displacement.
     const VkPipeline mask_pipe = temporal_mask_pipeline(d.key, model, world, lit, native_geometry,
                                                         (d.push.mode[3] & 0x80000000U) != 0,
-                                                        owner_mode, bool(d.native_alpha));
+                                                        owner_mode, bool(d.native_alpha),
+                                                        reactive_mode);
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                               &drawSets[o.index], 0, nullptr);
@@ -1451,7 +1668,6 @@ void record_temporal_mask_pass(const Scene &s,
                            sizeof(tl), &tl);
       if (d.native_alpha) {
           // Replay the same device-local TL lease and fan indices as colour.
-          // Blended packets retain owner_mode=0 and do not write owner depth.
           const auto vertex_offset = d.native_alpha->buffer_offset + d.native_alpha_vertex_offset;
           const auto index_offset = d.native_alpha->buffer_offset + d.native_alpha_index_offset;
           f.vkCmdBindVertexBuffers(cmd, 0, 1, &d.native_alpha->buffer, &vertex_offset);
@@ -1465,6 +1681,24 @@ void record_temporal_mask_pass(const Scene &s,
     }
   }
   f.vkCmdEndRenderPass(cmd);
+}
+
+void record_temporal_mask_pass(const Scene &s,
+                               const std::vector<VkDescriptorSet> &drawSets,
+                               const std::vector<VkDescriptorSet> &drawNormalSets,
+                               const std::vector<VkDescriptorSet> &skin_sets,
+                               VkDescriptorSet sunSet,
+                               const std::vector<unsigned> &visibility_flags,
+                               const TemporalObjectPrep &temporal_objects,
+                               bool readback_out) {
+  if (!bridge_config.temporal_inputs || !temporal_mask_framebuffer_ ||
+      rw != temporal_extent_.width || rh != temporal_extent_.height)
+    return;
+  for (const bool reactive : {false, true})
+    replay_temporal_draws(s, drawSets, drawNormalSets, skin_sets, sunSet, visibility_flags,
+                          temporal_objects, readback_out, reactive);
+  // Set after both replays: each clears its own targets on the frame's first scene.
+  temporal_mask_initialized_this_frame_ = true;
 }
 
 void capture_temporal_depth() {
@@ -1601,10 +1835,13 @@ void dispatch_temporal_motion() {
 
   mw34::temporal::TemporalMotionUniform ubo{};
   ubo.extent = {internal.width, internal.height, object_id_count, 0u};
+  temporal_reset_required_ = {true, true};
   for (const auto &[view, pair] : camera_history.pairs()) {
-    if (view.role < 2u && pair.valid())
+    if (view.role < 2u && pair.valid()) {
       ubo.views[view.role] =
           mw34::temporal::build_view_motion_params(pair, internal.width, internal.height);
+      temporal_reset_required_[view.role] = false;
+    }
   }
   std::memcpy(temporal_motion_ubo_.mapped, &ubo, sizeof(ubo));
 
@@ -1635,6 +1872,30 @@ void dispatch_temporal_motion() {
             VK_IMAGE_ASPECT_COLOR_BIT);
     temporal_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
+  {
+    const TemporalBarrierSource source = temporal_reactive_barrier_source();
+    const bool replayed_this_frame =
+        temporal_mask_initialized_this_frame_ && temporal_depth_captured_this_frame_;
+    if (replayed_this_frame) {
+      barrier(temporal_reactive_.image, temporal_reactive_layout_,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, source.access, VK_ACCESS_SHADER_READ_BIT,
+              source.stage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    } else {
+      // Never hand last frame's effects to this frame.
+      barrier(temporal_reactive_.image, temporal_reactive_layout_,
+              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, source.access, VK_ACCESS_TRANSFER_WRITE_BIT,
+              source.stage, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      const VkClearColorValue zero{};
+      const VkImageSubresourceRange full{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      f.vkCmdClearColorImage(cmd, temporal_reactive_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             &zero, 1, &full);
+      barrier(temporal_reactive_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    temporal_reactive_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
   if (!temporal_mask_initialized_this_frame_ || !temporal_depth_captured_this_frame_) {
     barrier(temporal_owner_mask_.image, temporal_owner_mask_layout_,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1662,17 +1923,22 @@ void dispatch_temporal_motion() {
                     ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                     : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    // A frame that recorded its replays and was then rejected leaves the depth
+    // in the layout of the reactive replay.
+    const bool owner_depth_was_attachment =
+        temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+        temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_ACCESS_SHADER_READ_BIT
-                : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                : owner_depth_was_attachment
                     ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                : temporal_owner_depth_layout_ == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                : owner_depth_was_attachment
                     ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                     : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -1737,8 +2003,14 @@ void dispatch_temporal_motion() {
     temporal_owner_depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
 
-  for (auto [img, layout_ptr] : {std::pair{temporal_motion_.image, &temporal_motion_layout_state_},
-                                 std::pair{temporal_validity_.image, &temporal_validity_layout_}}) {
+  const std::array<std::pair<VkImage, VkImageLayout *>, 5> compute_outputs{{
+      {temporal_motion_.image, &temporal_motion_layout_state_},
+      {temporal_validity_.image, &temporal_validity_layout_},
+      {temporal_fsr_motion_.image, &temporal_fsr_motion_layout_},
+      {temporal_fsr_reactive_.image, &temporal_fsr_reactive_layout_},
+      {temporal_fallback_reason_.image, &temporal_fallback_reason_layout_},
+  }};
+  for (auto [img, layout_ptr] : compute_outputs) {
     barrier(img, *layout_ptr, VK_IMAGE_LAYOUT_GENERAL,
             *layout_ptr == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_SHADER_READ_BIT
                                                                     : 0,
@@ -1755,8 +2027,7 @@ void dispatch_temporal_motion() {
                             &temporal_motion_set_, 0, nullptr);
   f.vkCmdDispatch(cmd, (internal.width + 7u) / 8u, (internal.height + 7u) / 8u, 1u);
 
-  for (auto [img, layout_ptr] : {std::pair{temporal_motion_.image, &temporal_motion_layout_state_},
-                                 std::pair{temporal_validity_.image, &temporal_validity_layout_}}) {
+  for (auto [img, layout_ptr] : compute_outputs) {
     barrier(img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1785,11 +2056,17 @@ struct TemporalInputsReadback {
   std::vector<std::array<float, 2>> motion;
   std::vector<std::uint8_t> validity;
   std::vector<std::uint8_t> owner_mask;
+  std::vector<std::uint8_t> reactive; // raw replay, before the resolve
+  std::vector<std::array<float, 2>> fsr_motion;
+  std::vector<std::uint8_t> fsr_reactive;
+  std::vector<std::uint8_t> fallback_reason;
+  std::array<bool, 2> reset_required{};
 };
 
 TemporalInputsReadback readback_temporal_inputs(bool include_owner_mask = false) {
   TemporalInputsReadback out{};
   out.allocation_count = temporal_allocation_count_;
+  out.reset_required = temporal_reset_required_;
   out.depth_layout = temporal_depth_layout_;
   out.motion_layout = temporal_motion_layout_state_;
   out.validity_layout = temporal_validity_layout_;
@@ -1810,8 +2087,12 @@ TemporalInputsReadback readback_temporal_inputs(bool include_owner_mask = false)
   const VkDeviceSize motion_bytes = pixels * 2u * sizeof(float);
   const VkDeviceSize validity_offset = (motion_offset + motion_bytes + 15u) & ~VkDeviceSize(15u);
   const VkDeviceSize owner_offset = (validity_offset + pixels + 15u) & ~VkDeviceSize(15u);
-  const VkDeviceSize total_bytes =
-      include_owner_mask ? (owner_offset + pixels) : (validity_offset + pixels);
+  const VkDeviceSize reactive_offset = (owner_offset + pixels + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize fsr_motion_offset = (reactive_offset + pixels + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize fsr_reactive_offset =
+      (fsr_motion_offset + motion_bytes + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize fallback_offset = (fsr_reactive_offset + pixels + 15u) & ~VkDeviceSize(15u);
+  const VkDeviceSize total_bytes = fallback_offset + pixels;
   ensure(readback, total_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 
   check(f.vkResetCommandPool(device, commandPool, 0), "reset temporal readback pool");
@@ -1833,6 +2114,11 @@ TemporalInputsReadback readback_temporal_inputs(bool include_owner_mask = false)
             VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, aspect);
   };
+  to_src(temporal_reactive_.image, temporal_reactive_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
+  to_src(temporal_fsr_motion_.image, temporal_fsr_motion_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
+  to_src(temporal_fsr_reactive_.image, temporal_fsr_reactive_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
+  to_src(temporal_fallback_reason_.image, temporal_fallback_reason_layout_,
+         VK_IMAGE_ASPECT_COLOR_BIT);
   to_src(temporal_depth_.image, temporal_depth_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
   to_src(temporal_motion_.image, temporal_motion_layout_state_, VK_IMAGE_ASPECT_COLOR_BIT);
   to_src(temporal_validity_.image, temporal_validity_layout_, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1866,6 +2152,22 @@ TemporalInputsReadback readback_temporal_inputs(bool include_owner_mask = false)
                              readback.buffer, 1, &oc);
   }
 
+  for (auto [img, offset] : {std::pair{temporal_reactive_.image, reactive_offset},
+                              std::pair{temporal_fsr_motion_.image, fsr_motion_offset},
+                              std::pair{temporal_fsr_reactive_.image, fsr_reactive_offset},
+                              std::pair{temporal_fallback_reason_.image, fallback_offset}}) {
+    VkBufferImageCopy copy{};
+    copy.bufferOffset = offset;
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {w, h, 1};
+    f.vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             readback.buffer, 1, &copy);
+    to_read(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+  }
+  temporal_reactive_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  temporal_fsr_motion_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  temporal_fsr_reactive_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  temporal_fallback_reason_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   to_read(temporal_depth_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
           VK_IMAGE_ASPECT_COLOR_BIT);
   to_read(temporal_motion_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1895,6 +2197,14 @@ TemporalInputsReadback readback_temporal_inputs(bool include_owner_mask = false)
   check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL), "wait temporal readback");
 
   const auto *base = static_cast<const unsigned char *>(readback.mapped);
+  out.fsr_motion.resize(std::size_t(pixels));
+  std::memcpy(out.fsr_motion.data(), base + fsr_motion_offset, std::size_t(motion_bytes));
+  for (auto [bytes, offset] : {std::pair{&out.reactive, reactive_offset},
+                                std::pair{&out.fsr_reactive, fsr_reactive_offset},
+                                std::pair{&out.fallback_reason, fallback_offset}}) {
+    bytes->resize(std::size_t(pixels));
+    std::memcpy(bytes->data(), base + offset, std::size_t(pixels));
+  }
   out.depth.resize(std::size_t(pixels));
   std::memcpy(out.depth.data(), base, std::size_t(depth_bytes));
   out.motion.resize(std::size_t(pixels));
@@ -1940,6 +2250,10 @@ void dump_temporal_frame_if_requested(std::uint64_t frame) {
     req.validity = &rb.validity;
     req.owner_mask = &rb.owner_mask;
     req.frame_diagnostics = temporal_frame_diag_.get();
+    req.fsr_motion = &rb.fsr_motion;
+    req.fsr_reactive = &rb.fsr_reactive;
+    req.fallback_reason = &rb.fallback_reason;
+    req.reset_required = rb.reset_required[role];
     mw34::temporal::write_temporal_view_dump(bridge_config.temporal_dump_dir, req);
   }
 }

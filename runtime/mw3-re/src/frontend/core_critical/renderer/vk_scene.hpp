@@ -107,6 +107,7 @@
 #include "wet_prepare_comp.h"
 #include "world_binding.hpp"
 #include "world_fast_binding.hpp"
+#include "missile_exhaust.hpp"
 #include "world_rain.hpp"
 #include "world_scene_vert.h"
 #include <algorithm>
@@ -153,6 +154,8 @@ namespace mw34::vkscene {
 inline std::atomic<VkResult> native_alpha_pipeline_failure_for_test{VK_SUCCESS};
 inline std::atomic<VkResult> native_alpha_scene_pipeline_failure_for_test{VK_SUCCESS};
 inline std::atomic<bool> graphics_queue_without_compute_for_test{};
+// Stands in for the device's storage image limit; 0 uses the real one.
+inline std::atomic<std::uint32_t> storage_image_limit_for_test{};
 struct NativeAlphaRetirement {
     std::function<void()> free;
     std::shared_ptr<NativeAlphaRetirement> next;
