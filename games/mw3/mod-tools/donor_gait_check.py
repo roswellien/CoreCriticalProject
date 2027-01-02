@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from donor_gaits import (AXIS, F, MAX_START_SHIFT, MOVING, controller_frames, decode_motion,
+from donor_gaits import (AXIS, F, HOVER_TOLERANCE, MAX_START_SHIFT, MOVING, controller_frames, decode_motion,
                          foot_path_errors, initialize, leg_geometry, native_validation_times,
                          pose, quat_matrix, require, sample, solve_leg)
 
@@ -229,9 +229,6 @@ def integrate_velocity(velocities, start, end, duration):
 # How deep a sole may be in the ground, as a share of the mech's height: six millimetres
 # for a mech of this size. MW3's own Bushwacker stands that much too deep.
 CONTACT_TOLERANCE = 0.0007
-# How far a standing sole may be above the ground. The two feet of a real mech are not exactly
-# equal: the MW5 Bushwacker's differ by 1.6 millimetres, which is just inside this share.
-HOVER_TOLERANCE = 0.0002
 # In a trot or run MW3's mechs leave the ground for a moment. A foot of another shape leaves
 # it slightly sooner or later: by up to this share of the loop, and two centimetres in height.
 LIFT_OFF_WINDOW = 0.025
@@ -435,8 +432,10 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
     # A foot may hang a little above the ground while the MW3 mech's stands, if the other foot
     # carries the mech. That isn't refused, but people should know about it.
-    hanging = np.where(stock_low <= 0, lowest_soles, 0.).max(axis=0)
-    return dict(accepted=not failures, hanging_feet=dict(zip("lr", np.maximum(0., hanging).tolist())), hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
+    mw3_stands = stock_low <= HOVER_TOLERANCE*project["target_height"]
+    hanging = np.maximum(0., np.where(mw3_stands, lowest_soles, 0.).max(axis=0))
+    return dict(accepted=not failures, hanging_feet=dict(zip("lr", hanging.tolist())), hip_drop=drop,
+                scale=scale, cadence_factor=target['mult']/stock['mult'],
                 ground_speed=speed, maximum_ground_velocity=velocity_peak,
                 loop_seconds=float(duration)/target['mult'],
                 stock_loop_seconds=float(stock['duration'])/stock['mult'],

@@ -444,7 +444,12 @@ def height_change_at(heights, time, duration):
 # as shares of the mech's height. Further up the change fades out, so the swing stays as it is.
 SOLE_NEAR_GROUND = .02
 SOLE_OFF_GROUND = .06
-# A raised foot may be this far above the ground while the MW3 mech's stands.
+# How far a standing sole may be above the ground. The two feet of a real mech are not exactly
+# equal: the MW5 Bushwacker's differ by 1.6 millimetres, which is just inside this share.
+HOVER_TOLERANCE = 0.0002
+# A foot that this code raised may be this far above the ground while the MW3 mech's stands.
+# That is stricter than for a foot that hangs by itself because of its shape: as long as the other
+# foot carries the mech, that one is only reported (see `hanging_feet`).
 RAISED_FOOT_LIMIT = .0025
 
 
@@ -471,8 +476,8 @@ def sole_heights_to_match(soles, key_count, earlier, height):
     return heights
 
 
-# Keys of a planted foot may be moved over the ground by this share of the mech's height, which is
-# under two millimetres for the tallest mechs.
+# Keys of a planted foot may be moved over the ground by this share of the mech's height: about two
+# millimetres for a mech of nine metres.
 FOOT_PLACE_LIMIT = .0002
 
 
@@ -520,6 +525,10 @@ def foot_places_without_slides(native, tracks, slides, earlier):
                         # The checks measure forwards along +Z and sideways along -X.
                         direction = over_ground[2] if row["direction"] == "along" else -over_ground[0]
                         weight[key] += sign*share*direction[[0, 2]]
+            if side == "l":
+                # The loop starts at this key. The checks allow a slide there when the start moves,
+                # so a foot may not earn that allowance by being moved here.
+                weight[native["first"], 1] = 0.
             weight = weight.ravel()
             if weight @ weight < 1e-12:
                 continue
@@ -552,7 +561,8 @@ def raised_feet_that_float(soles, heights, height):
         raised = np.interp(soles["places"], ((np.arange(key_count)-soles["first"]) % key_count)/key_count,
                            heights[name], period=1.)
         off_ground = np.asarray(soles["fitted"])[:, side]
-        floats = ((raised > 0) & (np.asarray(soles["stock"])[:, side] <= 0) & (off_ground > RAISED_FOOT_LIMIT*height))
+        mw3_stands = np.asarray(soles["stock"])[:, side] <= HOVER_TOLERANCE*height
+        floats = (raised > 0) & mw3_stands & (off_ground > RAISED_FOOT_LIMIT*height)
         floating.extend(dict(check="raised_foot_floats", side=side, frame=60*float(soles["places"][i]),
                              error=float(off_ground[i])) for i in np.flatnonzero(floats))
     return floating
@@ -632,6 +642,9 @@ def check_follows_donor(tracks, donor_tracks, refs, scale, stride_share, hip_dro
     if gait in MOVING:
         require(int(np.argmin(tracks["lfoot"][0][:, 2])) == start,
                 "The movement would start at another moment than on the MW3 mech.", gait)
+        # The slide check allows more where keep_loop_start() moved this key, and can't tell why.
+        require(not adjustment.foot_places or adjustment.foot_places["l"][start, 1] == 0,
+                "The key that starts the loop may not be moved to stop a slide.", gait, frame=start)
     for side, errors in foot_path_errors(tracks, donor_tracks, refs, scale, stride_share,
                                          adjustment).items():
         allowed = np.full(errors.shape, refs["epsilon"])
@@ -907,7 +920,8 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
     The legs are never stretched. If they are too short, the body is carried a little lower,
     by at most a tenth of the hip height. If a sole then leaves the ground or digs in where the
     MW3 mech's doesn't, that foot alone is moved up or down. If a planted foot slides further than
-    the MW3 mech's, its keys are moved a hair. If that isn't enough, the stride gets shorter. Wide hips turn less only if the movement can't be fitted with the MW3 mech's full turn.
+    the MW3 mech's, its keys are moved a hair. If that isn't enough, the stride gets shorter. Wide
+    hips turn less only if the movement can't be fitted with the MW3 mech's full turn.
     """
     for narrower in (False, True):
         # A standing mech's hips don't turn.
@@ -948,6 +962,12 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
                 else:
                     break
     return None
+
+
+def differs_from_the_mw3_movement(report):
+    """Whether a person should look at this movement before the mech is exported."""
+    return bool(report["hip_drop"] or report["reduction"] or report["hip_turn"] < 1
+                or report["foot_height_changes"] or report["foot_place_change"])
 
 
 # A moved foot is somewhere else between the keys too, so the result is measured again.
@@ -1063,8 +1083,7 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
         generated[gait], reports[gait] = fitted
     accepted = None
     if len(generated) == len(gaits):
-        changed = any(row["hip_drop"] or row["reduction"] or row["hip_turn"] < 1 or row["foot_height_changes"]
-                      or row["foot_place_change"] for row in reports.values())
+        changed = any(differs_from_the_mw3_movement(row) for row in reports.values())
         accepted = dict(version=1, accepted=True, s0=refs["s0"], confirmation_required=changed,
                         movements=reports, attempts=failures, complete=tuple(gaits) == GAITS,
                         transitions=transitions, left_out=left_out)
