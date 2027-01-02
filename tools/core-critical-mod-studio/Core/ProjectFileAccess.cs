@@ -251,14 +251,30 @@ internal static partial class ProjectFileAccess
 
     // The lock is opened without sharing and removed on close, including failed creation.
     // Opening relative to a pinned parent avoids following a substituted lock-file link.
-    internal static SafeFileHandle AcquireWriterLock(PinnedDirectory folder)
+    internal static SafeFileHandle AcquireWriterLock(PinnedDirectory folder) =>
+        AcquireLock(folder, ".studio-write.lock");
+
+    /// <summary>
+    /// Keeps every other Studio window from fitting in this project until the handle is closed.
+    /// Saving stays possible: a fit takes minutes, and it saves its own choices on the way.
+    /// </summary>
+    internal static SafeFileHandle AcquireFitLock(string projectFolder)
     {
-        const string leaf = ".studio-write.lock";
+        using var folder = PinDirectory(projectFolder);
+        return AcquireLock(folder, ".studio-fit.lock", inUse:
+            "Another Mod Studio window is already fitting a mech in this project. "
+            + "Wait until it has finished or cancel it there, then open this project again.");
+    }
+
+    private static SafeFileHandle AcquireLock(
+        PinnedDirectory folder, string leaf, string? inUse = null)
+    {
         var handle = OpenRelativeHandle(folder.Handle, leaf,
             FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
             0, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT
                 | FILE_SYNCHRONOUS_IO_NONALERT | 0x00001000 /* FILE_DELETE_ON_CLOSE */,
             out int status, FILE_ATTRIBUTE_NORMAL);
+        if (status == STATUS_SHARING_VIOLATION && inUse is not null) throw new IOException(inUse);
         if (status < 0 || handle is null)
             throw ExceptionFromNtStatus(status, Path.Combine(folder.FullPath, leaf), false);
         try

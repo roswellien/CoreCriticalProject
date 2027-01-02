@@ -28,6 +28,7 @@ if (args.Length == 2 && args[0] == Mw5DonorChecks.RealArgument)
     return await Mw5DonorChecks.RunRealAsync(args[1]);
 if (args.Length == 3 && args[0] == DonorFitChecks.ProbeArgument)
     return await DonorFitChecks.ProbeAsync(args[1], args[2]);
+if (BlenderStandIn.IsCalled(args)) return BlenderStandIn.Run(args);
 if (args.Length == 2 && args[0] == DonorFitChecks.RealArgument)
     return await DonorFitChecks.RunRealAsync(args[1]);
 if (args.Contains("--mw5-review-probe"))

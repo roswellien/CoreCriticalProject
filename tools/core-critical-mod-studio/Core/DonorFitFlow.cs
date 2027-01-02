@@ -43,6 +43,9 @@ public static class DonorFitFlow
             throw new InvalidOperationException("This project already has a confirmed fit.");
         if (project.Fit["donor_import"] is not JsonObject donorImport)
             throw new InvalidOperationException("Import a donor model first.");
+        // Held until the tidying up after a run is done: that removes every unfinished folder
+        // which is new, so another window's running fit would lose its files.
+        using var fitLock = ProjectFileAccess.AcquireFitLock(project.Folder);
         string importPath = ResolveReference(project, donorImport, "imported model");
 
         progress?.Report($"Reading the {choices.MotionDonor} from MW3…");

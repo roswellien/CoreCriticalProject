@@ -53,7 +53,7 @@ internal sealed class DonorFitFixture
     public string ReaderPath => Path.Combine(StockRoot, "zbd", "reader.zbd");
 
     /// <summary>A pending project that holds the authored import and its far-away model.</summary>
-    public MechProject CreateProject(string folder)
+    public MechProject CreateProject(string folder, bool hasDistanceModel = true)
     {
         var project = MechProject.CreatePending(folder, "authoredmech", layout.InstallRoot);
         string import = Path.Combine(folder, "donor", "import-001");
@@ -63,7 +63,8 @@ internal sealed class DonorFitFixture
         File.Copy(Path.Combine(authored, "authored-lod1.json"), distanceModel);
         project.Fit!["donor_import"] = Reference("donor/import-001/donor-import.json",
             Path.Combine(import, "donor-import.json"));
-        project.Fit["authored_lod1"] = Reference("authored-lod1.json", distanceModel);
+        if (hasDistanceModel)
+            project.Fit["authored_lod1"] = Reference("authored-lod1.json", distanceModel);
         project.Save();
         return MechProject.Open(folder, layout.InstallRoot);
     }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Text.Json.Nodes;
@@ -184,7 +185,8 @@ internal static class DonorFitChecks
             Require(!editor.ConvertButton.IsEnabled, "Convert must wait for a confirmed fit.");
 
             await CheckSuggestionAsync(fixture, project, settings);
-            await CheckCancelAsync(fixture, project, settings);
+            await CheckOneFitAtATimeAsync(fixture, Path.Combine(root, "shared"), settings);
+            await CheckCancelAsync(fixture, Path.Combine(root, "cancelled"), root);
 
             // First visit: fit and close without confirming.
             fixture.StepRates = new DonorStepRates(1.33, 1.03);
@@ -284,27 +286,43 @@ internal static class DonorFitChecks
         }
     }
 
-    private static async Task CheckCancelAsync(
-        DonorFitFixture fixture, MechProject project, ModStudioSettings settings)
+    /// <summary>
+    /// Cancels the real fitter while it waits for a program that it started itself, as it waits
+    /// for Blender. Neither of them, nor anything that they wrote, may stay behind.
+    /// </summary>
+    private static async Task CheckCancelAsync(DonorFitFixture fixture, string folder, string root)
     {
-        var started = new TaskCompletionSource();
-        string fitFolder = Path.Combine(project.Folder, "fit");
-        var bridge = fixture.CreateBridge(async (requestPath, cancellation) =>
+        // Without a hand-made far-away model the fitter needs Blender to remove 2 triangles.
+        var project = fixture.CreateProject(folder, hasDistanceModel: false);
+        var settings = new ModStudioSettings(Path.Combine(root, "cancel-settings.json"))
         {
-            // A stopped Python process can't remove the folder it was writing to.
-            Directory.CreateDirectory(Path.Combine(fitFolder, ".donor-fit-left-behind"));
-            // Windows can keep a stopped process's files open for a moment.
+            Blender = Environment.ProcessPath
+        };
+        string fitFolder = Path.Combine(folder, "fit");
+        bool? wasLockedWhileTidying = null;
+        var bridge = fixture.CreateBridge((requestPath, cancellation) =>
+        {
+            // Windows can keep a stopped process's files open for a moment. Studio can't finish
+            // tidying up before this one is closed, so the project must still be locked then.
             var heldRequest = File.Open(requestPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            cancellation.Register(() => _ = Task.Delay(150).ContinueWith(_ => heldRequest.Dispose()));
-            started.SetResult();
-            await Task.Delay(Timeout.Infinite, cancellation);
+            cancellation.Register(() => _ = Task.Delay(150).ContinueWith(_ =>
+            {
+                wasLockedWhileTidying = IsFitLocked(folder);
+                heldRequest.Dispose();
+            }));
+            return Task.CompletedTask;
         });
         var window = await OpenAsync(project, bridge, settings);
+        Process? child = null;
         try
         {
             window.MechPicker.SelectedIndex = 0;
+            window.TrianglesBox.Text = "144";
             SectionChecks.Click(window.FitButton);
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            child = await BlenderStandIn.FindAsync(
+                fitFolder, () => window.IsBusy, TimeSpan.FromMinutes(1));
+            Require(child is not null, "The fitter never started its Blender: "
+                + $"{window.StatusText.Text} {window.ErrorText.Text}");
             Require(window.CancelButton.IsEnabled && !window.FitButton.IsEnabled
                 && window.FitProgress.Visibility == Visibility.Visible,
                     "A running fit must offer Cancel.");
@@ -314,12 +332,60 @@ internal static class DonorFitChecks
                 && window.ErrorText.Visibility == Visibility.Collapsed
                     && window.FitButton.IsEnabled,
                 "Cancel must return to the choices without an error.");
+            Require(child!.WaitForExit(TimeSpan.FromSeconds(5)),
+                "Cancel left the program running that the fitter had started.");
             Require(!Directory.Exists(fitFolder),
                 "A cancelled fit left its unfinished folder behind.");
-            Require(!Directory.EnumerateFiles(project.Folder, ".request-*").Any(),
+            Require(!Directory.EnumerateFiles(folder, ".request-*").Any(),
                 "A cancelled fit left its request file behind.");
+            Require(wasLockedWhileTidying == true && !IsFitLocked(folder),
+                "The project must stay locked until the cancelled fit is tidied up, and no longer.");
         }
-        finally { window.Close(); }
+        finally
+        {
+            if (child is { HasExited: false }) child.Kill();
+            child?.Dispose();
+            window.Close();
+        }
+    }
+
+    private static bool IsFitLocked(string folder)
+    {
+        try
+        {
+            ProjectFileAccess.AcquireFitLock(folder).Dispose();
+            return false;
+        }
+        catch (IOException) { return true; }
+    }
+
+    /// <summary>Two windows can have the same project open.</summary>
+    private static async Task CheckOneFitAtATimeAsync(
+        DonorFitFixture fixture, string folder, ModStudioSettings settings)
+    {
+        var installed = Mw3MotionDonors.Read(fixture.StockRoot);
+        var choices = new DonorFitChoices(DonorFitFixture.MotionDonor);
+        var first = fixture.CreateProject(folder);
+        Exception? refusal = null;
+        var bridge = fixture.CreateBridge(async (_, _) =>
+        {
+            // The first window saved its choices and is about to start the fitter. A window that
+            // opens the project now has nothing out of date, so only the lock can refuse it.
+            try
+            {
+                await DonorFitFlow.FitAsync(
+                    MechProject.Open(folder), fixture.CreateBridge(), settings, choices, installed);
+            }
+            catch (Exception error) { refusal = error; }
+        });
+        var run = await DonorFitFlow.FitAsync(first, bridge, settings, choices, installed);
+        Require(refusal is IOException
+            && refusal.Message.StartsWith("Another Mod Studio window is already fitting"),
+            $"The second window's fit was not refused plainly: {refusal?.Message ?? "it ran"}");
+        Require(run.Id == "run-001", "The refused fit got in the way of the running one.");
+        var later = await DonorFitFlow.FitAsync(
+            MechProject.Open(folder), fixture.CreateBridge(), settings, choices, installed);
+        Require(later.Id == "run-002", "The project stayed locked after the fit.");
     }
 
     private static async Task CheckFirstFitAsync(DonorFitWindow window, string folder)
