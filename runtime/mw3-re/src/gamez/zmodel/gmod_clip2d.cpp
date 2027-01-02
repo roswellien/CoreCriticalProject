@@ -1,4 +1,6 @@
 #include "gamez/zmodel/gmod_clip2d.h"
+#include <cmath>
+#include <stdexcept>
 
 // The original rounds every step to float (Direct3D runs the FPU at 24 bits,
 // docs/drafts/clip2d.md); no fused multiply-adds, so the steps stay the same.
@@ -14,14 +16,14 @@ Clip2D g_clip;
 bool below(float a, float b) { return !(a >= b); }
 
 // The fields a clipper carries besides sx, sy, sz.
-enum : unsigned { kUV = 1, kLight = 2, kColor = 4, kShadow = 8 };
+enum : unsigned { kUV = 1, kLight = 2, kColor = 4, kShadow = 8, kAlphaPerspective = 16 };
 
 using Sets = ShadowUV[kShadowSets][kShadowVerts];
 
 // One side of the rect, Sutherland-Hodgman: each edge prev -> cur emits the
 // crossing point when the two differ, then cur when inside.
 
-template <unsigned F>
+template <unsigned F, bool Bounded = false>
 int pass(const TLVertex* stl, const VertexWork* swk, const Sets& ssh, TLVertex* dtl,
          VertexWork* dwk, Sets& dsh, int sets, int n, int axis, float edge, bool keep_below) {
   auto inside = [&](const TLVertex& v) {
@@ -35,6 +37,8 @@ int pass(const TLVertex* stl, const VertexWork* swk, const Sets& ssh, TLVertex* 
     const TLVertex& p = stl[prev];
     bool in = inside(c);
     if (in != inside(p)) {
+            if (Bounded && out >= kClipVerts)
+                throw std::length_error("Transparent screen clip capacity exceeded");
       TLVertex& o = dtl[out];
       float t;
       if (axis == 0) {
@@ -53,13 +57,25 @@ int pass(const TLVertex* stl, const VertexWork* swk, const Sets& ssh, TLVertex* 
         float tw = t * w;
         float a = tw * c.sz;
         float b = (w - tw) * p.sz;
+                if constexpr (F & kAlphaPerspective) {
+                    // Position-only admission: native cancellation can produce
+                    // zero depth and turn even zero point slots into NaNs.
+                    // Four bounded side passes keep both colour and lighting
+                    // magnitudes inside the admitted integer-pack range.
+                    if (!(o.sz > 0 && std::isfinite(w) && std::isfinite(tw) && a >= 0 && b >= 0 &&
+                          a + b <= 1.125f))
+                        throw std::domain_error(
+                            "Native alpha perspective weights outside contract");
+                }
         if (F & kUV) {
           o.tu = p.tu * b + c.tu * a;
           o.tv = p.tv * b + c.tv * a;
         }
         for (int k = 0; k < 3; ++k) {
-          if (F & kLight) dwk[out].light[k] = swk[prev].light[k] * b + swk[i].light[k] * a;
-          if (F & kColor) dwk[out].color[k] = swk[prev].color[k] * b + swk[i].color[k] * a;
+                    if (F & kLight)
+                        dwk[out].light[k] = swk[prev].light[k] * b + swk[i].light[k] * a;
+                    if (F & kColor)
+                        dwk[out].color[k] = swk[prev].color[k] * b + swk[i].color[k] * a;
         }
         if (F & kShadow) {
           for (int k = 0; k < sets; ++k) {
@@ -71,6 +87,8 @@ int pass(const TLVertex* stl, const VertexWork* swk, const Sets& ssh, TLVertex* 
       ++out;
     }
     if (in) {
+            if (Bounded && out >= kClipVerts)
+                throw std::length_error("Transparent screen clip capacity exceeded");
       TLVertex& o = dtl[out];
       o.sx = c.sx;
       o.sy = c.sy;
@@ -80,11 +98,14 @@ int pass(const TLVertex* stl, const VertexWork* swk, const Sets& ssh, TLVertex* 
         o.tv = c.tv;
       }
       for (int k = 0; k < 3; ++k) {
-        if (F & kLight) dwk[out].light[k] = swk[i].light[k];
-        if (F & kColor) dwk[out].color[k] = swk[i].color[k];
+                if (F & kLight)
+                    dwk[out].light[k] = swk[i].light[k];
+                if (F & kColor)
+                    dwk[out].color[k] = swk[i].color[k];
       }
       if (F & kShadow) {
-        for (int k = 0; k < sets; ++k) dsh[k][out] = ssh[k][i];
+                for (int k = 0; k < sets; ++k)
+                    dsh[k][out] = ssh[k][i];
       }
       ++out;
     }
@@ -92,37 +113,48 @@ int pass(const TLVertex* stl, const VertexWork* swk, const Sets& ssh, TLVertex* 
   return out;
 }
 
-template <unsigned F>
-int32_t clip(const ScreenClip& r, int32_t* count) {
-  Clip2D& b = g_clip;
+template <unsigned F, bool Bounded = false>
+int32_t clip(const ScreenClip &r, int32_t *count, Clip2D &b = g_clip) {
   // The outcodes come from the vertices; the cull's plane mask only decides
   // whether the clipper is called. n <= 0 never reaches here (the original
   // would run off the buffer).
   unsigned code = 0;
   for (int i = *count - 1; i >= 0; --i) {
     const TLVertex& v = b.tl[i];
-    if (below(v.sx, r.left)) code |= 1;
-    else if (!below(v.sx, r.right)) code |= 2;
-    if (below(v.sy, r.top)) code |= 4;
-    else if (!below(v.sy, r.bottom)) code |= 8;
+        if (below(v.sx, r.left))
+            code |= 1;
+        else if (!below(v.sx, r.right))
+            code |= 2;
+        if (below(v.sy, r.top))
+            code |= 4;
+        else if (!below(v.sy, r.bottom))
+            code |= 8;
   }
-  if (code == 0) return 1;
+    if (code == 0)
+        return 1;
 
   // The original keeps one pointer per set in 7-slot stack arrays: more than
   // 7 would overrun them; the shadow code never sets more [unverified].
   const int sets = (F & kShadow) ? b.shadow.count : 0;
   bool in_tmp = false;  // which buffer pair holds the polygon now
-  struct Side { unsigned bit; int axis; float edge; bool keep_below; };
-  const Side sides[4] = {{1, 0, r.left, false}, {2, 0, r.right, true},
-                         {4, 1, r.top, false}, {8, 1, r.bottom, true}};
+    struct Side {
+        unsigned bit;
+        int axis;
+        float edge;
+        bool keep_below;
+    };
+    const Side sides[4] = {
+        {1, 0, r.left, false}, {2, 0, r.right, true}, {4, 1, r.top, false}, {8, 1, r.bottom, true}};
   for (const Side& s : sides) {
-    if (!(code & s.bit)) continue;
-    int n = in_tmp ? pass<F>(b.tl_tmp, b.work_tmp, b.shadow_tmp, b.tl, b.work, b.shadow.uv, sets,
-                             *count, s.axis, s.edge, s.keep_below)
-                   : pass<F>(b.tl, b.work, b.shadow.uv, b.tl_tmp, b.work_tmp, b.shadow_tmp, sets,
-                             *count, s.axis, s.edge, s.keep_below);
+        if (!(code & s.bit))
+            continue;
+        int n = in_tmp ? pass<F, Bounded>(b.tl_tmp, b.work_tmp, b.shadow_tmp, b.tl, b.work,
+                                          b.shadow.uv, sets, *count, s.axis, s.edge, s.keep_below)
+                       : pass<F, Bounded>(b.tl, b.work, b.shadow.uv, b.tl_tmp, b.work_tmp,
+                                          b.shadow_tmp, sets, *count, s.axis, s.edge, s.keep_below);
     *count = n;
-    if (n < 3) return 0;
+        if (n < 3)
+            return 0;
     in_tmp = !in_tmp;
   }
   if (in_tmp) {
@@ -137,12 +169,15 @@ int32_t clip(const ScreenClip& r, int32_t* count) {
         d.tv = s.tv;
       }
       for (int k = 0; k < 3; ++k) {
-        if (F & kLight) b.work[i].light[k] = b.work_tmp[i].light[k];
-        if (F & kColor) b.work[i].color[k] = b.work_tmp[i].color[k];
+                if (F & kLight)
+                    b.work[i].light[k] = b.work_tmp[i].light[k];
+                if (F & kColor)
+                    b.work[i].color[k] = b.work_tmp[i].color[k];
       }
     }
     for (int k = 0; k < sets; ++k) {
-      for (int i = *count - 1; i >= 0; --i) b.shadow.uv[k][i] = b.shadow_tmp[k][i];
+            for (int i = *count - 1; i >= 0; --i)
+                b.shadow.uv[k][i] = b.shadow_tmp[k][i];
     }
   }
   return 1;
@@ -151,6 +186,11 @@ int32_t clip(const ScreenClip& r, int32_t* count) {
 }  // namespace
 
 Clip2D& clip2d() { return g_clip; }
+
+int32_t clip2d_depth(const ScreenClip &r, int32_t *count, Clip2D &buffers, bool alpha_perspective) {
+    return alpha_perspective ? clip<kAlphaPerspective, true>(r, count, buffers)
+                             : clip<0, true>(r, count, buffers);
+}
 
 // Mech3.exe 1.2 @ 0x00529ce0. Untextured, unlit: sx, sy, sz only.
 int32_t clip2d_flat(const ScreenClip& r, int32_t* count) { return clip<0>(r, count); }

@@ -1,4 +1,5 @@
 #include "gamez/zmodel/gmod_clip3d.h"
+#include <stdexcept>
 
 // Semantics, quirks and the emulator check: docs/drafts/clip3d.md.
 namespace zmod {
@@ -80,19 +81,37 @@ void copy_shadows_back(Clip3dBuffers& b, int out) {
 
 // Mech3.exe 1.2 @ 0x005275e0
 bool clip3d_flat(const ClipPlanes& clip, int32_t& count) {
-  Clip3dBuffers& b = clip3d_buffers();
+    return clip3d_depth(clip, count, clip3d_buffers());
+}
+
+bool clip3d_depth(const ClipPlanes &clip, int32_t &count, Clip3dBuffers &b, bool bounded) {
   int r = pre_test(clip, count, b.cam);
-  if (r >= 0) return r != 0;
+    if (r >= 0)
+        return r != 0;
+    if (bounded) {
+        int required = 0;
+        int previous = count - 1;
+        for (int i = 0; i < count; ++i) {
+            const bool inside = at_or_beyond(b.cam[i][2], clip.near_z);
+            required += int(inside != at_or_beyond(b.cam[previous][2], clip.near_z)) + int(inside);
+            previous = i;
+        }
+        if (required > Clip3dBuffers::kVerts)
+            throw std::length_error("Transparent near clip capacity exceeded");
+    }
   int out = 0;
   int prev = count - 1;
   for (int i = 0; i < count; ++i) {
     bool in = at_or_beyond(b.cam[i][2], clip.near_z);
-    if (in != at_or_beyond(b.cam[prev][2], clip.near_z)) cut(b, clip.near_z, i, prev, out++);
-    if (in) keep(b, i, out++);
+        if (in != at_or_beyond(b.cam[prev][2], clip.near_z))
+            cut(b, clip.near_z, i, prev, out++);
+        if (in)
+            keep(b, i, out++);
     prev = i;
   }
   count = out;
-  if (out < 3) return false;
+    if (out < 3)
+        return false;
   copy_cam_back(b, out);
   return true;
 }

@@ -25,6 +25,13 @@ uint32_t word(const std::vector<uint8_t>& d, size_t at) {
 }
 }  // namespace
 
+// Ends a network game whose world is already gone. The world freed the other players' mechs, so
+// they are dropped here; net_end would free them a second time.
+void end_leaked_network_game() {
+  mech3::net_game().mechs.clear();
+  mech3::net_end();
+}
+
 TEST(znet_session_checks_without_a_session) {
   znet::session() = znet::Session{};
   EXPECT(!znet::active() && znet::local_id() == 0 && !znet::is_host());

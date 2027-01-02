@@ -9,6 +9,19 @@
 
 namespace sdlfe {
 
+// The input outlives the menu. Clear its borrowed callback before the menu dies,
+// including when a renderer refusal unwinds into zInput's mouse shutdown.
+class FrontendMenuInputLifetime {
+ public:
+  explicit FrontendMenuInputLifetime(std::function<bool()>& menu_up) : menu_up_(menu_up) {}
+  FrontendMenuInputLifetime(const FrontendMenuInputLifetime&) = delete;
+  FrontendMenuInputLifetime& operator=(const FrontendMenuInputLifetime&) = delete;
+  ~FrontendMenuInputLifetime() { menu_up_ = nullptr; }
+
+ private:
+  std::function<bool()>& menu_up_;
+};
+
 // Outermost frontend registration: input and host outlive engine/force-feedback teardown.
 class FrontendInputLifetime {
  public:

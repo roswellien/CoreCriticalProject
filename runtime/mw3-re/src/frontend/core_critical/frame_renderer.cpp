@@ -417,6 +417,27 @@ sdl_surface(SDL_Window *window,
 
 constexpr unsigned no_binding = std::numeric_limits<unsigned>::max();
 
+// Snapshot accounting survives any deferred packet retained past its producer.
+struct SortedTextureMemory {
+  std::atomic<std::size_t> live{}, peak{};
+};
+struct SortedTextureSnapshot : vk::TextureRef {
+  mw34::texture_staging::KeptPixels kept;
+  std::shared_ptr<SortedTextureMemory> memory;
+  std::size_t bytes{};
+  void account(const std::shared_ptr<SortedTextureMemory> &owner) {
+    memory = owner;
+    bytes = kept.bytes() + pixels.capacity() * sizeof(std::uint16_t);
+    const auto total = memory->live.fetch_add(bytes) + bytes;
+    auto peak = memory->peak.load();
+    while (peak < total && !memory->peak.compare_exchange_weak(peak, total)) {}
+  }
+  ~SortedTextureSnapshot() {
+    if (memory)
+      memory->live.fetch_sub(bytes);
+  }
+};
+
 // What the material catalogs answered for one texture (#1326). Every world surface asks
 // each frame, and the answer only changes with the facts listed first or with the catalogs
 // themselves, so it is kept with the texture until then (see remembered_surface and
@@ -458,11 +479,18 @@ struct Texture {
   bool has_content() const {
     return prepared_image || prepared_normal || world_normal >= 0 || !pixels.empty();
   }
+  // Retain one immutable version across frames; queued packets keep old versions.
+  std::shared_ptr<const SortedTextureSnapshot> sorted_model_pixels;
   std::string name;
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
   SurfaceAnswers surface_answers;
+  // Both caches describe the same published content or material catalog.
+  void forget_derived_bindings() {
+    surface_answers = {};
+    sorted_model_pixels.reset();
+  }
   // What the texture holds; set when the slot is allocated and sent with every
   // upload, so the renderer can count memory by it and pick a storage format (#518).
   vk::TextureSource source{vk::TextureSource::guest};
@@ -1213,7 +1241,8 @@ public:
       worker_->drain();
     std::lock_guard<std::mutex> lock(recycle_mutex_);
     return {true, scene_.textures.size(), scene_.order.size(),
-            scene_.draws.size(), recycled_scenes_.size(), scene_storage_adoptions_};
+            scene_.draws.size(), recycled_scenes_.size(), scene_storage_adoptions_,
+            scene_.draws.capacity(), scene_.order.capacity()};
   }
   QualityStatistics quality_statistics() const override {
     if (worker_)
@@ -1259,7 +1288,8 @@ public:
   }
   static testing::PacketByteBreakdown packet_byte_breakdown_for_test(const vk::Scene &scene) {
     const auto terms = packet_byte_terms(scene);
-    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms)};
+    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms),
+            terms.native_alpha};
   }
   testing::StagingTestState staging_state_for_test() {
     return {staging_peak_bytes_,        staging_early_completions_, staging_early_log_lines_,
@@ -1353,6 +1383,7 @@ public:
         int(norm_img.width), int(norm_img.height),
         reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), vk::TextureSource::normal);
     // The copy just made is given up once it has been sent (upload_pixels).
+    textures_.at(std::size_t(handle)).forget_derived_bindings();
     textures_.at(std::size_t(handle)).world_normal = normal_index;
     surface_normal_textures_.emplace(normal_index, handle);
     return handle;
@@ -2439,6 +2470,21 @@ public:
     for (std::size_t index = 0; index < batch_count; ++index)
       emit_prepared(draw, context, cpu_diagnostic);
   }
+  testing::NativeAlphaTestState native_alpha_state_for_test() {
+    drain();
+    return {renderer_->native_alpha_pipeline_creations_for_test(),
+            renderer_->native_hypot_contract_checks_for_test(), renderer_->native_alpha_ready(),
+            renderer_->native_alpha_scene_pipelines_for_test()};
+  }
+  void warm_scene_pipelines_for_test() { warm_scene_pipelines(); }
+  void set_native_alpha_storage_limit_for_test(std::size_t bytes) {
+    drain();
+    renderer_->set_native_alpha_storage_limit_for_test(bytes);
+  }
+  void set_native_hypot_contract_for_test(std::optional<bool> qualified) {
+    drain();
+    renderer_->set_native_hypot_contract_for_test(qualified);
+  }
   void set_screen_2d_capacity_for_test(std::size_t max_records) {
     screen_2d_capacity_ = max_records;
   }
@@ -2645,6 +2691,18 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      MW3_LOG(I, "[GPU_TRANSPARENT] pieces=%llu\n",
+              (unsigned long long)geometry_statistics_.transparent_gpu_pieces);
+      const auto memory = renderer_->native_alpha_arena_memory();
+      MW3_LOG(I, "[GPU_ALPHA_MEMORY] snapshot_bytes=%zu snapshot_peak_bytes=%zu "
+                 "arena_live_bytes=%llu arena_peak_bytes=%llu arena_slot_bytes=%llu slots=%zu\n",
+              sorted_texture_memory_->live.load(), sorted_texture_memory_->peak.load(),
+              (unsigned long long)memory[0], (unsigned long long)memory[1],
+              (unsigned long long)memory[2], renderer_->scene_slot_count());
+      const auto alpha = renderer_->native_alpha_counters();
+      MW3_LOG(I, "[GPU_ALPHA] fence_waits=%llu host_readbacks=%llu models=%llu batches=%llu\n",
+              (unsigned long long)alpha[0], (unsigned long long)alpha[1],
+              (unsigned long long)alpha[2], (unsigned long long)alpha[3]);
       ::sdlfe::log::line(
           ::sdlfe::log::Level::info,
           "Geometry screen-2D GPU: batches=%llu primitives=%llu "
@@ -3010,6 +3068,10 @@ public:
     // upload with none and stay RGBA8. Anything that sets a key promises that
     // the texels are exactly its format widened, since the card keeps only
     // that format's bits.
+    entry.prepared_image = nullptr;
+    entry.prepared_normal = nullptr;
+    entry.world_normal = -1;
+    entry.world_normal_reloaded = false;
     entry.pack16 = content_pack16(entry, source_key);
     entry.pixels.store(reinterpret_cast<const std::uint32_t *>(rgba),
                        std::size_t(width) * height, entry.pack16);
@@ -4424,56 +4486,51 @@ private:
     }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
-      if (!previous.model && !previous.screen_2d && previous.depth_only == draw.depth_only &&
-          previous.native_sky == draw.native_sky &&
+      if (!previous.model && !previous.native_alpha && !previous.screen_2d &&
+          previous.depth_only == draw.depth_only && previous.native_sky == draw.native_sky &&
           ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view) &&
-          previous.texture == draw.texture &&
-          previous.normal_texture == draw.normal_texture &&
+          previous.texture == draw.texture && previous.normal_texture == draw.normal_texture &&
           bool(previous.sun_tl) == bool(draw.sun_tl) &&
-          (!draw.sun_tl ||
-           (previous.sun_tl->camera_world == draw.sun_tl->camera_world &&
-            previous.sun_tl->projection == draw.sun_tl->projection)) &&
+          (!draw.sun_tl || (previous.sun_tl->camera_world == draw.sun_tl->camera_world &&
+                            previous.sun_tl->projection == draw.sun_tl->projection)) &&
           bool(previous.sky_view) == bool(draw.sky_view) &&
-          (!draw.sky_view ||
-           (previous.sky_view->camera_world == draw.sky_view->camera_world &&
-            previous.sky_view->projection == draw.sky_view->projection)) &&
+          (!draw.sky_view || (previous.sky_view->camera_world == draw.sky_view->camera_world &&
+                              previous.sky_view->projection == draw.sky_view->projection)) &&
           bool(previous.lit_normals) == bool(draw.lit_normals) &&
           bool(previous.raw_fog) == bool(draw.raw_fog) &&
           previous.surface_parameters == draw.surface_parameters &&
           previous.surface_eye == draw.surface_eye &&
           previous.emission_index == draw.emission_index &&
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
-          previous.sampler == draw.sampler &&
-          previous.prepared_model == draw.prepared_model &&
+          previous.sampler == draw.sampler && previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
           !previous.canopy_glass && !draw.canopy_glass &&
           (!bridge_config_.temporal_inputs || previous.static_scenery == draw.static_scenery) &&
           previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
-        if (previous.lit_normals && draw.lit_normals) {
-          auto merged_normals =
-              std::make_shared<std::vector<std::array<float, 3>>>(
-                  *previous.lit_normals);
-          merged_normals->insert(merged_normals->end(),
-                                 draw.lit_normals->begin(),
-                                 draw.lit_normals->end());
-          previous.lit_normals = std::move(merged_normals);
-        }
-        // Raw fog is attached only to CPU-clipped prepared draws, which are pushed directly and
-        // never built here, so today this branch cannot see two raw-fog draws. Merge it exactly
-        // like the normals anyway: a merged draw whose raw_fog stayed short would throw
-        // "Clipped raw-fog range mismatch" at submit.
-        if (previous.raw_fog && draw.raw_fog) {
-          auto merged_fog = std::make_shared<std::vector<std::array<float, 4>>>(*previous.raw_fog);
-          merged_fog->insert(merged_fog->end(), draw.raw_fog->begin(), draw.raw_fog->end());
-          previous.raw_fog = std::move(merged_fog);
-        }
-        previous.count += drawn;
-        if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
-          ++previous.temporal_diag->logical_draws;
-        observe_producer_draw(previous);
-        return;
+          if (previous.lit_normals && draw.lit_normals) {
+              auto merged_normals =
+                  std::make_shared<std::vector<std::array<float, 3>>>(*previous.lit_normals);
+              merged_normals->insert(merged_normals->end(), draw.lit_normals->begin(),
+                                     draw.lit_normals->end());
+              previous.lit_normals = std::move(merged_normals);
+          }
+          // Raw fog is attached only to CPU-clipped prepared draws, which are pushed directly and
+          // never built here, so today this branch cannot see two raw-fog draws. Merge it exactly
+          // like the normals anyway: a merged draw whose raw_fog stayed short would throw
+          // "Clipped raw-fog range mismatch" at submit.
+          if (previous.raw_fog && draw.raw_fog) {
+              auto merged_fog =
+                  std::make_shared<std::vector<std::array<float, 4>>>(*previous.raw_fog);
+              merged_fog->insert(merged_fog->end(), draw.raw_fog->begin(), draw.raw_fog->end());
+              previous.raw_fog = std::move(merged_fog);
+          }
+          previous.count += drawn;
+          if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
+              ++previous.temporal_diag->logical_draws;
+          observe_producer_draw(previous);
+          return;
       }
     }
     const std::size_t draw_index = scene_.draws.size();
@@ -4655,6 +4712,7 @@ private:
 
   void publish_texture_update(int32_t handle, const mw34::materials::SurfaceKey &source_key) {
     auto &entry = textures_.at(handle);
+    entry.forget_derived_bindings();
     entry.surface_key = source_key;
     entry.group_load_epoch = group_load_epoch_;
     entry.version = ++texture_version_;
@@ -6056,6 +6114,7 @@ private:
   testing::ProducerViewObserver* producer_observer_{};
   std::array<int, 4> viewport_{0, 0, 640, 480};
   std::array<float, 3> fog_{};
+  std::shared_ptr<SortedTextureMemory> sorted_texture_memory_ = std::make_shared<SortedTextureMemory>();
   std::vector<Texture> textures_;
   std::vector<uint32_t> held_;
   std::string capture_path_;
@@ -6432,6 +6491,34 @@ void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
     typed->emit_prepared_for_test(draw, context, batch_count);
 }
 
+testing::NativeAlphaTestState testing::native_alpha_state_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    return typed->native_alpha_state_for_test();
+}
+
+void testing::warm_scene_pipelines_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->warm_scene_pipelines_for_test();
+}
+
+void testing::set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_alpha_storage_limit_for_test(bytes);
+}
+
+void testing::set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_hypot_contract_for_test(qualified);
+}
+
 void testing::set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer,
                                               std::size_t max_records) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
@@ -6707,20 +6794,35 @@ struct RigidCaptureTestAccess {
     }
     static void set_slot_surface_key(VulkanFrameRenderer &renderer, int handle,
                                      const mw34::materials::SurfaceKey &key) {
-        impl(renderer).textures_.at(std::size_t(handle)).surface_key = key;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.surface_key = key;
     }
     static void set_slot_version(VulkanFrameRenderer &renderer, int handle,
                                  std::uint64_t version) {
-        impl(renderer).textures_.at(std::size_t(handle)).version = version;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.version = version;
     }
     static void set_slot_group_epoch(VulkanFrameRenderer &renderer, int handle,
                                      std::uint64_t epoch) {
-        impl(renderer).textures_.at(std::size_t(handle)).group_load_epoch = epoch;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.group_load_epoch = epoch;
+    }
+    static std::array<bool, 2> texture_cache_state(VulkanFrameRenderer &renderer, int handle) {
+        const auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        return {bool(slot.sorted_model_pixels), slot.surface_answers.normal_known};
     }
     static void set_slot_pixels(VulkanFrameRenderer &renderer, int handle,
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.prepared_image = nullptr;
+        slot.prepared_normal = nullptr;
+        slot.world_normal = -1;
+        slot.world_normal_reloaded = false;
         slot.width = width;
         slot.height = height;
         slot.pixels.store(std::move(pixels), mw34::texture_staging::Pack16::none);
@@ -6798,6 +6900,11 @@ void RigidCaptureTestHook::set_slot_version(
 void RigidCaptureTestHook::set_slot_group_epoch(
     VulkanFrameRenderer &renderer, int handle, std::uint64_t epoch) {
     RigidCaptureTestAccess::set_slot_group_epoch(renderer, handle, epoch);
+}
+
+std::array<bool, 2> RigidCaptureTestHook::texture_cache_state(
+    VulkanFrameRenderer &renderer, int handle) {
+    return RigidCaptureTestAccess::texture_cache_state(renderer, handle);
 }
 
 void RigidCaptureTestHook::set_slot_pixels(

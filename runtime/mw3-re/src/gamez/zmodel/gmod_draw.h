@@ -34,6 +34,11 @@ struct DrawBuffers {
 };
 DrawBuffers& draw_buffers();
 
+// Native position/fog prelude and colour-free continuation for uncut alpha models.
+bool alpha_model_wait_free(const Model &, uint32_t mask);
+uint32_t prepare_alpha_model(const Model &);
+void finish_alpha_model(const Model &, uint32_t needs, bool fresh_bake);
+
 // Render state the draw reads, owned by the model renderer (0x526510 sets the
 // defaults kept here).
 struct DrawState {
@@ -140,5 +145,6 @@ void material_cycle(Material& material);      // 0x005376c0  (gmod_matl.c)
 float normalize(float v[3]);                  // 0x004020d0
 int32_t screen_reject(const ClipPlanes& rect, int32_t count);  // 0x00535d20
 int32_t draw_model(zcls::Node* node, uint32_t mask);  // 0x0053f2e0, ECX node, EDX plane mask
+bool alpha_polygon_hidden(const Polygon &polygon);
 
 }  // namespace zmod

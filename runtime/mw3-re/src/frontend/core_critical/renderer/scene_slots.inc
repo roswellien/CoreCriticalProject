@@ -16,6 +16,8 @@ struct SceneSlot {
   VkCommandBuffer command_buffer{};
   VkFence submitted_fence{};
   bool pending{};
+  std::vector<std::shared_ptr<const NativeAlphaOutput>> native_alpha;
+  std::shared_ptr<NativeAlphaArena> native_alpha_arena;
   VkDescriptorPool descriptors{};
   unsigned descriptor_capacity{};
   Buffer vertices, screen_2d, normals, fog, texture_upload, sun, skin, effects, height, fixture_vertices;
@@ -45,6 +47,7 @@ bool overlap_requested_ = [] {
 }();
 
 public:
+static constexpr std::size_t scene_slot_count() { return kSpareSceneSlots + 1; }
 bool scene_overlap() const { return overlap_requested_; }
 // Chosen by the renderer's owner before the first scene. Off, every scene waits for
 // the one before it, as it always did.
@@ -61,6 +64,8 @@ void swap_scene_slot(SceneSlot &slot) {
   std::swap(cmd, slot.command_buffer);
   std::swap(fence, slot.submitted_fence);
   std::swap(scene_pending, slot.pending);
+  std::swap(native_alpha_inflight_, slot.native_alpha);
+  std::swap(native_alpha_arena_, slot.native_alpha_arena);
   std::swap(descriptorPool, slot.descriptors);
   std::swap(descriptorCapacity, slot.descriptor_capacity);
   std::swap(vertexBuffer, slot.vertices);
@@ -84,12 +89,17 @@ void swap_scene_slot(SceneSlot &slot) {
 }
 
 void wait_spare_slot(SceneSlot &slot) {
-  if (!slot.pending)
+  if (!slot.pending) {
+    slot.native_alpha.clear();
     return;
+  }
   sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
+  if (native_alpha_recording_)
+      ++native_alpha_fence_waits_;
   check(f.vkWaitForFences(device, 1, &slot.submitted_fence, VK_TRUE, 10000000000ULL),
         "wait earlier scene");
   slot.pending = false;
+  slot.native_alpha.clear();
 }
 void wait_spare_slots() {
   for (auto &slot : spare_slots_)
@@ -111,7 +121,7 @@ void wait_spare_slots_before_destroy() noexcept {
 bool can_overlap_scenes() const {
   // These paths share images or readings that expect the previous scene finished.
   return overlap_requested_ && device && !bridge_config.temporal_inputs && !worldColor.image &&
-         !target_frontend && !profile_queries && !cc_mw3_re::frame_trace::is_enabled() &&
+         !target_frontend && !profile_queries && !cc::geometry::alpha::profile::enabled() && !cc_mw3_re::frame_trace::is_enabled() &&
          !preload_batch_inflight_;
 }
 bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) const {
